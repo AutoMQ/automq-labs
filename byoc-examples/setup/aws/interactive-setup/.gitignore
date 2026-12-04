@@ -1,0 +1,7 @@
+/automq-deployment*/
+/state/
+/.configuration-resume.private.json
+*.kubeconfig
+*.pem
+*.key
+*.cast

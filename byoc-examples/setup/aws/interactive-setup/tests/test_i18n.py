@@ -1,0 +1,167 @@
+"""Verify English and Chinese use the same commands and configuration keys."""
+
+import ast
+import inspect
+import json
+from pathlib import Path
+from string import Formatter
+import subprocess
+import sys
+import tempfile
+import unittest
+
+from test_setup import fixture
+from core import AWS, AWSReadError, export
+from flows import AWSWizard
+from i18n import catalog, tr, use_language
+from option_details import ACTION_GUIDES, CONSOLE_ACCESS, option_details
+from option_guides_config import GUIDES as CONFIG_GUIDES
+from option_guides_deploy import GUIDES as DEPLOY_GUIDES
+from setup import UI, Wizard
+
+
+class LanguageTests(unittest.TestCase):
+    def test_option_detail_copy_is_translated(self):
+        messages = catalog('zh-CN')
+        for guides in (CONFIG_GUIDES, DEPLOY_GUIDES, CONSOLE_ACCESS):
+            for intro, choices in guides.values():
+                for message in (intro, *(line for detail in choices.values() for line in detail)):
+                    if message:
+                        self.assertIn(message, messages)
+        for detail in ACTION_GUIDES.values():
+            for message in detail:
+                self.assertIn(message, messages)
+
+    def test_option_details_for_dynamic_titles_and_shared_prompts(self):
+        with use_language('zh-CN'):
+            title = tr('How will you create Kafka cluster {0}?', 'test-kafka')
+            details = option_details(title, [('handoff', '交接')])
+            self.assertEqual(details[0], tr('Options for {0}', title))
+            self.assertIn('交接', details)
+            self.assertTrue(any(line.startswith('适用') or line.startswith('何时') for line in details))
+
+        title = 'How do you want to continue?'
+        retry = [('retry', 'Retry')]
+        preflight = option_details(title, [*retry, ('policy', 'Review read-only policy')])
+        browser = option_details(title, [*retry, ('url', 'Use another URL')])
+        self.assertTrue(any('read-only preflight' in line for line in preflight))
+        self.assertTrue(any('checks the login page' in line for line in browser))
+
+    def test_option_details_follow_the_combined_repair_menu_and_confirmation(self):
+        with use_language('zh-CN'):
+            title = tr('Who will prepare the deployment?')
+            normal = option_details(title, [('local', '由本机执行')])
+            failed = option_details(title, [('repair', '查看修复方案')])
+            self.assertNotIn('查看修复方案', normal)
+            self.assertIn('查看修复方案', failed)
+            self.assertTrue(any('看完每项改动的影响' in line for line in failed))
+            confirm = option_details(tr('Apply the proposed repairs and retry deployment preparation?'),
+                                     [('cancel', '返回'), ('apply', '应用')])
+            self.assertIn('返回', confirm)
+            self.assertIn('应用', confirm)
+            self.assertTrue(any('自动重试部署准备' in line for line in confirm))
+            self.assertTrue(any('交给管理员' in line for line in confirm))
+
+    def test_console_installation_details_follow_handoff_and_manual_verification(self):
+        with use_language('zh-CN'):
+            title = tr('How will you install AutoMQ Console?')
+            initial = [('local', '本机代执行'), ('handoff', '交接安装包'), ('later', '稍后安装')]
+            before = option_details(title, initial)
+            after = option_details(title, [*initial, ('installed', '核对本次安装')])
+            self.assertNotIn('核对本次安装', before)
+            self.assertIn('核对本次安装', after)
+            self.assertTrue(any('与同事核对后' in line for line in after))
+            checks = option_details(tr('Has your colleague verified this Console installation?'),
+                                    [('back', '返回安装菜单'), ('verified', '已核验')])
+            self.assertTrue(any('看到的是另一个 Console' in line for line in checks))
+            self.assertTrue(any('根据你的确认继续配置 Kafka' in line for line in checks))
+
+    def test_plain_option_details_return_to_the_same_menu(self):
+        answers = iter([':options', 'api'])
+        messages = []
+        ui = UI(lambda _: next(answers), messages.append)
+        title = 'How will you open Console?'
+        options = [('url', 'Use an existing HTTPS address'), ('api', 'Use OpenAPI only')]
+        choice = ui.choose(title, lambda: options, lambda row: row[1],
+                           lambda row: row[0], options[0], refresh=False)
+        self.assertEqual(choice[0], 'api')
+        self.assertIn('Options for ' + title, messages)
+        self.assertNotIn('options', ui.step_views)
+
+    def test_cli_help_defaults_to_english_and_accepts_explicit_chinese(self):
+        setup = Path(inspect.getfile(Wizard))
+        en = subprocess.check_output([sys.executable, str(setup), '--help'], text=True)
+        zh = subprocess.check_output([sys.executable, str(setup), '--lang', 'zh-CN', '--help'], text=True)
+        self.assertIn('Interactive AWS AutoMQ setup', en)
+        self.assertIn('AWS AutoMQ 安装向导', zh)
+        self.assertIn('--instance-configs', zh)
+
+    def test_cli_quick_start_shows_commands_without_starting_setup(self):
+        setup = Path(inspect.getfile(Wizard))
+        with tempfile.TemporaryDirectory() as cwd:
+            for flags, heading, language_hint in (
+                ([], 'Start a new setup', '简体中文'),
+                (['--lang', 'zh-CN'], '开始新配置', '--lang zh-CN --output'),
+            ):
+                with self.subTest(flags=flags):
+                    result = subprocess.run([sys.executable, str(setup), *flags], cwd=cwd,
+                                            stdin=subprocess.DEVNULL, capture_output=True, text=True, check=True)
+                    self.assertEqual(result.stderr, '')
+                    self.assertIn(heading, result.stdout)
+                    self.assertIn(language_hint, result.stdout)
+                    for command in ('--output', '--deploy-from', '--open-console-from',
+                                    '--cleanup-from ./automq-deployment --preview', '--help'):
+                        self.assertIn(command, result.stdout)
+                    self.assertEqual(list(Path(cwd).iterdir()), [])
+
+    def test_menu_and_aws_error_preserve_ids_and_error_codes(self):
+        messages = []
+        with use_language('zh-CN'):
+            answers = iter(['private', 'yes'])
+            with tempfile.TemporaryDirectory() as temp:
+                wizard = AWSWizard(Path(temp) / 'bundle', UI(lambda _: next(answers), messages.append))
+                wizard.dns_mode()
+                wizard.ui.confirm(tr('Confirm configuration and reviewed policies. Creating the cluster is a later user-executed operation.'))
+            self.assertEqual(wizard.state['dns_mode'], 'private')
+            aws = AWS('us-east-1', runner=lambda *a, **k: subprocess.CompletedProcess(
+                [], 254, '', 'An error occurred (NoSuchEntity) when calling GetOpenIDConnectProvider: test'))
+            with self.assertRaises(AWSReadError) as error:
+                aws.read('iam', 'get-open-id-connect-provider')
+            self.assertEqual(error.exception.code, 'NoSuchEntity')
+            self.assertIn('失败', str(error.exception))
+        self.assertIn('DNS 模式', messages)
+        self.assertIn('yes. 确认并继续', messages)
+        self.assertEqual(tr('DNS mode'), 'DNS mode')
+
+    def test_cluster_payload_and_policy_artifacts_match_between_languages(self):
+        with tempfile.TemporaryDirectory() as temp:
+            directory = Path(temp)
+            for lang in ('en', 'zh-CN'):
+                with use_language(lang):
+                    export(directory / lang, fixture())
+            for filename in ('cluster-request.json', 'review.json', 'cluster-role-policy.json',
+                             'console-role-policy.json', 'generate-curl.sh'):
+                self.assertEqual((directory / 'en' / filename).read_bytes(), (directory / 'zh-CN' / filename).read_bytes())
+
+    def test_catalog_covers_marked_messages_and_preserves_format_parameters(self):
+        messages = catalog('zh-CN')
+        self.assertGreater(len(messages), 300)
+        for title in (*Wizard.NODE_TITLES.values(), *AWSWizard.NODE_TITLES.values()):
+            self.assertIn(title, messages)
+        self.assertEqual(AWSWizard.NODE_TITLES.keys() - AWSWizard.RETIRED_NODES, AWSWizard.NODE_PURPOSES.keys())
+        for purpose in AWSWizard.NODE_PURPOSES.values():
+            self.assertTrue(purpose.strip())
+            self.assertIn(purpose, messages)
+            self.assertTrue(messages[purpose].strip())
+        for path in Path(inspect.getfile(Wizard)).parent.glob('*.py'):
+            tree = ast.parse(path.read_text())
+            for node in ast.walk(tree):
+                if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == 'tr'
+                        and node.args and isinstance(node.args[0], ast.Constant)):
+                    continue
+                message = node.args[0].value
+                self.assertIn(message, messages, f'{path.name}:{node.lineno}')
+                if len(node.args) > 1:
+                    source = sorted(field for _, field, _, _ in Formatter().parse(message) if field is not None)
+                    target = sorted(field for _, field, _, _ in Formatter().parse(messages[message]) if field is not None)
+                    self.assertEqual(source, target, message)

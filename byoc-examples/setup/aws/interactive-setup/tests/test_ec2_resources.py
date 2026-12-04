@@ -10,9 +10,10 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from test_setup import fixture
+from test_setup import fixture, grants_for, resources_for
 from core import AWS
 from flows import AWSWizard
+from i18n import use_language
 from setup import UI
 
 
@@ -27,11 +28,12 @@ class ResourceInventory:
     def __init__(self, new):
         self.region = REGION
         self.subnets = [self.subnet(letter) for letter in ('ab' if new else 'abc')]
-        self.groups = [] if new else [self.group('broker', [22, 9090, 9102, 9103]), self.group('efs', [2049])]
+        self.groups = [] if new else [self.group('broker', [22, 9090, 9092, 9093, 9102, 9103]), self.group('efs', [2049])]
         self.zone = None if new else 'ZEXISTING'
         self.bucket = None if new else 'existing-data'
         self.roles = [] if new else ['existing-broker', 'existing-console']
         self.endpoint_routes = ['rtb-main'] if new else ['rtb-main', 'rtb-c']
+        self.public_subnet = None
         self.applied = []
 
     @staticmethod
@@ -58,6 +60,11 @@ class ResourceInventory:
     def read(self, service, operation, *args):
         if operation not in AWS.ALLOWED[service]:
             raise AssertionError(f'Wizard attempted {service} {operation}')
+        def s3_routes(table_id):
+            return [{'DestinationPrefixListId': 'pl-s3', 'GatewayId': 'vpce-existing', 'State': 'active'}] if table_id in self.endpoint_routes else []
+
+        if operation == 'describe-security-groups' and '--group-ids' in args:
+            return {'SecurityGroups': [self.group('endpoint', [443])]}
         response = {
             'get-caller-identity': {'Account': ACCOUNT},
             'describe-vpcs': {'Vpcs': [VPC]},
@@ -75,6 +82,7 @@ class ResourceInventory:
             ] if self.zone else []},
             'get-hosted-zone': {'HostedZone': {'Id': self.zone, 'Name': 'orders.internal.', 'Config': {'PrivateZone': True}},
                                 'VPCs': [{'VPCId': VPC['VpcId'], 'VPCRegion': REGION}]},
+            'list-tags-for-resources': {'ResourceTagSets': [{'ResourceId': self.zone, 'Tags': []}]},
             'list-tags-for-resource': {'ResourceTagSet': {'Tags': []}},
             'list-buckets': {'Buckets': [{'Name': name} for name in ('automq-ops-test', self.bucket) if name]},
             'get-bucket-location': {'LocationConstraint': None},
@@ -84,8 +92,8 @@ class ResourceInventory:
             'list-roles': {'Roles': [self.role(name) for name in self.roles]},
             'list-attached-role-policies': {'AttachedPolicies': [{'PolicyArn': POLICY}] if args[-1:] == ('existing-console',) else []},
             'describe-route-tables': {'RouteTables': [
-                {'RouteTableId': 'rtb-main', 'Associations': [{'Main': True}]},
-                {'RouteTableId': 'rtb-c', 'Associations': [
+                {'RouteTableId': 'rtb-main', 'Associations': [{'Main': True}], 'Routes': s3_routes('rtb-main')},
+                {'RouteTableId': 'rtb-c', 'Routes': s3_routes('rtb-c'), 'Associations': [
                     {'SubnetId': row['SubnetId']} for row in self.subnets if row['SubnetId'] == 'subnet-c'
                 ]},
             ]},
@@ -93,6 +101,9 @@ class ResourceInventory:
                 {'VpcEndpointId': 'vpce-existing', 'VpcId': VPC['VpcId'], 'VpcEndpointType': 'Gateway',
                  'ServiceName': f'com.amazonaws.{REGION}.s3', 'State': 'available',
                  'RouteTableIds': self.endpoint_routes, 'PolicyDocument': '{"Version":"2012-10-17","Statement":[]}'},
+                {'VpcEndpointId': 'vpce-ec2', 'VpcId': VPC['VpcId'], 'VpcEndpointType': 'Interface',
+                 'ServiceName': f'com.amazonaws.{REGION}.ec2', 'State': 'available', 'PrivateDnsEnabled': True,
+                 'SubnetIds': [row['SubnetId'] for row in self.subnets], 'Groups': [{'GroupId': 'sg-endpoint'}]},
             ]},
         }
         if operation == 'get-role':
@@ -101,6 +112,12 @@ class ResourceInventory:
         if operation == 'list-instance-profiles-for-role':
             assert args[-1] in self.roles
             return {'InstanceProfiles': [{'Arn': f'arn:aws:iam::{ACCOUNT}:instance-profile/{args[-1]}'}]}
+        if operation == 'describe-route-tables' and self.public_subnet:
+            response[operation]['RouteTables'].append({
+                'RouteTableId': 'rtb-public', 'Associations': [{'SubnetId': self.public_subnet}],
+                'Routes': s3_routes('rtb-public') + [
+                    {'DestinationCidrBlock': '0.0.0.0/0', 'GatewayId': 'igw-test', 'State': 'active'}],
+            })
         return deepcopy(response[operation])
 
     def apply(self, path):
@@ -108,10 +125,7 @@ class ResourceInventory:
         subprocess.run(['bash', '-n', str(path)], check=True)
         command = path.read_text()
         self.applied.append(path.name)
-        if path.name == 'prepare-subnet.sh':
-            assert f'--vpc-id {VPC["VpcId"]} --availability-zone {REGION}c --cidr-block 10.0.3.0/24' in command
-            self.subnets.append(self.subnet('c'))
-        elif path.name == 'prepare-s3-endpoint.sh':
+        if path.name == 'prepare-s3-endpoint.sh':
             assert 'modify-vpc-endpoint' in command and '--add-route-table-ids rtb-c' in command
             assert '--policy-document' not in command and '--create-vpc-endpoint' not in command
             self.endpoint_routes.append('rtb-c')
@@ -123,7 +137,7 @@ class ResourceInventory:
             assert f'--bucket {self.bucket}' in command and 'put-public-access-block' in command
         elif path.name in ('prepare-cluster-sg.sh', 'prepare-fs-sg.sh', 'prepare-console-sg.sh'):
             name, ports = {
-                'prepare-cluster-sg.sh': ('broker', [22, 9090, 9102, 9103]),
+                'prepare-cluster-sg.sh': ('broker', [22, 9090, 9092, 9093, 9102, 9103]),
                 'prepare-fs-sg.sh': ('efs', [2049]),
                 'prepare-console-sg.sh': ('console', [22, 8080]),
             }[path.name]
@@ -159,14 +173,22 @@ class ScenarioUI(UI):
             self.section_title = title
         super().heading(title, step)
 
-    def prompt(self, text, current=None):
+    def prompt(self, text, current=None, **display_options):
         if text.startswith('Enter yes to confirm'):
             return 'yes'
-        if text.startswith('Cluster name'):
+        if text == 'Enter cluster name':
             return RUN
-        if text.startswith('Expected peak BytesIn'):
+        if text == 'Console HTTPS address, for example https://console.example.com':
+            return 'https://console.example.com'
+        if text == 'Peak Kafka write rate in MiB/s':
             return '1'
+        if text == 'AWS resource tags (optional)':
+            return ''
         key = (self.step, self.section_title)
+        if key == ('Kafka node subnets', 'Kafka node subnets') and text == 'Next action':
+            assert display_options['actions'] == ['r. Refresh resources']
+            # An external network operator has added the missing subnet before the refresh.
+            self.inventory.subnets.append(self.inventory.subnet('c'))
         if key in self.answers:
             if not self.answers[key]:
                 raise AssertionError(f'Unexpected repeated prompt: {key}')
@@ -175,38 +197,80 @@ class ScenarioUI(UI):
             return current
         raise AssertionError(f'Unexpected prompt {key} {text}')
 
-    def preparation(self, path, back_label='Back to resource list'):
-        choice = super().preparation(path, back_label)
+    def preparation(self, path, back_label='Back to resource list', **display_options):
+        choice = super().preparation(path, back_label, **display_options)
         if choice == 'r':
             self.inventory.apply(path)
         return choice
 
+    def run_preparation_here(self, path, target):
+        self.confirm('Apply the verified preparation script')
+        self.inventory.apply(path)
+        return True
+
 
 class EC2ResourceStories(unittest.TestCase):
-    def run_scenario(self, new=False, managed=False):
+    def test_console_security_group_menu_names_creation_and_when_it_runs(self):
+        for select_existing in (True, False):
+            with self.subTest(select_existing=select_existing), use_language('zh-CN'), tempfile.TemporaryDirectory() as tmp:
+                inventory = ResourceInventory(new=True)
+                group = inventory.group('console', [22, 8080])
+                group['IpPermissionsEgress'] = [{'IpProtocol': '-1', 'IpRanges': [{'CidrIp': '0.0.0.0/0'}]}]
+                inventory.groups.append(group)
+                answers = iter(['existing', '1', 'yes'] if select_existing else ['create'])
+                output = []
+                ui = UI(read=lambda _: next(answers), show=output.append)
+                wizard = AWSWizard(Path(tmp) / 'out', ui)
+                wizard.aws = inventory
+                wizard.state.update(name=RUN, vpc=VPC, console_source=VPC['CidrBlock'])
+
+                wizard.console_sg()
+
+                text = '\n'.join(output)
+                self.assertIn('由向导在安装时创建 Console 安全组', text)
+                if select_existing:
+                    self.assertIn('c. 由向导创建 Console 安全组', text)
+                    self.assertEqual(wizard.state['console_security_group']['GroupId'], 'sg-console')
+                else:
+                    self.assertTrue(wizard.state['console_security_group']['CreateAtInstall'])
+                self.assertNotIn('c. 准备 Console 安全组', text)
+
+    def run_scenario(self, new=False, managed=False, public_console=False):
         inventory = ResourceInventory(new)
+        if public_console:
+            inventory.public_subnet = 'subnet-b'
+            inventory.endpoint_routes.append('rtb-public')
         choose = {
-            ('Choose Console', 'Console environment'): ['new' if new else 'existing'],
+            ('Choose AutoMQ Console', 'Which Console will manage your cluster?'): ['new' if new else 'existing'],
             ('Choose VPC', 'Select VPC'): [VPC['VpcId']],
-            ('Availability zones', 'Availability-zone layout'): ['3'],
-            ('Compute subnets', 'Compute subnets'): ['c', '1,2,3'] if new else ['1,2,3'],
-            ('Compute subnets', 'New subnet AZ'): ['us-east-1c', '10.0.3.0/24'],
-            ('WAL storage', 'WAL storage'): ['FSWAL'],
-            ('Instance type', 'Instance type available in every selected AZ'): ['r6i.large'],
-            ('DNS mode', 'DNS mode'): ['public' if managed else 'private'],
-            ('DNS resources', 'Select private hosted zone'): ['c', 'ZPREPARED'] if new else ['ZEXISTING'],
-            ('Data Bucket', 'Data Bucket'): ['existing', 'c', f'automq-setup-{RUN}-{ACCOUNT}-{REGION}'] if new
+            ('Kafka cluster availability zones', 'How many availability zones should the Kafka cluster run in?'): ['3'],
+            ('Kafka node subnets', 'Kafka node subnets'): ['r', '1,2,3'] if new else ['1,2,3'],
+            ('Kafka write-ahead log (WAL)', 'WAL storage'): ['FSWAL'],
+            ('Kafka node instance type', 'Instance type available in every selected AZ'): ['r6i.large'],
+            ('Kafka DNS mode', 'DNS mode'): ['public' if managed else 'private'],
+            ('Kafka DNS resources', 'How should Kafka get a private hosted zone?'): ['create' if new else 'reuse'],
+            ('Kafka DNS resources', 'Select private hosted zone'): ['ZPREPARED'] if new else ['ZEXISTING'],
+            ('Kafka DNS resources', 'Create a Kafka private hosted zone'): ['copy'] if new else [],
+            ('AWS network access for Console and Kafka', 'Review network requirements'): ['local'] if new else [],
+            ('Kafka data bucket', 'Data Bucket'): ['existing', 'c', f'automq-setup-{RUN}-{ACCOUNT}-{REGION}'] if new
                                            else ['managed'] if managed else ['existing', 'existing-data'],
             ('Cluster security group', 'Security group preparation'): ['managed' if managed else 'existing'],
             ('Cluster security group', 'Security groups'): ['c', '1'] if new else ['1'],
-            ('File system subnets', 'EFS mount-target subnets'): ['1,2,3'],
-            ('File system security group', 'Security group preparation'): ['managed' if managed else 'existing'],
-            ('File system security group', 'Security groups'): ['c', '2'] if new else ['2'],
-            ('Console subnet', 'Console subnet'): ['1'],
+            ('EFS mount target subnets', 'EFS mount-target subnets'): ['1,2,3'],
+            ('WAL file system security group', 'Security group preparation'): ['managed' if managed else 'existing'],
+            ('WAL file system security group', 'Security groups'): ['c', '2'] if new else ['2'],
+            ('Console subnet', 'Console subnet'): [] if new else ['1'],
+            ('Console subnet', 'Where should the EC2 Console run?'): ['reuse'] if new else [],
             ('Console security group', 'Select Console security group'): ['c', 'sg-console'],
             ('Console SSH key pair', 'Select SSH key pair (private key stays with you)'): ['existing-key'],
-            ('AutoMQ Cluster Role', 'Select Role'): ['c', f'automq-setup-{RUN}-cluster-role'] if new else ['existing-broker'],
-            ('Console Role', 'Select Role'): ['c', f'automq-setup-{RUN}-console-role'] if new else ['existing-console'],
+            ('Console SSH key pair', 'How will you provide the Console SSH key?'): ['existing'],
+            ('Console Web UI access', 'How will you open Console?'): [
+                'public-ssh' if public_console else 'private' if new else 'url'],
+            ('Kafka cluster IAM role', 'How should Kafka get its IAM role?'): ['new' if new else 'existing'],
+            ('Kafka cluster IAM role', 'Select Role'): [] if new else ['existing-broker'],
+            ('Console IAM role', 'How should AutoMQ Console get its IAM role?'): ['new'] if new else [],
+            ('Console IAM role', 'Select Role'): [] if new else ['existing-console'],
+            ('Review and prepare the deployment', 'How will you run this deployment?'): ['later'],
         }
         home = dict(fixture()['home'], clientId='test-id', clientSecret='test-secret')
         config = base64.b64encode(json.dumps(home).encode()).decode()
@@ -214,26 +278,34 @@ class EC2ResourceStories(unittest.TestCase):
         public_dns = {'hostedZoneId': 'ZPUBLIC', 'crossAccountRole': 'arn:aws:iam::999999999999:role/dns'}
         with tempfile.TemporaryDirectory() as tmp, patch('setup.read_home_command', return_value=command), \
                 patch('home.prepare_public_dns', return_value=public_dns) as home_dns, \
-                patch('getpass.getpass', return_value='test-password-long'):
+                patch('getpass.getpass', return_value='test-password-long'), \
+                patch('eks_endpoint_access.current_public_ipv4', return_value='8.8.4.4'):
             output = Path(tmp) / 'bundle'
             ui = ScenarioUI(inventory, choose)
             wizard = AWSWizard(output, ui, aws_factory=lambda _: inventory, home_reader=lambda _: {'available': True})
-            wizard.run()
+            if public_console:
+                with patch.object(wizard, 'console_web', side_effect=KeyboardInterrupt):
+                    with self.assertRaises(KeyboardInterrupt):
+                        wizard.run(persist=True)
+                wizard = AWSWizard(output, ui, aws_factory=lambda _: inventory, resume=True)
+                wizard.run(persist=True, resume=True)
+            else:
+                wizard.run()
             body = json.loads((output / 'cluster-request.json').read_text())
             review = json.loads((output / 'review.json').read_text())
             console_policy = json.loads((output / 'console-role-policy.json').read_text())
+            plan = json.loads((output / 'deployment-preparation' / 'preparation-plan.json').read_text())
+            role_names = [f'automq-setup-{RUN}-{purpose}' for purpose in ('cluster-role', 'console-role')] if new else inventory.roles
             spec = body['spec']
-            sids = {statement['Sid'] for statement in console_policy['Statement']}
-            actions = {action for statement in console_policy['Statement'] for action in statement['Action']}
-            self.assertEqual('CreateDataBucket' in sids, managed)
-            self.assertEqual('ec2:CreateSecurityGroup' in actions, managed)
-            self.assertEqual(spec['instanceRole'], inventory.roles[0])
+            self.assertEqual('arn:aws:s3:::automq-data-*' in resources_for(console_policy, 's3:CreateBucket'), managed)
+            self.assertEqual(bool(grants_for(console_policy, 'ec2:CreateSecurityGroup')), managed)
+            self.assertEqual(spec['instanceRole'], role_names[0])
             self.assertEqual([x['subnet'] for x in spec['networks']], ['subnet-a', 'subnet-b', 'subnet-c'])
             self.assertEqual(spec['fileSystemForFsWal']['subnetIds'], ['subnet-a', 'subnet-b', 'subnet-c'])
             self.assertEqual((output / 'install-console.sh').exists(), new)
             self.assertTrue((output / 'generate-curl.sh').is_file())
             self.assertFalse((output / 'prepare-s3-endpoint.sh').exists())
-            for role, purpose in zip(inventory.roles, ('cluster-role', 'console-role')):
+            for role, purpose in zip(role_names, ('cluster-role', 'console-role')):
                 authorization = (output / f'authorize-{purpose}.sh').read_text()
                 self.assertIn('aws iam attach-role-policy', authorization)
                 self.assertIn(f'--role-name {role} --policy-arn', authorization)
@@ -242,7 +314,7 @@ class EC2ResourceStories(unittest.TestCase):
                 self.assertEqual(spec['dataBuckets'], [])
                 self.assertNotIn('securityGroups', spec)
                 self.assertEqual(body['features']['inboundRules'], [
-                    {'listenerName': 'BROKER_SASL', 'cidrs': ['10.0.0.0/16']}
+                    {'listenerName': 'PLAINTEXT', 'cidrs': ['10.0.0.0/16']}
                 ])
                 self.assertNotIn('securityGroups', spec['fileSystemForFsWal'])
                 home_dns.assert_called_once()
@@ -257,13 +329,25 @@ class EC2ResourceStories(unittest.TestCase):
             self.assertEqual(review['vpcServiceAccess']['s3Gateways'][0]['VpcEndpointId'], 'vpce-existing')
             if new:
                 launch = (output / 'prepare-console-ec2.sh').read_text()
-                self.assertIn(f'instance-profile/{inventory.roles[1]}', launch)
-                self.assertIn('--key-name existing-key', launch)
+                self.assertIn(f'instance-profile/{role_names[1]}', launch)
+                for planned_role, name in zip(plan['roles'], role_names):
+                    self.assertTrue(planned_role['create'])
+                    self.assertEqual(planned_role['instanceProfile']['arn'], f'arn:aws:iam::{ACCOUNT}:instance-profile/{name}')
+                if public_console:
+                    self.assertEqual(review['consoleAccess'], {'mode': 'public-ssh', 'sourceCidr': '8.8.4.4/32'})
+                    self.assertEqual(review['configurationSummary']['consoleSubnet'], 'subnet-b')
+                    self.assertIn('--subnet-id subnet-b', launch)
+                    self.assertIn('--associate-public-ip-address', launch)
+                    self.assertIn('prepare-console-security-group.sh', launch)
+                    self.assertNotIn('--key-name existing-key', launch)
+                else:
+                    self.assertIn('--subnet-id subnet-a', launch)
+                    self.assertIn('--key-name existing-key', launch)
                 self.assertCountEqual(inventory.applied, [
-                    'prepare-subnet.sh', 'prepare-private-zone.sh', 'prepare-data-bucket.sh', 'prepare-cluster-sg.sh',
+                    'prepare-private-zone.sh', 'prepare-data-bucket.sh', 'prepare-cluster-sg.sh',
                     'prepare-fs-sg.sh', 'prepare-console-sg.sh', 'prepare-s3-endpoint.sh',
-                    'prepare-cluster-role.sh', 'prepare-console-role.sh',
                 ])
+                self.assertFalse((output / 'prepare-subnet.sh').exists())
             else:
                 self.assertIn(POLICY, json.dumps(console_policy))
                 self.assertEqual(inventory.applied, [])
@@ -274,6 +358,25 @@ class EC2ResourceStories(unittest.TestCase):
 
     def test_prepare_missing_resources_and_refresh(self):
         self.run_scenario(new=True)
+
+    def test_public_console_resumes_before_web_access_and_exports_the_default_subnet(self):
+        self.run_scenario(new=True, public_console=True)
+
+    def test_public_console_default_ignores_a_remembered_private_kafka_subnet(self):
+        inventory = ResourceInventory(new=False)
+        inventory.public_subnet = 'subnet-b'
+        for kafka_subnets in (inventory.subnets[:2], inventory.subnets[:1]):
+            with self.subTest(shared_public=len(kafka_subnets) > 1), tempfile.TemporaryDirectory() as temp:
+                messages = []
+                ui = UI(read=lambda _: '', show=messages.append)
+                wizard = AWSWizard(Path(temp) / 'out', ui)
+                wizard.aws = inventory
+                wizard.state.update(vpc=VPC, subnets=kafka_subnets, node_count=3,
+                                    _multi_choices={'Public subnet for Console': [inventory.subnets[0]]})
+                selected = wizard.discover_public_console_subnet()
+                self.assertEqual(selected['SubnetId'], 'subnet-b')
+                self.assertNotIn('subnet-a', '\n'.join(messages))
+                self.assertEqual('Selected Kafka subnet' in '\n'.join(messages), len(kafka_subnets) > 1)
 
     def test_reuse_console_and_network_with_cmp_managed_dependencies(self):
         self.run_scenario(managed=True)

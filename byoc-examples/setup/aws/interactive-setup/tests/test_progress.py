@@ -48,11 +48,15 @@ class RichDisplayTests(unittest.TestCase):
         payload = 'aws example --value "[red]' + 'x' * 100 + '[/red]"'
         display(payload)
         display('{"Resource": ["arn:aws:s3:::bucket/*"]}')
+        prose = 'Run the script from a machine that can reach the EKS API.'
+        display.prose(prose)
         with operation(display, 'Checking config'):
             pass
         output = stream.getvalue()
         self.assertIn(payload + '\n', output)
         self.assertIn('{"Resource": ["arn:aws:s3:::bucket/*"]}\n', output)
+        self.assertNotIn(prose, output)
+        self.assertIn(prose, ' '.join(output.split()))
         self.assertNotIn('\x1b', output)
         self.assertIn('Done: Checking config', output)
 
@@ -84,9 +88,11 @@ class CommandViewTests(unittest.TestCase):
                 path = Path(temp) / 'prepare.sh'
                 path.write_text('echo "prepare resource"\n')
                 output, calls = [], []
-                answers = iter(['c', 'invalid', action, '1'])
+                answers = iter(['c', 'd', 'invalid', action, '1'])
                 def read(_):
                     value = next(answers)
+                    if value == 'd':
+                        self.assertNotIn('echo "prepare resource"', output)
                     if value == 'invalid':
                         self.assertEqual(output.count('Resources'), 1)
                         self.assertIn('echo "prepare resource"', output)

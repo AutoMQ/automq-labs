@@ -4,6 +4,8 @@
     "cpu": 2,
     "memoryGiB": 16,
     "architecture": "x86",
+    "bandwidthMiBps": 400,
+    "ebsWriteMiBps": 60,
     "walModes": [
       "EBSWAL"
     ]
@@ -13,6 +15,8 @@
     "cpu": 2,
     "memoryGiB": 16,
     "architecture": "x86",
+    "bandwidthMiBps": 100,
+    "ebsWriteMiBps": 30,
     "walModes": [
       "EBSWAL"
     ]
@@ -22,6 +26,8 @@
     "cpu": 4,
     "memoryGiB": 16,
     "architecture": "arm",
+    "bandwidthMiBps": 240,
+    "directWriteMiBps": 40,
     "walModes": [
       "S3WAL"
     ]
@@ -31,6 +37,8 @@
     "cpu": 8,
     "memoryGiB": 32,
     "architecture": "arm",
+    "bandwidthMiBps": 480,
+    "directWriteMiBps": 80,
     "walModes": [
       "S3WAL"
     ]
@@ -40,6 +48,8 @@
     "cpu": 8,
     "memoryGiB": 16,
     "architecture": "arm",
+    "bandwidthMiBps": 320,
+    "ebsWriteMiBps": 60,
     "walModes": [
       "EBSWAL"
     ]
@@ -49,6 +59,8 @@
     "cpu": 16,
     "memoryGiB": 64,
     "architecture": "arm",
+    "bandwidthMiBps": 960,
+    "directWriteMiBps": 160,
     "walModes": [
       "S3WAL"
     ]

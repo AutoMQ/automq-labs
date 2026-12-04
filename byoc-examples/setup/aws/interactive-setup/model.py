@@ -2,6 +2,7 @@
 import copy
 import json
 import math
+from i18n import tr
 from core import SetupError
 
 SYSTEM_LISTENER_NAMES = {
@@ -10,6 +11,12 @@ SYSTEM_LISTENER_NAMES = {
     'SASL_SSL': 'BROKER_SASL_SSL',
     'SSL': 'BROKER_MTLS',
 }
+
+EFS_MAX_THROUGHPUT = 1024
+FSX_TIERS = ((384, 150), (768, 300), (1536, 600))
+FSX_MAX_FILE_SYSTEMS = 16
+MAX_NODE_COUNT = 100
+TARGET_UTILIZATION = 0.8
 
 
 def cluster_version(home):
@@ -22,43 +29,80 @@ def load_instance_configs(path):
         values = {}
         for key, value in pairs:
             if key in values:
-                raise SetupError('Instance config keys must be unique.')
+                raise SetupError(tr('The instance configuration JSON contains a duplicate key. Keep one value for each key, then restart with the corrected file.'))
             values[key] = value
         return values
 
     try:
         configs = json.loads(path.read_text(encoding='utf-8'), object_pairs_hook=unique_keys)
-    except (OSError, ValueError):
-        raise SetupError('Read a UTF-8 JSON file containing instance config key/value pairs.') from None
+    except json.JSONDecodeError as error:
+        raise SetupError(tr('The instance configuration JSON could not be parsed at line {0}, column {1}. Correct its syntax, then restart with the file.',
+                            error.lineno, error.colno)) from None
+    except UnicodeDecodeError:
+        raise SetupError(tr('The instance configuration file is not UTF-8. Save it as UTF-8 JSON, then restart with the corrected file.')) from None
+    except OSError:
+        raise SetupError(tr('The instance configuration file could not be opened. Pass the path to a local JSON file readable by the user running the wizard.')) from None
     if not isinstance(configs, dict) or any(
         not key or key != key.strip() or not isinstance(value, str)
         for key, value in configs.items()
     ):
-        raise SetupError('Instance configs require a JSON object with non-empty keys and string values.')
+        raise SetupError(tr('Use a JSON object containing non-empty configuration names and string values, such as {"name":"value"}. Correct the file and pass it to the wizard again.'))
     return configs
+
+
+def filesystem_peak_limit(kind):
+    if kind == 'EFS_PROVISIONED':
+        return (EFS_MAX_THROUGHPUT - 8) / 2.5
+    return FSX_TIERS[-1][1] * FSX_MAX_FILE_SYSTEMS
 
 
 def filesystem(peak, kind):
     if kind == 'EFS_PROVISIONED':
+        if peak > filesystem_peak_limit(kind):
+            raise SetupError(tr('The estimated peak write rate is {0} MiB/s. This EFS WAL configuration supports up to {1} MiB/s. Choose another WAL or correct the peak write estimate.',
+                                peak, filesystem_peak_limit(kind)))
         throughput = max(10, math.ceil(2.5 * peak + 8))
-        if throughput > 1024:
-            raise SetupError('EFS requires more than the supported 1024 MiB/s. Go Back to change WAL or peak demand.')
         return {'fileSystemType': kind, 'throughputMiBpsPerFileSystem': throughput, 'fileSystemCount': 1}
-    for throughput, capacity in [(384, 150), (768, 300), (1536, 600)]:
+    for throughput, capacity in FSX_TIERS:
         count = math.ceil(peak / capacity)
-        if count <= 16:
+        if count <= FSX_MAX_FILE_SYSTEMS:
             return {'fileSystemType': 'ONTAP_V2', 'throughputMiBpsPerFileSystem': throughput, 'fileSystemCount': count}
-    raise SetupError('FSx demand exceeds 9600 MiB/s of AutoMQ BytesIn.')
+    raise SetupError(tr('The estimated peak write rate is {0} MiB/s. FSx for NetApp ONTAP WAL supports up to {1} MiB/s in this configuration. Choose a different WAL or correct the estimate.',
+                        peak, filesystem_peak_limit(kind)))
+
+
+def estimated_node_count(instance, wal, write, read, replay, zones):
+    # AWS network amplification from the AutoMQ capacity review model.
+    ingress_factor, egress_factor, ingress_fixed, egress_fixed = {
+        'EBSWAL': (2, 3, 0, 0),
+        'S3WAL': (4.67, 4, 0, 0),
+        'FSWAL': (5, 4.5, 8, 4),
+    }[wal]
+    ingress = ingress_factor * write + ingress_fixed + replay
+    egress = egress_factor * write + egress_fixed + read + replay
+    bandwidth = instance['bandwidthMiBps']
+    if wal == 'EBSWAL':
+        # Use the TLS benchmark where available and a conservative 80 MiB/s WAL cap.
+        write_capacity = instance.get('ebsWriteMiBps', min(instance['cpu'] * 40, 80))
+    else:
+        write_capacity = instance.get('directWriteMiBps', instance['cpu'] * 10)
+    load = max(ingress / bandwidth, egress / bandwidth, write / write_capacity) / TARGET_UTILIZATION
+    # Account for the three controller nodes and estimated broker traffic skew.
+    nodes = (load - 0.3) / 0.9
+    if nodes > MAX_NODE_COUNT:
+        return None
+    count = max(3, math.ceil(nodes / zones) * zones)
+    return count if count <= MAX_NODE_COUNT else None
 
 
 def listeners(transport, auth):
     t, a = set(transport), set(auth)
     if not t or not a or t - {'plaintext', 'tls'} or a - {'sasl', 'anonymous', 'mtls'}:
-        raise SetupError('Choose at least one supported transport and authentication method.')
+        raise SetupError(tr('Choose at least one supported transport and authentication method.'))
     if ('plaintext' in t and not a & {'sasl', 'anonymous'} or
         'tls' in t and not a & {'sasl', 'mtls'} or
         'anonymous' in a and 'plaintext' not in t or 'mtls' in a and 'tls' not in t):
-        raise SetupError('Incompatible transport/authentication combination. Anonymous requires plaintext; mTLS requires TLS; TLS needs SASL or mTLS.')
+        raise SetupError(tr('The selected authentication does not cover all Kafka transports. Select SASL to cover both transports, or use Anonymous with plaintext and Mutual TLS with TLS. Return to Kafka transport to change the enabled transports.'))
     return [{'protocol': p, 'port': port} for trans, method, p, port in [
         ('plaintext', 'sasl', 'SASL_PLAINTEXT', 9102), ('plaintext', 'anonymous', 'PLAINTEXT', 9092),
         ('tls', 'sasl', 'SASL_SSL', 9112), ('tls', 'mtls', 'SSL', 9122)] if trans in t and method in a]
@@ -67,7 +111,7 @@ def listeners(transport, auth):
 def request(state):
     networks = state.get('subnets', [state['subnet']])
     spec = {'pricingMode': 'UsageBased', 'reservedNodeCount': state.get('node_count', 3),
-            'nodeConfig': {**state.get('payment', {'paymentType': 'ON_DEMAND'}), 'instanceTypes': [state['instance_type']]},
+            'nodeConfig': {'paymentType': 'ON_DEMAND', 'instanceTypes': [state['instance_type']]},
             'provider': 'aws', 'region': state['home']['region'], 'scope': state['account'],
             'vpc': state['vpc']['VpcId'], 'deployType': state.get('deploy_type', 'IAAS'),
             'networks': [{'zone': x['AvailabilityZone'], 'zoneId': x['AvailabilityZoneId'], 'subnet': x['SubnetId']} for x in networks],
@@ -96,11 +140,11 @@ def request(state):
         material = state.get('tls_material', {})
         if state.get('dns_mode') != 'public':
             if not material.get('certificateChain') or not material.get('privateKey'):
-                raise SetupError('Private-zone TLS requires the server certificate chain and private key.')
+                raise SetupError(tr('The deployment request is missing the server certificate chain or private key for private DNS. Return to the TLS file steps and supply both matching PEM files before reviewing the deployment again.'))
             security.update(certificateChain=material['certificateChain'], privateKey=material['privateKey'])
         ca = material.get('certificateAuthority')
         if 'mtls' in auth and not ca:
-            raise SetupError('mTLS requires a CA trust bundle.')
+            raise SetupError(tr('The deployment request has mutual TLS enabled without a client CA bundle. Return to CA bundle for Kafka TLS and select the PEM bundle that trusts the client certificates.'))
         if ca and ('mtls' in auth or state.get('dns_mode') != 'public'):
             security['certificateAuthority'] = ca
     features = {'walMode': state.get('wal', 'EBSWAL'), 'schemaRegistryEnabled': state.get('schema', False), 'security': security}

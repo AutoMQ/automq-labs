@@ -1,5 +1,5 @@
 ---
-last_updated: 2026-11-20
+last_updated: 2026-12-02
 ---
 
 # EC2 setup regression cases
@@ -39,7 +39,7 @@ a private access route and an EC2 key pair ready.
 
 | Case | Select in the guide | Evidence to check |
 | --- | --- | --- |
-| Provision new resources | New EC2 Console and three AZs with one Broker each. Prepare the subnets, S3 Gateway Endpoint, EC2 roles and profiles, and Console security group with the generated scripts. Select a CMP-managed data bucket and Broker and EFS security groups, EFS WAL, Public DNS, SASL over TLS, and mTLS. Supply the client CA. | Check the Console launch receipt and profile, managed bucket and groups, and VPC CIDRs on both listeners. Verify Home supplies the server certificate and EFS has an available mount target in each AZ. Verify Kafka in both directions and reject mTLS connections with no client certificate. |
+| Provision new resources with all compatible features enabled | New EC2 Console and three AZs with one Broker each. Prepare the subnets in AWS before selecting them. Use the generated scripts for the S3 Gateway Endpoint, EC2 roles and profiles, and Console security group. Select a CMP-managed data bucket and Broker and EFS security groups, EFS WAL and Public DNS. Enable plaintext and TLS with SASL, anonymous and mTLS, supply the client CA, and enable Schema Registry and AMP Remote Write. | Check the Console launch receipt and profile, managed bucket and groups, and listener CIDRs. Verify Home supplies the server certificate and EFS has a mount target in each AZ. Verify Kafka read/write on all four listeners, mTLS rejection without a client certificate, schema registration and readback, and metric ingestion in the selected AMP workspace. |
 | Reuse customer resources | Existing Console, compute subnets, S3 Gateway Endpoint, an unused user-owned data bucket, associated Private Hosted Zone, Broker security group, and EC2 IAM roles. Select single-AZ EBS WAL and SASL over TLS. Supply a server certificate and key for the existing zone. | Skip resource preparation. Match the signed request and live cluster to the existing bucket, zone, subnets, group, and Broker Role. Verify TLS hostnames and Kafka read and write. |
 
 Both cases use the generated authorization and signed create commands. Check
@@ -64,8 +64,8 @@ The reuse case passed in AWS with three Brokers, private TLS on all three
 endpoints, and a Kafka round trip. Earlier cloud runs covered new Console
 installation with a CMP-managed bucket and, in a separate cluster, three-AZ
 EFS and both Public DNS TLS listeners with a user-owned bucket and Broker
-group. The new-resource release case combines those paths and is pending its
-first full cloud run.
+group. The full new-resource release case, including all four listeners,
+Schema Registry and AMP, is pending its first cloud run.
 
 The guide supports reusing EFS and FSx subnets and security groups. CMP
 provisions the file system when creating the cluster.

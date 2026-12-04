@@ -1,16 +1,18 @@
+from http.client import IncompleteRead
 from itertools import product
 import json
 from pathlib import Path
 import subprocess
 import tempfile
 import unittest
+from urllib.error import HTTPError
 from unittest.mock import MagicMock, patch
 
-from test_setup import fixture
+from test_setup import fixture, grants_for, resources_for
 from certificates import verify_server_chain
 from core import AWS, SetupError, policies, request_body
 from flows import AWSWizard
-from home import prepare_public_dns
+from home import prepare_public_dns, read_subscription, subscription_status
 from model import listeners
 from resources import sg_command, sg_rules, validate_sg
 from setup import UI
@@ -63,41 +65,29 @@ class EC2CreateBranches(unittest.TestCase):
                         {'listenerName': name, 'cidrs': state['client_cidrs']} for name in names
                     ])
                 cluster, console = policies(state)
-                cluster_sids = {entry['Sid']: entry for entry in cluster['Statement']}
-                console_sids = {entry['Sid']: entry for entry in console['Statement']}
-                console_actions = {action for entry in console['Statement'] for action in entry['Action']}
-                self.assertEqual('ec2:CreateSecurityGroup' in console_actions, not existing_sg)
-                if bucket:
-                    self.assertEqual(console_sids['ReadDataBucket']['Resource'], ['arn:aws:s3:::user-data'])
-                    self.assertNotIn('CreateDataBucket', console_sids)
-                else:
-                    self.assertIn('CreateDataBucket', console_sids)
-                if dns == 'public':
-                    self.assertEqual(console_sids['AssumeHomeDNSRole']['Resource'], [role])
-                    self.assertNotIn('ManagePrivateDNS', console_sids)
-                    self.assertEqual(cluster_sids['TlsAssumeRole']['Resource'], [role])
-                    if 'tls' in transport:
-                        self.assertEqual(cluster_sids['TlsDns']['Resource'], ['arn:aws:route53:::hostedzone/ZTEST'])
-                        self.assertCountEqual(cluster_sids['TlsDns']['Action'], [
-                            'route53:GetHostedZone', 'route53:ListResourceRecordSets', 'route53:ChangeResourceRecordSets'
-                        ])
-                    else:
-                        self.assertNotIn('TlsDns', cluster_sids)
-                else:
-                    self.assertEqual(console_sids['ManagePrivateDNS']['Resource'], ['arn:aws:route53:::hostedzone/ZTEST'])
-                    self.assertNotIn('AssumeHomeDNSRole', console_sids)
-                    if 'tls' in transport:
-                        self.assertEqual(cluster_sids['TlsAssumeRole']['Action'], ['sts:AssumeRole'])
-                        self.assertEqual(cluster_sids['TlsAssumeRole']['Resource'], [state['cluster_role']['Arn']])
-                    else:
-                        self.assertNotIn('TlsAssumeRole', cluster_sids)
+                self.assertEqual(bool(grants_for(console, 'ec2:CreateSecurityGroup')), not existing_sg)
+                ops_bucket = 'arn:aws:s3:::' + state['home']['opsBucket']['bucketName']
+                data_bucket = 'arn:aws:s3:::' + (bucket or 'automq-data-*')
+                self.assertEqual(resources_for(console, 's3:ListBucket'), {ops_bucket, data_bucket})
+                self.assertEqual(resources_for(console, 's3:CreateBucket'),
+                                 {ops_bucket} if bucket else {ops_bucket, data_bucket})
+                zone = 'arn:aws:route53:::hostedzone/ZTEST'
+                self.assertEqual(resources_for(console, 'route53:ChangeResourceRecordSets'),
+                                 {zone} if dns == 'private' else set())
+                self.assertEqual(resources_for(console, 'sts:AssumeRole'), {role} if dns == 'public' else set())
+                expected_role = {role} if dns == 'public' else set()
+                if dns == 'private' and 'tls' in transport:
+                    expected_role = {state['cluster_role']['Arn']}
+                self.assertEqual(resources_for(cluster, 'sts:AssumeRole'), expected_role)
+                for action in ('route53:GetHostedZone', 'route53:ListResourceRecordSets', 'route53:ChangeResourceRecordSets'):
+                    self.assertEqual(resources_for(cluster, action), {zone} if dns == 'private' or 'tls' in transport else set())
 
     def test_incomplete_tls_inputs_are_rejected_before_serializing(self):
         state = dict(fixture(), transport=['tls'], auth=['sasl'], dns_mode='private')
         with self.assertRaisesRegex(SetupError, 'server certificate'):
             request_body(state)
         state.update(auth=['mtls'], dns_mode='public')
-        with self.assertRaisesRegex(SetupError, 'CA trust bundle'):
+        with self.assertRaisesRegex(SetupError, 'mutual TLS enabled without a client CA bundle'):
             request_body(state)
 
     def test_existing_sg_uses_selected_cidrs_and_does_not_override_them(self):
@@ -131,6 +121,35 @@ class EC2CreateBranches(unittest.TestCase):
         self.assertEqual(json.loads(opener.open.call_args.args[0].data), {'enableTls': False})
         self.assertEqual(prepared, {'hostedZoneId': 'ZTEST', 'crossAccountRole': reply['crossAccountRole']})
 
+    def test_home_errors_distinguish_subscription_auth_from_unconfirmed_dns(self):
+        home = {'clientId': 'demo', 'clientSecret': 'private-fixture-data'}
+        opener = MagicMock()
+        opener.open.side_effect = [
+            HTTPError('https://console.example.com', 403, 'private-fixture-data', None, None),
+            TimeoutError('private-fixture-data'),
+        ]
+        with patch('home.urllib.request.build_opener', return_value=opener):
+            with self.assertRaisesRegex(SetupError, 'Replace installation command') as denied:
+                read_subscription(home)
+            with self.assertRaisesRegex(SetupError, 'DNS zone or role may already exist') as pending:
+                prepare_public_dns(home)
+        self.assertNotIn(home['clientSecret'], str(denied.exception))
+        self.assertNotIn(home['clientSecret'], str(pending.exception))
+
+    def test_partial_home_response_is_a_transport_error_not_a_missing_subscription(self):
+        home = {'clientId': 'demo', 'clientSecret': 'private-fixture-data'}
+        opener = MagicMock()
+        opener.open.return_value.__enter__.return_value.read.side_effect = IncompleteRead(b'private-fixture-data')
+        with patch('home.urllib.request.build_opener', return_value=opener):
+            with self.assertRaisesRegex(SetupError, 'could not complete the subscription request') as read_error:
+                read_subscription(home)
+            with self.assertRaisesRegex(SetupError, 'DNS zone or role may already exist') as write_error:
+                prepare_public_dns(home)
+        for error in (read_error.exception, write_error.exception):
+            self.assertNotIn('private-fixture-data', str(error))
+        with self.assertRaisesRegex(SetupError, 'did not return a readable subscription record'):
+            subscription_status([])
+
     def test_buckets_tagged_as_managed_are_rejected(self):
         reader = MagicMock(spec=AWS)
         reader.region = 'us-east-1'
@@ -145,38 +164,40 @@ class EC2CreateBranches(unittest.TestCase):
             wizard.state = fixture()
             wizard.aws = reader
             wizard.option = MagicMock(return_value='existing')
-            with self.assertRaisesRegex(SetupError, 'CMP-managed'):
+            with self.assertRaisesRegex(SetupError, 'old-managed-data is tagged as managed by AutoMQ Console'):
                 wizard.data_bucket()
 
     def test_bucket_reuse_requires_same_region_and_safe_lifecycle(self):
         cases = [
-            ('selected Region', [{'LocationConstraint': 'us-west-2'}]),
-            ('Bucket lifecycle', [{'LocationConstraint': None}, {'TagSet': []},
+            ('existing-data is in us-west-2. Kafka requires a data bucket in us-east-1', [{'LocationConstraint': 'us-west-2'}]),
+            ('enabled lifecycle actions that can affect Kafka data: Expiration', [{'LocationConstraint': None}, {'TagSet': []},
                                   {'Rules': [{'Status': 'Enabled', 'Expiration': {'Days': 1}}]}]),
+            ('AWS did not return a usable Rules list', [{'LocationConstraint': None}, {'TagSet': []}, {}]),
         ]
         for message, responses in cases:
             with self.subTest(message=message), tempfile.TemporaryDirectory() as temp:
                 wizard = AWSWizard(Path(temp) / 'out', ui=MagicMock())
-                wizard.state = fixture()
+                wizard.state = dict(fixture(), data_bucket='previously-verified')
                 wizard.option = MagicMock(return_value='existing')
                 wizard.ui.choose.return_value = {'Name': 'existing-data'}
                 wizard.aws = MagicMock(spec=AWS, region='us-east-1')
                 wizard.aws.read.side_effect = responses
                 with self.assertRaisesRegex(SetupError, message):
                     wizard.data_bucket()
-                self.assertIsNone(wizard.state['data_bucket'])
+                self.assertEqual(wizard.state['data_bucket'], 'previously-verified')
 
     def test_private_zone_reuse_requires_vpc_association(self):
         with tempfile.TemporaryDirectory() as temp:
             wizard = AWSWizard(Path(temp) / 'out', ui=MagicMock())
             wizard.state = dict(fixture(), dns_mode='private')
-            wizard.ui.choose.return_value = {'HostedZoneId': 'ZOTHER'}
+            wizard.ui.choose.side_effect = [('reuse', 'Reuse an existing private hosted zone'),
+                                           {'HostedZoneId': 'ZOTHER'}]
             wizard.aws = MagicMock(spec=AWS, region='us-east-1')
             wizard.aws.read.return_value = {
                 'HostedZone': {'Id': 'ZOTHER', 'Config': {'PrivateZone': True}},
                 'VPCs': [{'VPCId': 'vpc-other', 'VPCRegion': 'us-east-1'}],
             }
-            with self.assertRaisesRegex(SetupError, 'associated with this VPC'):
+            with self.assertRaisesRegex(SetupError, 'ZOTHER is not a private zone associated with VPC vpc-123'):
                 wizard.dns()
 
     def test_zones_tagged_as_managed_are_rejected(self):
@@ -188,12 +209,13 @@ class EC2CreateBranches(unittest.TestCase):
             {'ResourceTagSet': {'Tags': [{'Key': 'automqVendor', 'Value': 'automq'}]}},
         ]
         ui = MagicMock()
-        ui.choose.return_value = {'HostedZoneId': '/hostedzone/ZTEST'}
+        ui.choose.side_effect = [('reuse', 'Reuse an existing private hosted zone'),
+                                 {'HostedZoneId': '/hostedzone/ZTEST'}]
         with tempfile.TemporaryDirectory() as temp:
             wizard = AWSWizard(Path(temp) / 'out', ui=ui)
             wizard.state = dict(fixture(), dns_mode='private')
             wizard.aws = reader
-            with self.assertRaisesRegex(SetupError, 'CMP-managed'):
+            with self.assertRaisesRegex(SetupError, 'ZTEST is tagged as managed by AutoMQ'):
                 wizard.dns()
         reader.read.assert_called_with('route53', 'list-tags-for-resource', '--resource-type', 'hostedzone',
                                        '--resource-id', 'ZTEST')

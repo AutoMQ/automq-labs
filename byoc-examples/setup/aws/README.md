@@ -1,5 +1,5 @@
 ---
-last_updated: 2026-11-20
+last_updated: 2026-12-04
 ---
 
 # AutoMQ on AWS
@@ -10,9 +10,10 @@ This section provides resources for deploying AutoMQ on Amazon Web Services.
 
 ### [Interactive setup guide](interactive-setup/)
 
-Start with an existing VPC. The guide discovers AWS resources and generates IAM
-policies, optional Console installation commands, and a signed curl request to
-create an AutoMQ cluster.
+Deploy AutoMQ BYOC on EC2 or on an existing EKS cluster. The wizard discovers or
+accepts your AWS resources, generates IAM policies for review, and prepares AWS
+CLI and Terraform deployment files. It can also preview and uninstall a
+deployment from its saved output folder.
 
 ### [Kubernetes (EKS)](eks/README.md)
 

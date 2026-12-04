@@ -2,12 +2,30 @@
 import ipaddress
 import json
 import shlex
+from i18n import tr
 from core import aws_command, tags, write_private, SetupError
 
 
-def script(directory, name, lines):
+def read_aws_list(aws, service, operation, field, *args, required=None, item_type=dict):
+    """Keep unreadable inventory different from an empty AWS inventory."""
+    result = aws.read(service, operation, *args)
+    rows = result.get(field) if isinstance(result, dict) else None
+    if not isinstance(rows, list) or any(not isinstance(row, item_type) or any(
+        not isinstance(row.get(key), expected) for key, expected in (required or {}).items()
+    ) for row in rows):
+        raise SetupError(tr('AWS did not return a usable {0} list in {1}. Verify the response with the read-only command, then retry the check.',
+                            field, aws.region),
+                         details=(aws_command(aws.region, service, operation, *args),))
+    return rows
+
+
+def script(directory, name, lines, *, failure=None):
     path = directory / name
-    write_private(path, '#!/usr/bin/env bash\nset -euo pipefail\numask 077\ncd -- "$(dirname -- "$0")"\n' + '\n'.join(lines) + '\n')
+    program = ['#!/usr/bin/env bash', 'set -euo pipefail', 'umask 077', 'cd -- "$(dirname -- "$0")"']
+    if failure:
+        report = 'printf "%s\\n" ' + shlex.quote(failure) + ' >&2'
+        program.append('trap ' + shlex.quote(report) + ' ERR')
+    write_private(path, '\n'.join((*program, *lines)) + '\n')
     return path
 
 
@@ -16,11 +34,30 @@ def bucket_command(directory, state):
     name = f'automq-setup-{state["name"]}-{state["account"]}-{region}'
     args = ['--bucket', name]
     if region != 'us-east-1': args += ['--create-bucket-configuration', f'LocationConstraint={region}']
+    # CreateBucket can succeed against a pre-existing bucket in us-east-1.
+    # Check its absence before recording ownership for a later uninstall.
+    receipt = {'bucket': name, 'account': state['account'], 'region': region, 'deployment': state['name']}
+    saved = 'data-bucket-creation.json'
+    probe = aws_command(region, 's3api', 'head-bucket', '--bucket', name)
+    verify_account = aws_command(region, 'sts', 'get-caller-identity', '--query', 'Account', '--output', 'text')
     return script(directory, 'prepare-data-bucket.sh', [
-        aws_command(region,'s3api','create-bucket',*args),
-        aws_command(region,'s3api','put-bucket-tagging','--bucket',name,'--tagging',json.dumps({'TagSet':tags(state['name'],'data-bucket')})),
-        aws_command(region,'s3api','put-public-access-block','--bucket',name,'--public-access-block-configuration','BlockPublicAcls=true,IgnorePublicAcls=true,BlockPublicPolicy=true,RestrictPublicBuckets=true'),
-        aws_command(region,'s3api','put-bucket-encryption','--bucket',name,'--server-side-encryption-configuration',json.dumps({'Rules':[{'ApplyServerSideEncryptionByDefault':{'SSEAlgorithm':'AES256'}}]}))])
+        f'[ "$({verify_account})" = {shlex.quote(state["account"])} ] || {{ echo "Use the reviewed AWS account." >&2; exit 1; }}',
+        f'if [ -s {saved} ]; then',
+        f'  [ "$(cat {saved})" = {shlex.quote(json.dumps(receipt))} ] || {{ echo "The saved S3 bucket receipt changed." >&2; exit 1; }}',
+        'else',
+        f'  if message=$({probe} 2>&1); then echo "The S3 bucket already exists. Select it as an existing bucket." >&2; exit 1; fi',
+        '  case "$message" in *"(404)"*|*"(NoSuchBucket)"*|*"(NotFound)"*) ;; *) printf "%s\\n" "$message" >&2; exit 1 ;; esac',
+        '  ' + aws_command(region,'s3api','create-bucket',*args),
+        f'  printf "%s\\n" {shlex.quote(json.dumps(receipt))} > {saved}.tmp',
+        f'  mv {saved}.tmp {saved}',
+        'fi',
+        aws_command(region,'s3api','put-bucket-tagging','--bucket',name,'--expected-bucket-owner',state['account'],
+                    '--tagging',json.dumps({'TagSet':tags(state['name'],'data-bucket')})),
+        aws_command(region,'s3api','put-public-access-block','--bucket',name,'--expected-bucket-owner',state['account'],
+                    '--public-access-block-configuration','BlockPublicAcls=true,IgnorePublicAcls=true,BlockPublicPolicy=true,RestrictPublicBuckets=true'),
+        aws_command(region,'s3api','put-bucket-encryption','--bucket',name,'--expected-bucket-owner',state['account'],
+                    '--server-side-encryption-configuration',json.dumps({'Rules':[{'ApplyServerSideEncryptionByDefault':{'SSEAlgorithm':'AES256'}}]}))],
+        failure=tr('Could not finish preparing S3 bucket {0} in {1}. A bucket may already exist. Ask its owner to check its Region, tags, public access block and encryption before retrying. After the bucket is ready, refresh the data bucket list in the wizard.', name, region))
 
 
 def sg_rules(state, filesystem=False):
@@ -50,11 +87,15 @@ def sg_command(directory, state, purpose, rules):
     for port,cidr,_ in rules:
         lines.append(aws_command(region,'ec2','authorize-security-group-ingress','--protocol','tcp','--port',str(port),'--cidr',cidr)+' --group-id "$SETUP_SG_ID"')
     lines.append('printf "%s\\n" "$SETUP_SG_ID"')
-    return script(directory,f'prepare-{purpose}.sh',lines)
+    return script(directory,f'prepare-{purpose}.sh',lines,
+                  failure=tr('Could not finish preparing security group {0} in VPC {1}. The group or some rules may already exist. Ask the network administrator to complete the missing rules before refreshing the security group list in the wizard.',
+                             name, state['vpc']['VpcId']))
 
 
 def validate_sg(group, vpc, rules):
-    if group['VpcId'] != vpc: raise SetupError('Security group belongs to another VPC.')
+    if group['VpcId'] != vpc:
+        raise SetupError(tr('The security group belongs to VPC {0}. Select a security group in deployment VPC {1}.',
+                            group['VpcId'], vpc))
     missing = []
     for port,cidr,purpose in rules:
         matched = False
@@ -64,5 +105,10 @@ def validate_sg(group, vpc, rules):
             if rule['IpProtocol'] != '-1' and not rule.get('FromPort',0) <= port <= rule.get('ToPort',-1): continue
             ranges = rule.get('IpRanges',[])
             matched |= any(network.subnet_of(ipaddress.ip_network(x['CidrIp'])) for x in ranges)
-        if not matched: missing.append(f'TCP {port}: {purpose}, source {cidr}')
-    if missing: raise SetupError('Missing inbound rules: ' + '; '.join(missing))
+        if not matched:
+            missing.append(tr('TCP {0} from {1} ({2})', port, cidr, purpose))
+    if missing:
+        raise SetupError('\n'.join((
+            tr('Missing inbound rules for the selected security groups. Choose other groups, or ask the network administrator to add these rules and select the groups again.'),
+            *missing,
+        )))
