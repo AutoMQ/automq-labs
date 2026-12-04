@@ -80,6 +80,10 @@ class OwnedResources:
                     if namespace not in namespaces or self.binding_receipt(purpose, 'namespace').is_file():
                         namespaces[namespace] = (purpose, binding)
             for namespace, (purpose, binding) in namespaces.items():
+                if (purpose == 'cluster-role' and self.cluster_id
+                        and re.fullmatch(r'kf-[a-z0-9]+', self.cluster_id)
+                        and self.binding_receipt(purpose, 'namespace').is_file()):
+                    yield tr('Kafka persistent claims, volumes and EBS disks'), self.kafka_storage, (purpose, binding)
                 yield tr('Kubernetes namespace {0}', namespace), self.workload_object, (purpose, 'namespace', binding)
         spec = document(section_directory(self.bundle, 'cluster') / 'cluster-request.json').get('spec') or {}
         if (self.cluster_id and re.fullmatch(r'kf-[a-z0-9]+', self.cluster_id)
@@ -154,6 +158,11 @@ class OwnedResources:
     def binding_receipt(self, purpose, resource):
         return self.bundle / 'deployment-preparation' / '.binding-receipts' / f'{purpose}-{resource}.uid'
 
+    def kafka_storage(self, item, *, approved=None):
+        from cleanup_kafka_storage import cleanup_kafka_storage
+
+        return cleanup_kafka_storage(self, item, approved=approved)
+
     def workload_object(self, item, *, approved=None):
         purpose, resource, binding = item
         namespace = binding['namespace']
@@ -192,6 +201,19 @@ class OwnedResources:
                 defaults = {('ConfigMap', 'kube-root-ca.crt'), ('ServiceAccount', 'default')}
                 require(all((row['kind'], row['metadata']['name']) in defaults for row in contents),
                         tr('The namespace still contains resources beyond Kubernetes defaults.'))
+                response = self.kube('get', 'pv', '-o', 'json')
+                require(isinstance(response, dict) and isinstance(response.get('items'), list)
+                        and all(isinstance(row, dict) and isinstance(row.get('spec'), dict)
+                                and isinstance(row['spec'].get('claimRef', {}), dict) for row in response['items']),
+                        tr('Kubernetes persistent volume discovery was incomplete. Retry cleanup after checking cluster access.'))
+                volumes = response['items']
+                require(not any(row['spec'].get('claimRef', {}).get('namespace') == namespace for row in volumes),
+                        tr('Persistent volumes still refer to this namespace. Complete storage cleanup before removing it.'))
+                if purpose == 'cluster-role' and (self.bundle / 'kafka-storage-cleanup.json').is_file():
+                    from cleanup_kafka_storage import inspect_kafka_storage
+
+                    require(inspect_kafka_storage(self, purpose, binding) is None,
+                            tr('Kafka storage cleanup is still in progress. Keep the namespace until its disks are gone.'))
             self.kube_delete(path, uid)
             if self.kube_get(resource, name, *scope):
                 self.kube(*scope, 'wait', '--for=delete', f'{resource}/{name}', '--timeout=30s', parse_json=False)
