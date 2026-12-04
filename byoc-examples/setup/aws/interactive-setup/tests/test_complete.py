@@ -894,7 +894,8 @@ class EKSCapacityTests(unittest.TestCase):
 
             wizard.context = choose_vpc
             wizard.network = check_network
-            result = wizard.run(persist=True)
+            with patch.object(wizard, 'precheck_eks_access', return_value=True):
+                result = wizard.run(persist=True)
             self.assertEqual(visits, ['vpc-old', 'vpc-123'])
             self.assertEqual(result['eks'], cluster())
             self.assertEqual(result['subnet']['SubnetId'], 'subnet-for-vpc-123')
@@ -1413,6 +1414,8 @@ class FullAWSStories(unittest.TestCase):
                         'hostedZoneId': 'ZPUBLIC', 'crossAccountRole': 'arn:aws:iam::999999999999:role/dns',
                     }),
                     patch('eks_console.check_console_capacity'),
+                    patch.object(AWSWizard, 'precheck_eks_access', return_value=True),
+                    patch.object(AWSWizard, '_eks_access_env', None, create=True),
                 ):
                     wizard=AWSWizard(directory/'out',AutoUI(),FakeAWS,home_reader=lambda _: {'available':True},
                                      organized=console_new)

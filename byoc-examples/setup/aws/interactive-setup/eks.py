@@ -294,10 +294,10 @@ def evidence_command(directory,state,cluster,purpose):
     return script(directory,f'collect-{purpose}-evidence.sh',lines)
 
 
-def run_evidence_check(script_path, output):
+def run_evidence_check(script_path, output, *, env=None):
     try:
         result = subprocess.run(['bash', str(script_path), '--wizard'], encoding='utf-8', errors='replace',
-                                capture_output=True)
+                                capture_output=True, **({'env': env} if env is not None else {}))
     except OSError:
         raise SetupError(tr('Could not start the EKS check script. Make sure Bash is installed and available in this terminal, or run the script on another machine.')) from None
     if result.returncode:

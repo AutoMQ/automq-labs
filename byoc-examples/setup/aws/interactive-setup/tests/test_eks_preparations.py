@@ -97,6 +97,13 @@ class ConsoleCapacityTests(unittest.TestCase):
 
 class EKSPreparations(unittest.TestCase):
     def setUp(self):
+        # Access preflight has dedicated tests; these fixtures exercise the collector.
+        access = patch.object(AWSWizard, 'precheck_eks_access', return_value=True)
+        access.start()
+        self.addCleanup(access.stop)
+        route = patch.object(AWSWizard, '_eks_access_env', None, create=True)
+        route.start()
+        self.addCleanup(route.stop)
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name)
