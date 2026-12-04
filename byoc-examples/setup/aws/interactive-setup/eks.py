@@ -275,6 +275,8 @@ def evidence_command(directory,state,cluster,purpose):
                             spec = obj.get('spec', {})
                             row['spec'] = {'taints': spec.get('taints', []),
                                            'unschedulable': spec.get('unschedulable', False)}
+                            if 'providerID' in spec:
+                                row['spec']['providerID'] = spec['providerID']
                         evidence.append(row)
                     result[kind] = {'items': evidence}
                 except (ValueError, KeyError, TypeError):

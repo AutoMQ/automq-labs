@@ -1647,14 +1647,72 @@ class AWSWizard(Wizard):
                 except EFSError as error:
                     raise SetupError(tr(error.message, *error.values)) from None
         elif eks:
-            cluster = self.state['console_eks']
-            suggested = cluster.get('resourcesVpcConfig', {}).get('clusterSecurityGroupId')
-            self.ui.explain(tr('Enter the security group attached to the EKS nodes that can run Console. The EFS mount targets will allow TCP 2049 from that group.'))
-            plan['securityGroup'] = self.manual_input(tr('EKS node security group for Console EFS'),
-                                                     previous.get('securityGroup', suggested), ec2_id('sg'))
+            if self.manual_enabled('eks'):
+                plan['securityGroup'] = self.manual_console_efs_node_group(previous)
+            else:
+                plan['securityGroup'] = self.resource('network',
+                    lambda: self.discover_console_efs_node_group(previous),
+                    lambda: self.manual_console_efs_node_group(previous))
         elif not self.state['console_security_group'].get('CreateAtInstall'):
             plan['securityGroup'] = self.state['console_security_group']['GroupId']
         self.state['console_efs'] = plan
+
+    def discover_console_efs_node_group(self, previous):
+        from console_node_network import console_node_security_groups
+
+        cluster = self.state['console_eks']
+        self.ui.explain(tr('Choose a security group shared by the eligible Console nodes in the selected availability zones. EFS will allow TCP 2049 from this group.'))
+
+        def fetch():
+            nodes = None
+            if self.state.get('eks_access_handoff') == cluster['arn']:
+                evidence = self.state.get('console-eks_evidence', {})
+                if evidence.get('clusterArn') != cluster['arn']:
+                    raise SetupError(tr('Collect current EKS results for the selected Console cluster before choosing its node security group.'))
+                nodes = evidence.get('nodes', {}).get('items', [])
+            with operation(self.ui.show, tr('Checking security groups attached to eligible Console nodes')):
+                return console_node_security_groups(self.state['home']['region'], cluster,
+                                                    self.state['console_eks_subnets'], self.aws.read, nodes=nodes)
+
+        current = previous.get('securityGroup') or cluster.get('resourcesVpcConfig', {}).get('clusterSecurityGroupId')
+        selected = self.ui.choose(tr('EKS node security group for Console EFS'), fetch,
+            lambda group: f'{group.get("GroupName") or name_of(group)} | {group["GroupId"]}', lambda group: group['GroupId'],
+            current={'GroupId': current} if current else None, default_first=True)
+        if selected['GroupId'] not in {group['GroupId'] for group in fetch()}:
+            raise SetupError(tr('The selected security group no longer covers the eligible Console nodes. Refresh and select a verified group.'))
+        return selected['GroupId']
+
+    def manual_console_efs_node_group(self, previous):
+        cluster, region = self.state['console_eks'], self.state['home']['region']
+        vpc = self.state['vpc']['VpcId']
+        zones = sorted({subnet['AvailabilityZone'] for subnet in self.state['console_eks_subnets']})
+        config = '"$automq_console_sg_dir/kubeconfig"'
+        setup = aws_command(region, 'eks', 'update-kubeconfig', '--name', cluster['name'],
+                            '--alias', cluster['arn'], '--kubeconfig') + ' ' + config
+        nodes = (
+            '( automq_console_sg_dir=$(mktemp -d) || exit 1; '
+            'trap \'rm -f -- "$automq_console_sg_dir/kubeconfig"; rmdir -- "$automq_console_sg_dir"\' EXIT; '
+            + setup + ' && ' + shlex.join(['kubectl', '--context', cluster['arn'], '--request-timeout=8s',
+                'get', 'nodes', '-l', 'topology.kubernetes.io/zone in (' + ','.join(zones) + ')', '-o', 'json'])
+            + ' --kubeconfig ' + config + ' )')
+
+        def commands(values):
+            return [
+                VerificationCommand(aws_command(region, 'ec2', 'describe-security-groups', '--group-ids', values['id'], '--output', 'json'),
+                    tr('SecurityGroups must contain the entered GroupId and VpcId {0}.', vpc)),
+                VerificationCommand(nodes,
+                    tr('Find every Ready, uncordoned node in the selected zones that accepts Console without extra tolerations. Record each spec.providerID instance ID.')),
+                VerificationCommand(aws_command(region, 'ec2', 'describe-instances', '--filters',
+                    f'Name=vpc-id,Values={vpc}', f'Name=instance.group-id,Values={values["id"]}',
+                    'Name=instance-state-name,Values=running', 'Name=availability-zone,Values=' + ','.join(zones), '--output', 'json'),
+                    tr('Every eligible Console node instance ID from the node query must appear in Reservations.Instances and include the entered GroupId in SecurityGroups.')),
+            ]
+
+        values = self.manual_fields(tr('EKS node security group for Console EFS'), [
+            ('id', tr('EKS node security group for Console EFS'), previous.get('securityGroup'), ec2_id('sg')),
+        ], [tr('Verify that this security group exists in VPC {0} and is attached to every eligible Console node across the selected availability zones ({1}). The EKS cluster security group is valid only if those nodes actually use it.', vpc, ', '.join(zones)),
+            tr('EFS mount targets will allow TCP 2049 from this group. Keep the same access when adding or replacing Console nodes.')], commands)
+        return values['id']
 
     def public_console_access(self, previous, mode='public-ssh'):
         from deployment_preparation import PreparationError

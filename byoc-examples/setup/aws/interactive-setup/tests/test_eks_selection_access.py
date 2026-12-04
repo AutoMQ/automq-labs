@@ -138,6 +138,8 @@ class EKSSelectionAccessTests(unittest.TestCase):
                                  eks_access_handoff=self.cluster['arn'])
         self.wizard.option = Mock(return_value='create')
         self.wizard.manual_input = Mock(return_value='sg-00000000000000001')
+        self.wizard.discover_console_efs_node_group = Mock(return_value='sg-00000000000000001')
+        self.wizard.manual_console_efs_node_group = Mock(return_value='sg-00000000000000001')
         snapshot = evidence()
         self.wizard.state['console-eks_evidence'] = snapshot
         with patch('eks_console.check_efs_driver') as probe:

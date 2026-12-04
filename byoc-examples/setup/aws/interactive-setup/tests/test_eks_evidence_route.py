@@ -49,6 +49,11 @@ if name == 'kubectl':
     if os.environ.get('EKS_ROUTE_TEST_FAIL'):
         print('Unable to connect to the server: context deadline exceeded', file=sys.stderr)
         sys.exit(1)
+    if 'nodes' in sys.argv:
+        print(json.dumps({'items': [{'metadata': {'name': 'worker'},
+            'spec': {'providerID': 'aws:///us-east-1a/i-0123456789abcdef0'},
+            'status': {'conditions': [{'type': 'Ready', 'status': 'True'}]}}]}))
+        sys.exit(0)
 print(json.dumps({'items': []}))
 ''')
             program.chmod(0o700)
@@ -63,6 +68,8 @@ print(json.dumps({'items': []}))
         self.assertEqual(sum('aws eks get-token' in line for line in recorded), 4)
         self.assertTrue(all(line.endswith(self.endpoint) for line in recorded), recorded)
         self.assertEqual(json.loads(raw)['clusterArn'], cluster()['arn'])
+        self.assertEqual(json.loads(raw)['nodes']['items'][0]['spec']['providerID'],
+                         'aws:///us-east-1a/i-0123456789abcdef0')
         self.assertNotIn('fixture-private-session-token', raw)
         self.assertEqual(os.environ, before)
 
