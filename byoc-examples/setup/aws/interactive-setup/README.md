@@ -2,24 +2,17 @@
 last_updated: 2026-12-04
 ---
 
-# AWS interactive setup
+# AWS setup quick start
 
-Use this wizard to deploy AutoMQ BYOC on AWS. It checks your resources, exports IAM policies for review, and can install Console and create a Kafka cluster from the same deployment plan.
+Deploy AutoMQ Console and a Kafka cluster on EC2 or an existing EKS cluster.
 
-## Before you start
+**Before you start**
 
-| What you need | Where to get it |
-| --- | --- |
-| AutoMQ Cloud environment and its full Docker installation command | For a new environment, choose AWS and your target Region in AutoMQ Cloud. For an existing environment, copy the command from **Environment Details → Installation Script**. The command contains credentials. Paste it into the wizard’s hidden prompt. |
-| AWS VPC and existing subnets | Select an existing VPC and its subnets in the environment’s Region. For three AZs, select one Kafka subnet in each AZ. |
-| Kubernetes resources for EKS deployments | Use an existing EKS cluster in that VPC and prepare a managed node group or Karpenter NodePool for Kafka. Run Console and Kafka in the same EKS cluster. |
-| Tools and credentials on the execution machine | Install Python 3.9 or later. For automatic discovery and local deployment, configure AWS CLI and check the account with `aws sts get-caller-identity`. EKS deployments also need `kubectl`, Helm, and access to the Kubernetes API. The private TLS workflow uses OpenSSL. |
+- Copy the full Docker command from **AutoMQ Cloud → Environment Details → Installation Script**. If you need a new environment, create one for AWS in your target Region.
+- Have an existing VPC and subnets. For EKS, also prepare an existing cluster with eligible Kafka capacity, and install `kubectl` and Helm.
+- Install Python 3.9 or later. For local discovery and deployment, configure the AWS CLI for the target account.
 
-For an existing Console, also have its reachable address and the credentials of a Console service account allowed to create Kafka clusters. To configure the plan on a machine without AWS credentials, choose manual entry and hand off the generated files to an operator.
-
-## Deploy your first cluster
-
-1. From the root of the AutoMQ Labs checkout, install the dependencies and start the wizard. Use a fresh output directory for each deployment.
+**Run the wizard** from the root of your AutoMQ Labs checkout. Use a fresh output path for a new deployment.
 
 ```bash
 cd byoc-examples/setup/aws/interactive-setup
@@ -27,210 +20,17 @@ python3 -m venv .venv
 source .venv/bin/activate
 python3 -m pip install -r requirements.txt
 deployment_dir="$HOME/automq-deployments/first-aws"
-python3 setup.py --lang zh-CN --output "$deployment_dir"
+python3 setup.py --output "$deployment_dir"
 ```
 
-2. Choose EC2 or EKS, paste the installation command, and select your network and capacity. Keep the default EBS data volume for a new Console, or select dedicated or existing EFS if you need to reuse Console data after moving its workload.
+Paste the Docker command when prompted. Review the plan and deploy in the wizard, or open the generated README in your output folder for AWS CLI and Terraform instructions. When deployment finishes, use the Console login URL and Kafka bootstrap addresses shown in the terminal.
 
-3. Review the plan and choose how to execute it. For the first deployment, run preparation and deployment in the wizard if your identity has the reviewed permissions. If a separate AWS or Kubernetes administrator prepares access, share the preparation directory identified by the wizard. The exported README also provides AWS CLI and Terraform instructions.
-
-4. Open Console using the displayed login address and check that Kafka appears in the cluster list. Use the displayed Kafka bootstrap addresses from the network where your applications run. Keep the deployment folder for reopening Console, resuming, and uninstalling.
-
-If you pause, repeat the original command with the same output path while configuring. After the plan is saved, use `--deploy-from` to resume deployment.
-
-| After deployment | Command from the wizard directory |
+| Task | Command |
 | --- | --- |
+| Resume a saved deployment | `python3 setup.py --deploy-from "$deployment_dir"` |
 | Reopen Console | `python3 setup.py --open-console-from "$deployment_dir"` |
-| Resume from saved files | `python3 setup.py --deploy-from "$deployment_dir"` |
 | Preview uninstall | `python3 setup.py --cleanup-from "$deployment_dir" --preview` |
 
-English is the default when you omit `--lang`. The numbered prompts work without a Go build. To use the interactive forms, build the Huh executable with Go 1.25.8 or later.
+Keep the output folder private. It can contain credentials and keys.
 
-```bash
-(cd huh-ui && go build -o automq-setup-huh .)
-```
-
-## Deployment files and handoff
-
-Open the generated deployment folder’s `README.md` for commands and handoff instructions. Review `iam/README.md` for the configure and create, run and maintain, and delete and uninstall policy groups. The default preparation attaches all reviewed policies so operators can continue to create and delete Kafka clusters through Console.
-
-Keep the output folder outside the Git checkout. It can contain Console and AutoMQ Cloud credentials, TLS private keys, SSH keys, kubeconfig files and deployment records. Keep the original output for resume and uninstall. Share only the specific files needed for a handoff.
-
-The output includes AWS CLI scripts and a Terraform configuration. Choose one entry point for the same reviewed deployment. Run `terraform -chdir=terraform init`, `terraform -chdir=terraform plan` and `terraform -chdir=terraform apply` from the output directory to use Terraform. Terraform calls the setup wizard for permission preparation, Console installation and Kafka creation through the Console OpenAPI. Keep the wizard available on the execution machine. `terraform/README.md` describes how to transfer the output and select the wizard executable. Terraform state records execution only. Use the setup wizard to uninstall the cloud resources.
-
-### Provide AWS resources
-
-- **Automatic discovery.** Select EC2 or EKS and enter the target AWS account. The Region comes from the Console installation command. Review the requested reads in `discovery-read-policy.json`. If you plan to discover optional resources, include them before handing the policy to an administrator. The preflight uses the local AWS CLI identity and shows its ARN, checks it can run now, and checks that need a selected resource. If a group fails, retry or enter values manually for that group. Deployment roles and Kubernetes access are prepared separately.
-- **Manual entry.** Run the configuration wizard without AWS or Kubernetes credentials, AWS CLI or kubectl. Paste the Console installation command and enter the required resource values. For each group, check the settings in the relevant console or run the read-only commands and compare the output with the expected results shown next to them. Confirm the group after the checks pass. AWS inventory and subscription checks are deferred in this mode. Private DNS needs a prepared hosted zone. Public DNS needs the environment's existing AutoMQ-managed hosted zone ID and associated role ARN. The guide writes `manual-verification/README.md` and `verify-manual-resources.sh` with the same expected results and stops after exporting the deployment files. Run `--deploy-from` on a machine with the necessary credentials to deploy.
-
-During configuration, go back to change an earlier choice. When you return to a step, press Enter to accept the previous input if it still applies to the current resources. The wizard asks you to confirm the checks again.
-
-Press Ctrl+C at a configuration prompt to pause. The wizard prints the unfinished step and a command with the full output path. Rerun that command, or repeat the original `--output` command on this machine. The wizard opens the unfinished step in the original language and restores the values from confirmed steps. To use a changed certificate or other input file, return to its step and select the file again.
-
-The output directory is private to your user. During configuration, `.configuration-resume.private.json` contains the confirmed settings, including credentials already supplied. Keep this recovery file on this machine. The wizard removes it once the deployment files are ready to hand off. Older versions can resume from completed deployment files. An unfinished directory made by an older version has no configuration checkpoint and needs a fresh `--output` folder.
-
-In manual mode, the guide uses its bundled AutoMQ instance catalog to recommend a Kafka instance type and node count. The list includes CPU, memory and architecture for each candidate. Check that the selected EC2 Availability Zones, EKS node group or Karpenter NodePool can provide the chosen type and capacity.
-
-### Verify the network and deploy
-
-The guide checks VPC state and DNS when you select a VPC. After subnet selection, the AWS network preflight checks active S3 Gateway Endpoint routes, EC2 Interface Endpoint coverage and HTTPS ingress, and the NAT path for EKS. Resolve blocked checks and select **Recheck network**. Share `network-preflight.md` with the network team for the full list and read-only commands. The report also shows which checks to run from the Console, Kafka, and client networks to verify runtime access. On the EKS route, the operator’s AWS CLI identity needs `ec2:DescribeNatGateways` for preflight. [Prepare your AWS VPC](https://docs.automq.com/automq-cloud/getting-started/install-byoc-environment/aws/prepare-vpc)
-
-At **Review and prepare the deployment**, run preparation in the wizard or send `state/records/deployment-preparation/` to the team that manages AWS and Kubernetes access. The generated `iam/README.md` links to each role’s policy files. To attach policies manually, create one IAM policy per permissions file and attach it to the named role. Apply the trust policy under the role’s trust relationships. Preparation verifies the policy files against `preparation-plan.json` before contacting AWS.
-
-Choose **Prepare IAM roles and deploy AutoMQ from this machine** to prepare permissions, install Console if needed, and submit the reviewed Kafka request. Choose **Console and Kafka IAM roles are ready. Continue deployment in the wizard** when you or another team already prepared the runtime roles. The wizard shows the executing identity’s permissions, checks the existing roles or reads a matching preparation receipt, then continues with installation and Kafka creation. An administrator can run `bash verify-deployment.sh` from the preparation directory to check existing permissions and return `preparation-result.json`. Choose **Exit the wizard to prepare IAM roles and deploy AutoMQ yourself** for the AWS CLI and Terraform handoff instructions. The wizard saves a receipt for each completed stage and uses the original output directory to resume.
-
-For EKS, local execution checks Kubernetes API connectivity and the service account bindings for Console and Kafka. If the wizard can address every detected blocker, it shows one repair plan. Review the changes that apply to this deployment: dedicated identities in a separate deployment directory for occupied service accounts, or a persistent public endpoint rule for this machine’s direct IPv4 address (/32), or both. One confirmation lets the wizard apply them, wait for EKS, and retry preparation. The wizard checks the resulting receipt against the plan it actually ran. If a required check fails or a blocker needs help from an administrator (for example, a private endpoint with no route from this machine), the wizard explains what access is missing and provides the handoff command.
-
-Run `bash prepare-deployment.sh` from that directory. The command can create selected roles, prepare Pod Identity or IRSA, bind service accounts, attach the reviewed AWS policies, and grant the Console role cluster-wide access to Kafka’s EKS when required. It skips matching resources and can be rerun after a partial failure. After a delegated run, import the returned `preparation-result.json` in the wizard.
-
-In the staged path, run the installer from the wizard after permission preparation, or hand the archive and command to a colleague. Helm installs a new EKS Console. The EC2 installer launches the reviewed instance and uses SSH to install Console. Reusing Console skips installation.
-
-After handing off installation, open the installation checks in the wizard. Ask your colleague to verify the Console installed from this package. On EKS, check the Helm release, Ready Pod and Bound PVC in the namespace shown. On EC2, check the Console service and sign-in page on the instance launched for this deployment. Confirm to continue to Kafka setup. Keep the returned installation receipt in the deployment directory for cleanup. To create Kafka with a Console that was already running before this deployment, choose the existing Console when configuring the deployment.
-
-Before handing off submission, confirm in AutoMQ Cloud that the environment is ACTIVE and has an available subscription or trial. Complete browser initialization if Console asks for it. For a new EKS Console, the signed submission script can open its own port forward to the internal service. The recipient needs AWS CLI, kubectl, access to EKS and port-forward permission. For EC2, use a Console URL reachable from the submitting machine. The sender signs with an authorized Console service account. The recipient runs the displayed command with Bash and curl. After an uncertain submission, check the task in Console before attempting another request.
-
-After Console accepts the request, the wizard checks that instance every 10 seconds for up to 20 minutes. When it reaches Running and advertises listeners, a Kafka client on the machine running the wizard requests broker metadata. The wizard prints each listener’s protocol and `bootstrap.servers` and saves the addresses and verification results in `kafka-connection.json`. The check reads metadata without creating topics or sending messages. To check a protected listener, set `AUTOMQ_KAFKA_CLIENT_CONFIG` to a private librdkafka JSON configuration file containing the matching `security.protocol` and Kafka credentials. Private listeners require connectivity from the client network. If this machine cannot verify an anonymous EKS listener, you can start a separate, time-limited Kafka client Job in the selected namespace. It checks the private address, cluster ID and broker response from EKS. Kubernetes cleans it up automatically.
-
-After a timeout or interruption, use the resume command below to follow the same instance. For delegated creation, first put the returned `create-response.json` in the original signed request folder. To reach the same Console through a different address when resuming, set `AUTOMQ_CONSOLE_URL`.
-
-To resume an existing output folder, including one generated by an earlier wizard with a preparation plan:
-
-```bash
-python3 setup.py --deploy-from /path/to/existing-output
-```
-
-### Open Console from your computer
-
-Choose **Console Web UI access** after choosing where Console runs. For regular use, choose an existing HTTPS address or provision a private HTTPS entry on EKS. The EKS option uses AWS Load Balancer Controller, an issued ACM certificate in the deployment Region, two subnets in different availability zones, and the office or VPN networks you allow on port 443. After Helm installs Console, point its DNS name at the internal ALB. Find the ALB name with the command in `CONSOLE-INSTALL.md`. Your computer must be able to resolve the name and reach the VPC. AWS bills for the ALB. [AWS documentation for ALB Ingress](https://docs.aws.amazon.com/eks/latest/userguide/alb-ingress.html)
-
-For temporary EKS access, run the command below from the computer where you use the browser. The wizard gives the browser its own loopback address and verifies the login page, scripts and stylesheets before opening it. It can download large versioned resources across several EKS connections and reopen an interrupted connection while keeping your browser address. Keep the terminal open while you use Console. To open it again after closing the terminal, rerun the same command. [Kubernetes documentation for port forwarding](https://kubernetes.io/docs/reference/kubectl/generated/kubectl_port-forward/)
-
-```bash
-python3 setup.py --open-console-from /path/to/existing-output
-```
-
-The same command checks and opens a saved HTTPS address or, for a new EC2 Console, its private address. For deployments configured for browser access, the wizard checks the page automatically before marking the deployment complete, even if you choose to sign in later. If the check stops, keep the Kafka connection details and use this command to retry the browser check. After signing in, complete any first-login password change in the browser. You can then confirm you see the Kafka cluster name and ID shown by the wizard.
-
-### Uninstall a deployment
-
-After verifying Kafka connectivity, the wizard prints an uninstall command at the end of the deployment. Keep the original deployment folder and run that command from a machine that can reach Console when you want to uninstall.
-
-```bash
-python3 setup.py --cleanup-from /path/to/existing-output
-```
-
-The wizard finds the Kafka creation receipt and connects to the saved Console. It opens a temporary port forward for an EKS Console that the wizard installed and accessed through a local tunnel. Review the targets, then type the Kafka cluster ID to confirm. The wizard waits for Kafka deletion, uninstalls the dedicated Console, and removes the deployment-owned resources listed in the preview.
-
-Add `--preview` to see the targets without deleting resources. Use `--cluster-only` to delete Kafka while keeping Console, including a Console that manages other clusters. If the saved Console address has changed, pass `--console-url` with a reachable address for that same Console. After an interruption, rerun the same command to check progress and resume.
-
-The wizard rechecks ownership and dependencies before removing dedicated resources. A new Console EFS file system is deleted with its data, access point, mount targets, and security group. The wizard empties and deletes the dedicated Kafka data bucket when it verifies that Console or the wizard created the bucket for this deployment. For EKS, the preview also includes eligible Console persistent volumes, Kubernetes resources, and node groups created for the deployment. A private hosted zone is removed when it belongs to this deployment and contains only default records. Reused resources, including EFS and S3, and the existing EKS cluster stay in your account. The original deployment directory retains the records needed to resume an interrupted uninstall.
-
-For a saved EKS Console kubeconfig, the wizard checks the Kubernetes API before inspecting the Helm release. If the network blocks access, the error shows the target and read-only diagnostic commands. When the current public IPv4 address is outside the EKS allowlist, regular uninstall can offer temporary access for that address. This requires approval and permission to update the EKS endpoint. The wizard revokes its temporary rule after the attempt. If AWS cannot confirm the revocation, the wizard reports the pending access record and how to reconcile it. Use `--preview` to diagnose access without changing the allowlist.
-
-### Deployment options
-
-Share the preparation directory on its own. Keep the parent output folder, with Console installation files, API credentials and the cluster request, with the deployment operator. Prepare any resources whose actual IDs the wizard needs, such as a new private hosted zone, before final review. Review and apply the preparation plan before installing Console or submitting the cluster request.
-
-After you choose where Kafka and Console run, the first identity step shows how each component obtains its IAM role and what the role allows. If Kafka runs on EKS, the diagram also shows the Console role’s access to the selected Kafka EKS cluster. The final review lists the selected roles, service accounts and clusters. If the deployment uses IRSA and the EKS cluster lacks an IAM OIDC provider, install `eksctl` on the machine running preparation.
-
-In the private DNS step, use a hosted zone you manage or press `c` to create one for Kafka. Verify the domain, AWS account, Region and VPC. Choose to create it with your current AWS credentials or copy the command for an administrator. Confirming creation adds one private hosted zone and associates it with the selected VPC. The guide saves its ID under `private-zone-receipts/` and refreshes the selection list.
-
-In the first step, choose whether to prepare a new AutoMQ Console installation or use an existing Console. Then sign in to AutoMQ Cloud and copy the full Docker installation command for the AWS environment you want to use. If the environment is already registered, find the command under Installation Script in Environment Details. [AutoMQ Cloud](https://console.automq.cloud) · [Install AutoMQ on AWS](https://docs.automq.com/automq-cloud/getting-started/install-byoc-environment/aws/install-automq-on-aws)
-
-Use `--lang zh-CN` for Simplified Chinese. Menu action keys and generated
-AWS CLI commands use the same inputs in both languages.
-
-```bash
-python3 setup.py --lang zh-CN --output /path/to/new-output
-```
-
-At **Kafka cluster sizing**, choose **Quick start with three nodes** to evaluate Kafka. It defaults to S3 WAL and uses the smallest suitable instance profile available for the selected deployment. Selecting a file system WAL asks for peak write rate to size that file system.
-
-Choose **Plan capacity from workload** to estimate Kafka nodes and the instance type. Enter cluster-wide peak write and read rates in MiB/s and any additional replay traffic that overlaps the peak. The guide uses the selected WAL, instance profiles and available AWS or EKS capacity to recommend a starting configuration. Check the selected capacity and assumptions before generating the cluster request.
-
-Queries and checks print their current operation immediately, report elapsed time on completion, and emit a waiting message every 10 seconds when using plain-text output. Resource-list Refresh re-queries AWS; fixed/derived choices such as supported instance types have no Refresh action.
-
-In Huh lists, use the arrow keys to move, Enter to select, `/` to search, and Space to toggle a choice in a multi-select list. Use Esc to return. Paste the Console installation command into the hidden input and press Enter when the guide confirms receipt. For plain terminal input, submit on an empty line.
-
-Press `F2` at any prompt to read the choices confirmed so far. When the menu shows **F3 Option details**, press `F3` to expand the highlighted option. Use the up and down arrows to compare the options, and Page Up or Page Down to read longer explanations. Press Esc to return to your original selection. If your Mac uses the function keys for system controls, use `Fn+F2` or `Fn+F3`. Press `Ctrl+L` when the prompt offers official documentation for the current step. In the interactive menu, use the arrow keys to scroll and `Esc` to return with your input, highlighted option and checked items intact. Numbered prompts accept `:summary`, `:options` and `:docs` when offered.
-
-Show preparation command opens a dedicated view with the complete command and its file path. Run it in another terminal, then use `r` to refresh resources or go back with Esc (Huh) or `b` (numbered prompts).
-
-Each numbered Step covers one decision. Subnet and instance type, and Console access source, security group, SSH key and password have separate Steps. Back returns to the previous applicable Step and clears later decisions. Resource preparation, refresh and required policy confirmation stay within their resource Step.
-
-With private DNS and TLS, use a Route 53 private hosted zone such as `kafka.example.internal`. The CSR preparation script saves the request and private key in a domain-specific directory beside the output folder. Run it as the same user as the guide. Send the CSR to your CA and continue with the issued PEM certificate chain and matching private key. Back preserves certificate material you prepared.
-
-The guide queries AWS to select resources. Public DNS selection calls Home after confirmation. A new Console bundle includes persistent storage installation and CMP API credentials. When reusing Console, fill in the private `cmp-credentials.json` before signing.
-
-The service-access step checks that an available S3 gateway endpoint covers the selected subnet route tables. If an association is missing, run `prepare-s3-endpoint.sh` and refresh. Use **View network details** to see the expected outbound path, which APIs use private DNS, and which deployment operations depend on HTTPS access to other AWS endpoints. Verify API access from the networks where Console and Kafka will run. Kafka client access depends on its listeners, load balancer and inbound rules. [AWS service endpoints](https://docs.aws.amazon.com/vpc/latest/privatelink/privatelink-access-aws-services.html)
-
-Generate a signed request **offline** from the output directory:
-
-```bash
-bash generate-curl.sh http://cmp.internal:8080 signed-create
-```
-
-The URL is the address reachable from the eventual execution machine. This command only reads the local key file and generates files. Copy the `signed-create` directory to that machine, then execute:
-
-```bash
-bash create-cluster.sh
-```
-
-The transferred directory contains a JSON request snapshot, signed curl configuration, and the curl command. It does not contain the secret key or need Python. Keep the original `cmp-credentials.json` local; handle the signed bundle as sensitive. Changing request contents or the destination requires regenerating the bundle. Do not retry an unknown creation result before checking the Console task.
-
-Build the Huh executable before running the offline suite to include both terminal modes.
-
-```bash
-(cd huh-ui && go build -o automq-setup-huh .)
-python3 -m unittest discover -s tests -v
-```
-
-The tests exercise EC2/EKS selections, quick start and workload-based sizing, command generation, Helm rendering, and language parity. The terminal tests send paste sequences and keystrokes through a pseudo-terminal and check the submitted value, selection, and hidden output. Run them after changes to prompts or terminal dependencies. Helm is required for the full suite. The [EC2 regression cases](tests/EC2.md) record the available cloud verification paths.
-
-The [EKS regression case](tests/EKS.md) uses an existing EKS and managed node
-group to install a Helm Console and create a three-AZ EFS instance.
-
-### 创建前的异步就绪条件
-
-新 Console 安装后，先等待 Home 显示 `ACTIVE`，再确认该环境的 UsageBased 订阅或试用可用，最后执行创建 curl。CMP 定期向 Ops Bucket 写入环境元数据，Home 定期读取并更新状态；当前代码两者均约每 60 秒执行一次。CMP 的订阅信息也异步刷新。不能把 HTTP 服务可访问、Bucket 已创建或固定等待时长作为全部就绪的证明。
-
-Home 长时间保持 `INSTALLED` 时，核对 Console 初始化、Ops Bucket 跨账号授权、环境元数据和 Home 同步。Home `ACTIVE` 不代表订阅一定可用；`Instance.NoAvailableSubscription` 应核对实际订阅或试用，不自动重试创建、不切换计费模式绕过校验。向导只输出操作指引，不连接 CMP 做检查。签名包中的 `BEFORE-CREATE.md` 保留上述前置条件；curl 失败时保留响应并提示对应处理。
-
-### Prepare and use an existing EKS cluster
-
-1. Select EKS as the AutoMQ deployment platform. Choose an ACTIVE EKS cluster
-   in the selected VPC with API-based access enabled. Select a managed Node
-   Group or Karpenter capacity and the Kafka NLB subnets.
-2. Run the read-only EKS check in the guide. It uses AWS CLI and kubectl with
-   a kubeconfig in the output directory. You can also run the command from a
-   host that reaches the Kubernetes API, then import its JSON results. The
-   checklist uses component and node readiness. The guide generates preparation
-   commands for supported missing add-ons. Add-on identity preparation uses eksctl.
-3. Select the Kafka and Console roles. The guide checks whether each service
-   account is already bound to its selected role. For missing bindings, run the
-   command in the guide or send it to an administrator and verify the result.
-   Apply the Console Access Entry commands when prompted. Review and attach the
-   generated AWS policies before creating Kafka.
-4. To install a new Console on EKS, run `install-console-eks.sh` and
-   `access-console.sh` with AWS CLI, kubectl and Helm. Follow the generated
-   `CONSOLE-INSTALL.md` and use the printed local address for the signed curl.
-   Keep the bundle's `eks-<cluster>.kubeconfig` and `console-eks.uid` for cleanup.
-
-Generated kubectl and Helm commands target the selected EKS cluster using the
-kubeconfig in the bundle. Your default kubectl context can be used for other
-work while the guide runs.
-
-### Explicit live preparation test
-
-This standalone verification tool creates a private test VPC, subnets, Gateway Endpoint, empty S3 Bucket, security group, Route 53 Zone and IAM Roles/Profiles, then cleans them up in a finally block. Use a new private output directory and review the resource ledger after completion:
-
-```bash
-python3 tests/live_aws_precreate.py --run \
-  --region us-east-1 --output /path/to/new-test-run
-```
-
-Check `results.json`, `resources.json` and `commands.log`. Cleanup failures remain explicit in the ledger and must be resolved; an interrupted process may require manual cleanup using that ledger.
-
-## License
-
-The AWS setup wizard in this directory is available under the [Apache License 2.0](LICENSE).
+[Operations guide](OPERATIONS.md) · [Apache License 2.0](LICENSE)
