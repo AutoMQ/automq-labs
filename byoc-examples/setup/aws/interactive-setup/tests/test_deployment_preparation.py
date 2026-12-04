@@ -615,6 +615,115 @@ class PreparationBundle(unittest.TestCase):
         with self.assertRaisesRegex(PreparationError, 'changed'):
             create_identity_recovery(proposal)
 
+    def identity_creation_receipts(self, directory):
+        name, account, region = self.state['name'], self.state['account'], self.state['home']['region']
+        reference = f'automq-setup-{account}-{region}-{self.state["vpc"]["VpcId"]}-{name}'
+        zone = directory / 'private-zone-receipts' / (reference + '.json')
+        zone.parent.mkdir()
+        zone_record = {'hostedZoneId': 'ZTEST', 'domain': f'{name}.automq.internal',
+                       'account': account, 'vpcId': self.state['vpc']['VpcId'], 'region': region}
+        zone.write_text(json.dumps(zone_record))
+        bucket = directory / 'data-bucket-creation.json'
+        bucket_record = {'bucket': f'automq-setup-{name}-{account}-{region}',
+                         'account': account, 'region': region, 'deployment': name}
+        bucket.write_text(json.dumps(bucket_record))
+        conflict = dict(cluster=self.state['eks']['name'], namespace='automq', serviceAccount='broker',
+                        expectedRole=self.state['cluster_role']['Arn'])
+        return zone, zone_record, bucket, bucket_record, conflict
+
+    def test_identity_revision_inherits_only_reviewed_creation_receipts(self):
+        from identity_recovery import create_identity_recovery, propose_identity_recovery, remember_selected_revision, selected_revision
+
+        self.state['data_bucket'] = f'automq-setup-{self.state["name"]}-{self.state["account"]}-{self.state["home"]["region"]}'
+        directory = self.make_identity_plan(organized=True)
+        zone, zone_record, bucket, bucket_record, conflict = self.identity_creation_receipts(directory)
+        (zone.parent / 'unrelated.json').write_text('{"hostedZoneId":"ZOTHER"}')
+        proposal = propose_identity_recovery(directory, [conflict])
+        output = create_identity_recovery(proposal)
+        remember_selected_revision(proposal)
+        for path, expected in ((zone, zone_record), (bucket, bucket_record)):
+            copied = output / path.relative_to(directory)
+            self.assertEqual(json.loads(copied.read_text()), expected)
+            self.assertEqual(copied.stat().st_mode & 0o777, 0o600)
+        self.assertFalse((output / 'private-zone-receipts/unrelated.json').exists())
+        self.assertEqual(selected_revision(directory), output)
+
+    def test_identity_revision_rejects_creation_receipts_outside_the_selected_deployment(self):
+        from identity_recovery import create_identity_recovery, propose_identity_recovery
+
+        self.state['data_bucket'] = f'automq-setup-{self.state["name"]}-{self.state["account"]}-{self.state["home"]["region"]}'
+        directory = self.make_identity_plan()
+        zone, zone_record, bucket, bucket_record, conflict = self.identity_creation_receipts(directory)
+        proposal = propose_identity_recovery(directory, [conflict])
+        cases = [(zone, zone_record, key) for key in ('hostedZoneId', 'domain', 'account', 'vpcId', 'region')]
+        cases += [(bucket, bucket_record, key) for key in ('bucket', 'account', 'region', 'deployment')]
+        for path, expected, key in cases:
+            with self.subTest(receipt=path.name, field=key):
+                path.write_text(json.dumps({**expected, key: 'another-resource'}))
+                with self.assertRaisesRegex(PreparationError, 'resource creation receipt'):
+                    create_identity_recovery(proposal)
+                self.assertFalse(proposal.destination.exists())
+                path.write_text(json.dumps(expected))
+
+    def test_identity_revision_rejects_symlinked_creation_receipts(self):
+        from identity_recovery import create_identity_recovery, propose_identity_recovery
+
+        self.state['data_bucket'] = f'automq-setup-{self.state["name"]}-{self.state["account"]}-{self.state["home"]["region"]}'
+        directory = self.make_identity_plan()
+        zone, _, bucket, _, conflict = self.identity_creation_receipts(directory)
+        proposal = propose_identity_recovery(directory, [conflict])
+        moved_root = zone.parent.with_name('saved-zone-receipts')
+        zone.parent.rename(moved_root)
+        zone.parent.symlink_to(moved_root, target_is_directory=True)
+        with self.assertRaises(PreparationError):
+            create_identity_recovery(proposal)
+        zone.parent.unlink()
+        moved_root.rename(zone.parent)
+        for path in (zone, bucket):
+            moved = path.with_suffix('.saved')
+            path.rename(moved)
+            path.symlink_to(moved)
+            with self.assertRaises(PreparationError):
+                create_identity_recovery(proposal)
+            path.unlink()
+            moved.rename(path)
+
+    def test_legacy_identity_revision_without_inherited_receipts_still_resumes(self):
+        from identity_recovery import create_identity_recovery, propose_identity_recovery, remember_selected_revision, selected_revision
+
+        self.state['data_bucket'] = f'automq-setup-{self.state["name"]}-{self.state["account"]}-{self.state["home"]["region"]}'
+        directory = self.make_identity_plan()
+        zone, _, bucket, _, conflict = self.identity_creation_receipts(directory)
+        proposal = propose_identity_recovery(directory, [conflict])
+        output = create_identity_recovery(proposal)
+        remember_selected_revision(proposal)
+        (output / zone.relative_to(directory)).unlink()
+        (output / bucket.relative_to(directory)).unlink()
+        self.assertEqual(selected_revision(directory), output)
+        self.assertTrue(zone.is_file())
+        self.assertTrue(bucket.is_file())
+
+    def test_identity_revision_rejects_creation_receipts_not_present_in_the_source(self):
+        from identity_recovery import create_identity_recovery, propose_identity_recovery, remember_selected_revision, selected_revision
+
+        name, account, region = self.state['name'], self.state['account'], self.state['home']['region']
+        self.state['data_bucket'] = f'automq-setup-{name}-{account}-{region}'
+        directory = self.make_identity_plan()
+        zone, zone_record, bucket, bucket_record, conflict = self.identity_creation_receipts(directory)
+        zone.unlink()
+        bucket.unlink()
+        proposal = propose_identity_recovery(directory, [conflict])
+        output = create_identity_recovery(proposal)
+        remember_selected_revision(proposal)
+        for path, record in ((zone, zone_record), (bucket, bucket_record)):
+            with self.subTest(receipt=path.name):
+                extra = output / path.relative_to(directory)
+                extra.parent.mkdir(exist_ok=True)
+                extra.write_text(json.dumps(record))
+                with self.assertRaises(PreparationError):
+                    selected_revision(directory)
+                extra.unlink()
+
     def test_original_folder_rejects_ambiguous_legacy_revisions_and_invalid_saved_links(self):
         from deployment_preparation import PLAN_FILE, RESULT_FILE, receipt_for
         from identity_recovery import (SELECTED_REVISION, create_identity_recovery, propose_identity_recovery,

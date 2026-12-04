@@ -2,11 +2,12 @@
 from hashlib import sha256
 import json
 from pathlib import Path
+import subprocess
 import tempfile
 import unittest
 from unittest.mock import Mock, patch
 
-from cleanup import CleanupError, EC2Console, EKSConsole
+from cleanup import AWS, CleanupError, EC2Console, EKSConsole
 from cleanup_owned_resources import OwnedResources
 from cleanup_storage import delete_bucket, delete_console_efs, inspect_bucket, inspect_console_efs
 from core import tags as setup_tags
@@ -187,3 +188,104 @@ class StorageCleanupTests(unittest.TestCase):
         with self.assertRaisesRegex(CleanupError, 'objects could not be deleted'):
             delete_bucket(self.aws, 'bucket', ACCOUNT)
         self.assertNotIn('delete-bucket', [entry.args[1] for entry in self.aws.call.call_args_list])
+
+    def test_real_cli_empty_versioning_and_quiet_delete_output_are_successful(self):
+        for status in (None, 'Enabled', 'Suspended'):
+            with self.subTest(status=status):
+                calls, requests = [], []
+                reads = 0
+
+                def runner(command, **kwargs):
+                    nonlocal reads
+                    action = command[2]
+                    calls.append(action)
+                    self.assertEqual(command[command.index('--expected-bucket-owner') + 1], ACCOUNT)
+                    if action == 'list-multipart-uploads':
+                        data = {'Uploads': []}
+                    elif action == 'get-bucket-versioning':
+                        data = {'Status': status} if status else None
+                    elif action in ('list-objects-v2', 'list-object-versions'):
+                        reads += 1
+                        if reads == 1:
+                            data = ({'Versions': [{'Key': 'data', 'VersionId': 'v1'}],
+                                     'DeleteMarkers': [{'Key': 'data', 'VersionId': 'v2'}]} if status else
+                                    {'Contents': [{'Key': 'data'}]})
+                        else:
+                            data = {'IsTruncated': False}
+                    elif action == 'delete-objects':
+                        path = command[command.index('--delete') + 1].removeprefix('file://')
+                        requests.append(json.loads(Path(path).read_text()))
+                        data = None  # Quiet=True suppresses successful per-object results.
+                    elif action == 'delete-bucket':
+                        data = None
+                    else:
+                        self.fail(action)
+                    return subprocess.CompletedProcess(command, 0, '' if data is None else json.dumps(data), '')
+
+                with patch('cleanup.subprocess.run', side_effect=runner):
+                    delete_bucket(AWS(REGION), 'owned-bucket', ACCOUNT)
+                self.assertEqual(calls[-1], 'delete-bucket')
+                self.assertIn('list-object-versions' if status else 'list-objects-v2', calls)
+                self.assertTrue(requests[0]['Quiet'])
+                self.assertEqual(requests[0]['Objects'],
+                                 [{'Key': 'data', 'VersionId': 'v1'}, {'Key': 'data', 'VersionId': 'v2'}]
+                                 if status else [{'Key': 'data'}])
+
+    def test_malformed_s3_reads_stop_before_deleting_objects_or_bucket(self):
+        cases = [
+            ('list-multipart-uploads', None), ('list-multipart-uploads', []),
+            ('list-multipart-uploads', {'Uploads': None}),
+            ('list-multipart-uploads', {'Uploads': [{'Key': 'object'}]}),
+            ('get-bucket-versioning', []), ('get-bucket-versioning', 'unexpected'),
+            ('get-bucket-versioning', {'Status': 'Disabled'}),
+            ('get-bucket-versioning', {'Status': None}),
+            ('list-objects-v2', None), ('list-objects-v2', []),
+            ('list-objects-v2', {'Contents': None}), ('list-objects-v2', {'Contents': [{}]}),
+            ('list-objects-v2', {'IsTruncated': True}),
+            ('list-object-versions', None), ('list-object-versions', {'Versions': [{'Key': 'data'}]}),
+            ('list-object-versions', {'DeleteMarkers': 'unexpected'}),
+        ]
+        for action, invalid in cases:
+            with self.subTest(action=action, response=invalid):
+                calls = []
+
+                def call(service, operation, *args, **kwargs):
+                    calls.append(operation)
+                    if operation == action:
+                        return invalid
+                    if operation == 'list-multipart-uploads':
+                        return {'Uploads': []}
+                    if operation == 'get-bucket-versioning':
+                        return {'Status': 'Enabled'} if action == 'list-object-versions' else {}
+                    self.fail(operation)
+
+                self.aws.call.side_effect = call
+                with self.assertRaisesRegex(CleanupError, 'invalid S3 response'):
+                    delete_bucket(self.aws, 'owned-bucket', ACCOUNT)
+                self.assertFalse(any(operation.startswith(('delete-', 'abort-')) for operation in calls))
+
+    def test_malformed_quiet_delete_response_does_not_delete_the_bucket(self):
+        for invalid in ([], 'unexpected', {'Errors': None}):
+            with self.subTest(response=invalid):
+                self.aws.call.reset_mock()
+                self.aws.call.side_effect = [{}, {}, {'Contents': [{'Key': 'object'}]}, invalid]
+                with self.assertRaisesRegex(CleanupError, 'invalid S3 response'):
+                    delete_bucket(self.aws, 'owned-bucket', ACCOUNT)
+                self.assertNotIn('delete-bucket', [entry.args[1] for entry in self.aws.call.call_args_list])
+
+    def test_no_such_bucket_during_versioning_read_is_not_an_unversioned_success(self):
+        calls = []
+
+        def runner(command, **kwargs):
+            action = command[2]
+            calls.append(action)
+            if action == 'list-multipart-uploads':
+                return subprocess.CompletedProcess(command, 0, '{"Uploads": []}', '')
+            self.assertEqual(action, 'get-bucket-versioning')
+            return subprocess.CompletedProcess(command, 255, '',
+                'An error occurred (NoSuchBucket) when calling the GetBucketVersioning operation: Missing')
+
+        with patch('cleanup.subprocess.run', side_effect=runner):
+            with self.assertRaisesRegex(CleanupError, 'did not succeed'):
+                delete_bucket(AWS(REGION), 'owned-bucket', ACCOUNT)
+        self.assertEqual(calls, ['list-multipart-uploads', 'get-bucket-versioning'])
