@@ -261,7 +261,9 @@ from test_setup import fixture
 with use_language('zh-CN'), TemporaryDirectory() as temp:
     wizard = AWSWizard(Path(temp) / 'bundle', UI(forms=HuhForms.for_terminal('huh')))
     wizard.state.update(fixture(), wal='FSWAL')
-    with patch('eks.run_evidence_check', return_value=json.dumps(evidence())):
+    with (patch('eks.run_evidence_check', return_value=json.dumps(evidence())),
+          patch.object(wizard, 'precheck_eks_access', return_value=True),
+          patch.object(wizard, '_eks_access_env', None, create=True)):
         result = wizard.collect_evidence(cluster(), 'automq-eks')
     print('READY=' + str(result['readyNodes']), flush=True)
 '''

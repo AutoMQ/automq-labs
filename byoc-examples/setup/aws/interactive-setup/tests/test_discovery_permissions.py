@@ -34,6 +34,9 @@ class DiscoveryPolicyTests(unittest.TestCase):
         self.assertNotIn('sts:GetCallerIdentity', actions)
         self.assertNotIn('ec2:DescribeKeyPairs', actions)
         self.assertNotIn('iam:ListInstanceProfilesForRole', actions)
+        self.assertEqual(actions['ec2:DescribeInstances']['Condition'],
+                         {'StringEquals': {'aws:RequestedRegion': REGION}})
+        self.assertNotIn('ec2:DescribeInstances', statements_by_action('K8S', 'existing'))
 
     def test_new_ec2_console_grants_access_to_only_the_public_ami_parameter(self):
         new = statements_by_action('IAAS', 'new')

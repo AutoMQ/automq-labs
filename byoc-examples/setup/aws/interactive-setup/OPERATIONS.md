@@ -1,5 +1,5 @@
 ---
-last_updated: 2026-12-04
+last_updated: 2026-12-05
 ---
 
 # AWS setup operations guide
@@ -37,7 +37,13 @@ The output directory is private to your user. During configuration, `.configurat
 
 In manual mode, the guide uses its bundled AutoMQ instance catalog to recommend a Kafka instance type and node count. The list includes CPU, memory and architecture for each candidate. Check that the selected EC2 Availability Zones, EKS node group or Karpenter NodePool can provide the chosen type and capacity.
 
+For Karpenter, **Use default scheduling for the selected NodePool (recommended)** pins Kafka to that pool and generates precise tolerations for its regular taints from the EKS results. Startup taints remain subject to node initialization. Choose **Import Kafka scheduling settings from YAML or JSON** for additional affinity or tolerations. In manual mode without EKS results, confirm that the pool needs no additional rules before using the default, or import a file from the EKS administrator.
+
+For a new Console EFS file system on EKS, automatic discovery lists security groups shared by all currently eligible Console nodes in the selected zones. It verifies each node's EC2 instance, VPC, zone, state and attached groups, then rechecks the selected group. The deployment creates a separate EFS mount-target group that permits TCP 2049 from that source group. The cluster security group is suggested only when the node checks establish that it applies. If no group covers the nodes, prepare a shared group or revise the selected Console zones. Use manual entry to provide a group ID and confirm the same VPC and node-attachment checks with the displayed commands. New or replacement nodes must retain the reviewed EFS access. The new-EKS-Console discovery policy includes the regional `ec2:DescribeInstances` read for this check.
+
 ### Verify the network and deploy
+
+When you select EKS in automatic discovery, the wizard immediately tests Kubernetes API connectivity and permission to read nodes, kube-system DaemonSets and Deployments, and CSI drivers. Installing a new Console also requires permission to list Pods across namespaces for capacity checks. If a proxy is configured, the wizard also tries a direct route for the exact EKS endpoint after a network failure. It keeps the verified route for local evidence collection. A failed check stays at EKS selection: retry, select another cluster, or explicitly choose to collect results and deploy from another machine. This handoff leaves local access unverified. Manual entry provides the same connectivity and read-permission commands and requires you to confirm their results before accepting EKS.
 
 The guide checks VPC state and DNS when you select a VPC. After subnet selection, the AWS network preflight checks active S3 Gateway Endpoint routes, EC2 Interface Endpoint coverage and HTTPS ingress, and the NAT path for EKS. Resolve blocked checks and select **Recheck network**. Share `network-preflight.md` with the network team for the full list and read-only commands. The report also shows which checks to run from the Console, Kafka, and client networks to verify runtime access. On the EKS route, the operator’s AWS CLI identity needs `ec2:DescribeNatGateways` for preflight. [Prepare your AWS VPC](https://docs.automq.com/automq-cloud/getting-started/install-byoc-environment/aws/prepare-vpc)
 

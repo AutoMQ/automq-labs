@@ -1617,7 +1617,13 @@ class AWSWizard(Wizard):
                 'subnets': [{'zone': zone, 'id': value} for zone, value in sorted(by_zone.items())]}
         if eks:
             self.ui.explain(tr('The EFS CSI driver must be installed. A single Console Pod can restart on another eligible node using the same data. For cross-zone recovery, select Console node subnets in multiple availability zones.'))
-            if not self.manual_enabled('eks'):
+            if not self.manual_enabled('eks') and self.state.get('eks_access_handoff') == self.state['console_eks']['arn']:
+                evidence = self.state.get('console-eks_evidence', {})
+                drivers = evidence.get('drivers', {}).get('items', [])
+                if (evidence.get('clusterArn') != self.state['console_eks']['arn']
+                        or not any(item.get('metadata', {}).get('name') == 'efs.csi.aws.com' for item in drivers)):
+                    raise SetupError(tr('The imported EKS results must confirm the EFS CSI driver for this cluster. Ask the EKS administrator to install the driver and collect fresh results before choosing Console EFS.'))
+            elif not self.manual_enabled('eks'):
                 from eks_console import check_efs_driver
 
                 with operation(self.ui.show, tr('Checking the EFS CSI driver')):
@@ -1641,14 +1647,72 @@ class AWSWizard(Wizard):
                 except EFSError as error:
                     raise SetupError(tr(error.message, *error.values)) from None
         elif eks:
-            cluster = self.state['console_eks']
-            suggested = cluster.get('resourcesVpcConfig', {}).get('clusterSecurityGroupId')
-            self.ui.explain(tr('Enter the security group attached to the EKS nodes that can run Console. The EFS mount targets will allow TCP 2049 from that group.'))
-            plan['securityGroup'] = self.manual_input(tr('EKS node security group for Console EFS'),
-                                                     previous.get('securityGroup', suggested), ec2_id('sg'))
+            if self.manual_enabled('eks'):
+                plan['securityGroup'] = self.manual_console_efs_node_group(previous)
+            else:
+                plan['securityGroup'] = self.resource('network',
+                    lambda: self.discover_console_efs_node_group(previous),
+                    lambda: self.manual_console_efs_node_group(previous))
         elif not self.state['console_security_group'].get('CreateAtInstall'):
             plan['securityGroup'] = self.state['console_security_group']['GroupId']
         self.state['console_efs'] = plan
+
+    def discover_console_efs_node_group(self, previous):
+        from console_node_network import console_node_security_groups
+
+        cluster = self.state['console_eks']
+        self.ui.explain(tr('Choose a security group shared by the eligible Console nodes in the selected availability zones. EFS will allow TCP 2049 from this group.'))
+
+        def fetch():
+            nodes = None
+            if self.state.get('eks_access_handoff') == cluster['arn']:
+                evidence = self.state.get('console-eks_evidence', {})
+                if evidence.get('clusterArn') != cluster['arn']:
+                    raise SetupError(tr('Collect current EKS results for the selected Console cluster before choosing its node security group.'))
+                nodes = evidence.get('nodes', {}).get('items', [])
+            with operation(self.ui.show, tr('Checking security groups attached to eligible Console nodes')):
+                return console_node_security_groups(self.state['home']['region'], cluster,
+                                                    self.state['console_eks_subnets'], self.aws.read, nodes=nodes)
+
+        current = previous.get('securityGroup') or cluster.get('resourcesVpcConfig', {}).get('clusterSecurityGroupId')
+        selected = self.ui.choose(tr('EKS node security group for Console EFS'), fetch,
+            lambda group: f'{group.get("GroupName") or name_of(group)} | {group["GroupId"]}', lambda group: group['GroupId'],
+            current={'GroupId': current} if current else None, default_first=True)
+        if selected['GroupId'] not in {group['GroupId'] for group in fetch()}:
+            raise SetupError(tr('The selected security group no longer covers the eligible Console nodes. Refresh and select a verified group.'))
+        return selected['GroupId']
+
+    def manual_console_efs_node_group(self, previous):
+        cluster, region = self.state['console_eks'], self.state['home']['region']
+        vpc = self.state['vpc']['VpcId']
+        zones = sorted({subnet['AvailabilityZone'] for subnet in self.state['console_eks_subnets']})
+        config = '"$automq_console_sg_dir/kubeconfig"'
+        setup = aws_command(region, 'eks', 'update-kubeconfig', '--name', cluster['name'],
+                            '--alias', cluster['arn'], '--kubeconfig') + ' ' + config
+        nodes = (
+            '( automq_console_sg_dir=$(mktemp -d) || exit 1; '
+            'trap \'rm -f -- "$automq_console_sg_dir/kubeconfig"; rmdir -- "$automq_console_sg_dir"\' EXIT; '
+            + setup + ' && ' + shlex.join(['kubectl', '--context', cluster['arn'], '--request-timeout=8s',
+                'get', 'nodes', '-l', 'topology.kubernetes.io/zone in (' + ','.join(zones) + ')', '-o', 'json'])
+            + ' --kubeconfig ' + config + ' )')
+
+        def commands(values):
+            return [
+                VerificationCommand(aws_command(region, 'ec2', 'describe-security-groups', '--group-ids', values['id'], '--output', 'json'),
+                    tr('SecurityGroups must contain the entered GroupId and VpcId {0}.', vpc)),
+                VerificationCommand(nodes,
+                    tr('Find every Ready, uncordoned node in the selected zones that accepts Console without extra tolerations. Record each spec.providerID instance ID.')),
+                VerificationCommand(aws_command(region, 'ec2', 'describe-instances', '--filters',
+                    f'Name=vpc-id,Values={vpc}', f'Name=instance.group-id,Values={values["id"]}',
+                    'Name=instance-state-name,Values=running', 'Name=availability-zone,Values=' + ','.join(zones), '--output', 'json'),
+                    tr('Every eligible Console node instance ID from the node query must appear in Reservations.Instances and include the entered GroupId in SecurityGroups.')),
+            ]
+
+        values = self.manual_fields(tr('EKS node security group for Console EFS'), [
+            ('id', tr('EKS node security group for Console EFS'), previous.get('securityGroup'), ec2_id('sg')),
+        ], [tr('Verify that this security group exists in VPC {0} and is attached to every eligible Console node across the selected availability zones ({1}). The EKS cluster security group is valid only if those nodes actually use it.', vpc, ', '.join(zones)),
+            tr('EFS mount targets will allow TCP 2049 from this group. Keep the same access when adding or replacing Console nodes.')], commands)
+        return values['id']
 
     def public_console_access(self, previous, mode='public-ssh'):
         from deployment_preparation import PreparationError
@@ -1884,6 +1948,8 @@ class AWSWizard(Wizard):
         return cluster
 
     def manual_eks(self):
+        from deployment_preparation import eks_probe_command
+
         region, account = self.state['home']['region'], self.state['account']
         vpc = self.state['vpc']['VpcId']
         prefix = f'arn:aws:eks:{region}:{account}:cluster/'
@@ -1893,17 +1959,52 @@ class AWSWizard(Wizard):
                 raise SetupError(tr('Copy the full EKS cluster ARN from the selected account and Region. It starts with {0}.', prefix))
             return raw
 
+        def commands(values):
+            cluster = {'arn': values['arn'], 'name': values['arn'].removeprefix(prefix)}
+            kubeconfig = '"$automq_eks_check_dir/kubeconfig"'
+            setup = aws_command(region, 'eks', 'update-kubeconfig', '--name', cluster['name'],
+                                '--alias', cluster['arn'], '--kubeconfig') + ' ' + kubeconfig
+            probes = [
+                ['auth', 'can-i', 'list', 'nodes'],
+                ['-n', 'kube-system', 'auth', 'can-i', 'list', 'daemonsets.apps'],
+                ['-n', 'kube-system', 'auth', 'can-i', 'list', 'deployments.apps'],
+                ['auth', 'can-i', 'list', 'csidrivers.storage.k8s.io'],
+            ]
+            if self.state.get('console_mode') == 'new':
+                probes.append(['auth', 'can-i', 'list', 'pods', '--all-namespaces'])
+            read_access = (
+                '( automq_eks_check_dir=$(mktemp -d) || exit 1; '
+                'trap \'rm -f -- "$automq_eks_check_dir/kubeconfig"; rmdir -- "$automq_eks_check_dir"\' EXIT; '
+                + setup + ' && ' + ' && '.join(
+                    shlex.join(['kubectl', '--context', cluster['arn'], '--request-timeout=8s', *probe])
+                    + ' --kubeconfig ' + kubeconfig for probe in probes) + ' )'
+            )
+            return [
+                VerificationCommand(
+                    aws_command(region, 'eks', 'describe-cluster', '--name', cluster['name'],
+                                '--query', 'cluster.{Arn:arn,Status:status,Vpc:resourcesVpcConfig.vpcId,Authentication:accessConfig.authenticationMode,Version:version,Endpoint:endpoint,PublicAccess:resourcesVpcConfig.endpointPublicAccess,PrivateAccess:resourcesVpcConfig.endpointPrivateAccess,PublicCidrs:resourcesVpcConfig.publicAccessCidrs}',
+                                '--output', 'json'),
+                    tr('Match Arn to the ARN you entered. Vpc must be {0}, Status must be ACTIVE, and Authentication must be API or API_AND_CONFIG_MAP. Use Version to check AutoMQ compatibility. If Authentication shows CONFIG_MAP, ask the EKS administrator for a cluster with access entries enabled.', vpc)),
+                VerificationCommand(
+                    eks_probe_command(region, cluster),
+                    tr('Run this on the machine that will collect EKS results and deploy Console. It must return Kubernetes version JSON containing gitVersion. A timeout means that machine cannot reach the Kubernetes API. An authentication or permission error needs the EKS administrator to check the AWS identity and cluster access. The temporary kubeconfig leaves your default context intact.')),
+                VerificationCommand(
+                    read_access,
+                    tr('After kubeconfig setup, all five permission checks must return yes. They cover read access to nodes, kube-system DaemonSets and Deployments, CSI drivers, and Pods across all namespaces for Console capacity checks. If a check returns no, ask the EKS administrator to grant that access or collect EKS results from an authorized machine.')
+                    if self.state.get('console_mode') == 'new' else
+                    tr('After kubeconfig setup, all four permission checks must return yes. They cover read access to nodes, kube-system DaemonSets and Deployments, and CSI drivers. If a check returns no, ask the EKS administrator to grant that access or collect EKS results from an authorized machine.')),
+            ]
+
         values = self.manual_fields(tr('Existing EKS cluster'), [
             ('arn', tr('EKS cluster ARN'), self.state.get('eks', {}).get('arn'), cluster_arn),
         ], [
             tr('In the cluster details, check that it is Active. Under Networking, check the VPC. Under Access → Access entries, check Authentication mode. AutoMQ Console needs EKS access entries to manage Kafka.'),
             tr('Check that your AutoMQ release supports the Kubernetes version. Ask your network administrator to confirm that the Console workload can reach the Kubernetes API on TCP 443.'),
-        ], lambda values: [VerificationCommand(
-            aws_command(region, 'eks', 'describe-cluster', '--name', values['arn'].removeprefix(prefix),
-                        '--query', 'cluster.{Arn:arn,Status:status,Vpc:resourcesVpcConfig.vpcId,Authentication:accessConfig.authenticationMode,Version:version}',
-                        '--output', 'json'),
-            tr('Match Arn to the ARN you entered. Vpc must be {0}, Status must be ACTIVE, and Authentication must be API or API_AND_CONFIG_MAP. Use Version to check AutoMQ compatibility. If Authentication shows CONFIG_MAP, ask the EKS administrator for a cluster with access entries enabled.', vpc),
-        )], source=(
+            tr('Confirm Kubernetes API access from the actual execution machine before continuing. For a public endpoint, its public access CIDRs must include the machine’s actual outbound IP, including its proxy exit if a proxy is used. Ask the EKS administrator to allow the required /32 address. For a private endpoint, use a machine with VPC, VPN or other private network access.'),
+            tr('Confirm that the execution identity can authenticate to this EKS cluster and read nodes, kube-system DaemonSets and Deployments, and CSI drivers. The commands below verify connectivity and permissions before you confirm this resource.'),
+            *([tr('Confirm that the execution identity can also list Pods across all namespaces to check capacity for the new Console.')]
+              if self.state.get('console_mode') == 'new' else []),
+        ], commands, source=(
             tr('In Amazon EKS → Clusters, select the cluster. Copy ARN from its Cluster info panel.'),
         ))
         return {'arn': values['arn'], 'name': values['arn'].removeprefix(prefix)}
@@ -2031,8 +2132,96 @@ class AWSWizard(Wizard):
         return cluster
 
     def eks_target(self):
-        self.state['eks']=self.choose_eks()
+        while True:
+            cluster = self.choose_eks()
+            if self.manual_enabled('eks') or self.precheck_eks_access(cluster):
+                break
+        self.state['eks'] = cluster
         self.state.update(namespace='automq', service_account='automq-sa')
+
+    def precheck_eks_access(self, cluster, *, allow_handoff=True):
+        import tempfile
+        from deployment_preparation import (CHECK_PROCESS_TIMEOUT, EKSPreparationCheckError,
+                                             PreparationError, kube_check_category, run, verify_eks_api)
+        from final_deployment import eks_preparation_failure
+
+        region = self.state['home']['region']
+        while True:
+            try:
+                with operation(self.ui.show, tr('Checking Kubernetes API access and read permissions for {0}', cluster['name'])):
+                    with tempfile.TemporaryDirectory(prefix='automq-eks-selection-') as temp:
+                        config = Path(temp) / 'kubeconfig'
+                        route = verify_eks_api(region, cluster, kubeconfig_path=config)
+                        command = ['kubectl', '--kubeconfig', str(config), '--context', cluster['arn'],
+                                   '--request-timeout=8s', 'auth', 'can-i', 'list']
+                        checks = [['nodes'], ['daemonsets', '-n', 'kube-system'],
+                                  ['deployments', '-n', 'kube-system'], ['csidrivers.storage.k8s.io']]
+                        if self.state.get('console_mode') == 'new':
+                            checks.append(['pods', '--all-namespaces'])
+                        for arguments in checks:
+                            try:
+                                permitted = run([*command, *arguments], timeout=CHECK_PROCESS_TIMEOUT, env=route)
+                            except PreparationError as error:
+                                category = ('kube_access' if str(error).strip() in ('no', 'kubectl exited with code 1.')
+                                            else kube_check_category(error))
+                                raise EKSPreparationCheckError(region, cluster, category,
+                                                               cluster.get('resourcesVpcConfig')) from None
+                            if permitted.strip() != 'yes':
+                                raise EKSPreparationCheckError(region, cluster, 'kube_access',
+                                                               cluster.get('resourcesVpcConfig'))
+                self._eks_access_env = route
+                self.ui.explain(tr('Kubernetes API access and read permissions verified for {0}.', cluster['name']))
+                self.state.pop('eks_access_handoff', None)
+                return True
+            except EKSPreparationCheckError as error:
+                plan = {'region': region, 'roles': [{'binding': {'cluster': cluster}}]}
+                diagnosis = eks_preparation_failure(error, plan)
+                message = diagnosis.message if diagnosis else str(error)
+                if error.category == 'kube_network':
+                    message = tr('This machine could not connect to the Kubernetes API for EKS cluster {0}. The check could not read its nodes and add-ons. Connect to a network that can reach this cluster, then run the check again.', cluster['name'])
+                elif error.category == 'kube_access':
+                    message = (
+                        tr('Kubernetes denied access to the read checks for EKS cluster {0}. Ask the EKS administrator to grant read access to nodes, kube-system DaemonSets and Deployments, CSI drivers, and Pods across all namespaces for Console capacity checks.', cluster['name'])
+                        if self.state.get('console_mode') == 'new' else
+                        tr('Kubernetes denied access to the read checks for EKS cluster {0}. Ask the EKS administrator to grant read access to nodes, kube-system DaemonSets and Deployments, and CSI drivers.', cluster['name']))
+                recovery = [
+                    tr('Verify access from the machine that will collect EKS results and run deployment. For a public endpoint, its actual outbound IP must be allowed. For a private endpoint, use a network connected to the cluster VPC.'),
+                ]
+                if error.category == 'kube_network':
+                    from eks_endpoint_access import current_public_ipv4
+                    try:
+                        access = self.aws.read('eks', 'describe-cluster', '--name', cluster['name'])['cluster']
+                        if access['arn'] != cluster['arn']:
+                            raise ValueError()
+                        endpoint = access['resourcesVpcConfig']
+                        cidrs = endpoint.get('publicAccessCidrs', [])
+                        if endpoint.get('endpointPublicAccess') and cidrs:
+                            address = current_public_ipv4()
+                            if not any(address in ipaddress.ip_network(cidr) for cidr in cidrs):
+                                message += '\n' + tr('This machine’s direct public IPv4 address {0} is outside the EKS allowed ranges {1}.',
+                                                     address, ', '.join(cidrs))
+                                recovery.insert(0, tr('Ask the EKS administrator to allow {0}/32, or use an execution machine whose network already has access.', address))
+                    except (PreparationError, SetupError, OSError, KeyError, TypeError, ValueError):
+                        pass
+                self.ui.show_error(tr('EKS access check failed for {0}', cluster['name']),
+                                   SetupError(message, details=diagnosis.details if diagnosis else (),
+                                              recovery=tuple(recovery)))
+                choices = [('retry', tr('Recheck EKS access from this machine'))]
+                if allow_handoff:
+                    choices.extend([
+                        ('select', tr('Select another EKS cluster')),
+                        ('handoff', tr('Collect EKS results and deploy from another machine')),
+                    ])
+                else:
+                    choices.append(('back', tr('Return to EKS check options')))
+                action = self.option(tr('How should EKS access be verified?'), choices)
+                if action == 'retry':
+                    continue
+                if action == 'handoff':
+                    self.state['eks_access_handoff'] = cluster['arn']
+                    self.ui.explain(tr('Local Kubernetes API access is unverified. Collect EKS results and run deployment on a machine with access to this cluster.'))
+                    return True
+                return False
 
     def workload_namespace(self):
         if self.manual_enabled('eks'):
@@ -2244,15 +2433,25 @@ class AWSWizard(Wizard):
         from eks import scheduling
         if self.state['capacity_mode'] == 'karpenter':
             pool = self.state['karpenter_nodepool']
-            if self.manual_enabled('eks'):
-                mode = self.option(tr('Scheduling'), [
-                    ('default', tr('Pin Kafka to the selected NodePool')),
-                    ('file', tr('Import Kafka scheduling settings from YAML or JSON')),
-                ])
-                if mode == 'default':
+            mode = self.option(tr('Scheduling'), [
+                ('default', tr('Use default scheduling for the selected NodePool (recommended)')),
+                ('file', tr('Import Kafka scheduling settings from YAML or JSON')),
+            ])
+            if mode == 'default':
+                evidence = self.state.get('automq-eks_evidence')
+                if self.manual_enabled('eks') and evidence is None:
                     self.ui.confirm(tr('Confirm that Kafka Pods need no additional affinity or tolerations for NodePool {0}. Go back and choose a scheduling file if the NodePool needs them.', pool))
-                    self.state['schedule'] = scheduling('{}', nodepool=pool)
-                    return
+                    normalized = scheduling('{}', nodepool=pool)
+                else:
+                    from eks import check_scheduling_selection, default_karpenter_scheduling
+
+                    if not evidence or evidence.get('clusterArn') != self.state['eks']['arn']:
+                        raise SetupError(tr('Default NodePool scheduling needs current EKS results for the selected cluster. Return to EKS checks for Kafka and collect or import the results.'))
+                    normalized = default_karpenter_scheduling(pool, evidence)
+                    check_scheduling_selection(json.loads(normalized), self.state, evidence)
+                self.ui.explain(tr('Kafka Pods will use NodePool {0}. Matching tolerations are included for its regular taints.', pool))
+                self.state['schedule'] = normalized
+                return
             self.ui.explain(tr('Enter the path to the scheduling file for NodePool {0}. The guide pins Kafka to this NodePool.', pool))
             if self.manual_enabled('eks'):
                 self.show_input_source((tr('Get the scheduling YAML or JSON from your EKS administrator. The file can contain affinity and tolerations for Kafka Pods.'),), None)
@@ -2353,7 +2552,7 @@ class AWSWizard(Wizard):
             ('copy', tr('Show the command to run on another machine')),
             ('import', tr('Import an existing EKS results file')),
         ]
-        current = options[0]
+        current = options[1] if self.state.get('eks_access_handoff') == cluster['arn'] else options[0]
         details = ()
         collect_again = False
         self.ui.explain(tr('The check reads nodes and add-ons from {0}. It uses a kubeconfig in the output directory.', cluster['name']))
@@ -2371,9 +2570,12 @@ class AWSWizard(Wizard):
                     self.ui.show(line)
                 continue
             if mode == 'local':
+                if not self.precheck_eks_access(cluster, allow_handoff=False):
+                    current = options[1]
+                    continue
                 try:
                     with operation(self.ui.show, tr('Collecting read-only EKS results from {0}', cluster['name'])):
-                        raw = run_evidence_check(path, output)
+                        raw = run_evidence_check(path, output, env=self._eks_access_env)
                 except SetupError as error:
                     self.ui.show_error(tr('EKS check failed for {0}', cluster['name']), error, recovery=(
                         tr('The wizard is still checking {0}. After resolving the problem above, choose {1}. To delegate, show the command and bring back {2}.',
@@ -2422,11 +2624,14 @@ class AWSWizard(Wizard):
                 ))
                 preparation = component_commands(path.parent, self.state, cluster, data, purpose, console,
                                                  only_for_missing_components=True)
+                handoff = self.state.get('eks_access_handoff') == cluster['arn']
                 if preparation:
                     self.ui.explain(tr('This script prepares supported components that are missing. Share the script and any policy and values files it references with the administrator.'))
-                    collect_again = self.ui.preparation(preparation, tr('Back to EKS checks'),
-                        continue_label=tr('r. Collect fresh EKS check results'), handoff=True) == 'r'
-                current = options[0]
+                    action = self.ui.preparation(preparation, tr('Back to EKS checks'),
+                        continue_label=tr('r. Collect fresh EKS check results'), handoff=True,
+                        execution='handoff' if handoff else 'aws')
+                    collect_again = action == 'r' and not handoff
+                current = options[1] if handoff else options[0]
                 continue
             if not console and self.state.get('capacity_mode') == 'managed':
                 try:
@@ -2594,6 +2799,27 @@ class AWSWizard(Wizard):
                 self.state['console_eks_subnets'] = self.state['subnets']
                 return
         def check_selection(subnets):
+            if self.state.get('eks_access_handoff') == cluster['arn']:
+                zones = sorted({subnet['AvailabilityZone'] for subnet in subnets})
+                config = '"$automq_console_check_dir/kubeconfig"'
+                setup = aws_command(self.state['home']['region'], 'eks', 'update-kubeconfig',
+                                    '--name', cluster['name'], '--alias', cluster['arn'],
+                                    '--kubeconfig') + ' ' + config
+                selector = 'topology.kubernetes.io/zone in (' + ','.join(zones) + ')'
+                command = (
+                    '( automq_console_check_dir=$(mktemp -d) || exit 1; '
+                    'trap \'rm -f -- "$automq_console_check_dir/kubeconfig"; rmdir -- "$automq_console_check_dir"\' EXIT; '
+                    + setup + ' && ' + shlex.join([
+                        'kubectl', '--context', cluster['arn'], '--request-timeout=8s',
+                        'describe', 'nodes', '-l', selector,
+                    ]) + ' --kubeconfig ' + config + ' )'
+                )
+                self.manual_fields(tr('Console node capacity for remote deployment'), (), [
+                    tr('Run this check from the machine that will deploy Console. Selected availability zones: {0}.',
+                       ', '.join(zones)),
+                    *manual_checks,
+                ], [VerificationCommand(command, manual_checks[0])])
+                return
             with operation(self.ui.show, tr('Checking Console node capacity')):
                 check_console_capacity(self.aws.region, cluster, subnets)
 

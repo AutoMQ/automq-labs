@@ -62,6 +62,9 @@ EKS = (
     DiscoveryRead('eks', 'eks', 'describe-nodegroup', 'eks:DescribeNodegroup', 'nodegroup'),
     DiscoveryRead('eks', 'ec2', 'describe-launch-template-versions', 'ec2:DescribeLaunchTemplateVersions'),
 )
+NEW_EKS_CONSOLE = (
+    DiscoveryRead('network', 'ec2', 'describe-instances', 'ec2:DescribeInstances'),
+)
 OPTIONAL = {
     'dns': (
         DiscoveryRead('dns', 'route53', 'list-hosted-zones-by-vpc', 'route53:ListHostedZonesByVPC', 'list-vpc-zones'),
@@ -98,7 +101,8 @@ def _reads(platform, console_mode, features):
         raise ValueError('Select supported optional discovery groups.')
     if platform != 'K8S' or console_mode != 'new':
         feature_groups.discard('acm')
-    platform_reads = EKS if platform == 'K8S' else EC2 + (NEW_EC2_CONSOLE if console_mode == 'new' else ())
+    platform_reads = (EKS + (NEW_EKS_CONSOLE if console_mode == 'new' else ()) if platform == 'K8S'
+                      else EC2 + (NEW_EC2_CONSOLE if console_mode == 'new' else ()))
     return (*NETWORK, *IAM, *platform_reads,
             *(read for feature, reads in OPTIONAL.items() if feature in feature_groups for read in reads))
 

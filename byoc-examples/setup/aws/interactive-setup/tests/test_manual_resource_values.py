@@ -1,6 +1,7 @@
 """Exercise manual AWS resource forms without any AWS credentials or API calls."""
 
 from pathlib import Path
+import subprocess
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -61,6 +62,50 @@ class ManualResourceTests(unittest.TestCase):
         self.assertIn('active 0.0.0.0/0 route with a NatGatewayId', commands[1].expected)
         self.assertIn('describe-nat-gateways', commands[-1].command)
         self.assertIn('ConnectivityType public', commands[-1].expected)
+
+    def test_manual_eks_selection_attests_execution_api_connectivity_and_read_access(self):
+        arn = 'arn:aws:eks:us-east-1:123456789012:cluster/customer-eks'
+        wizard, messages = self.wizard(arn, '', 'yes')
+        with patch.object(wizard.aws, 'read', side_effect=AssertionError('Manual setup called AWS')), patch(
+                'subprocess.run', side_effect=AssertionError('Manual setup ran a command')):
+            wizard.eks_target()
+        self.assertEqual(wizard.state['eks'], {'name': 'customer-eks', 'arn': arn})
+        record = wizard.state['manual_confirmations']['Existing EKS cluster']
+        commands = record['commands']
+        self.assertEqual(len(commands), 3)
+        self.assertIn('PublicCidrs:resourcesVpcConfig.publicAccessCidrs', commands[0].command)
+        self.assertIn('get --raw=/version', commands[1].command)
+        self.assertIn('gitVersion', commands[1].expected)
+        self.assertIn('--kubeconfig "$automq_check_dir/kubeconfig"', commands[1].command)
+        for resource in ('nodes', 'daemonsets.apps', 'deployments.apps', 'csidrivers.storage.k8s.io'):
+            self.assertIn('auth can-i list ' + resource, commands[2].command)
+        self.assertIn('all four permission checks must return yes', commands[2].expected)
+        self.assertNotIn('list pods', commands[2].command)
+        self.assertIn('--kubeconfig "$automq_eks_check_dir/kubeconfig"', commands[2].command)
+        self.assertIn('mktemp -d', commands[2].command)
+        for command in commands:
+            subprocess.run(['bash', '-n'], input=command.command, text=True, check=True)
+        output = '\n'.join(messages)
+        self.assertIn('actual execution machine', output)
+        self.assertIn('proxy exit', output)
+        self.assertIn('required /32 address', output)
+        self.assertIn('private network access', output)
+        self.assertIn('Explicit confirmation is required', output)
+
+    def test_manual_new_console_also_attests_cross_namespace_pod_read_access(self):
+        arn = 'arn:aws:eks:us-east-1:123456789012:cluster/customer-eks'
+        wizard, _ = self.wizard(arn, 'yes')
+        wizard.state['console_mode'] = 'new'
+        with patch.object(wizard.aws, 'read', side_effect=AssertionError('Manual setup called AWS')), patch(
+                'subprocess.run', side_effect=AssertionError('Manual setup ran a command')):
+            wizard.eks_target()
+        record = wizard.state['manual_confirmations']['Existing EKS cluster']
+        permissions = record['commands'][2]
+        self.assertIn('auth can-i list pods --all-namespaces', permissions.command)
+        self.assertEqual(permissions.command.count('auth can-i'), 5)
+        self.assertIn('all five permission checks must return yes', permissions.expected)
+        self.assertIn('list Pods across all namespaces', '\n'.join(record['requirements']))
+        subprocess.run(['bash', '-n'], input=permissions.command, text=True, check=True)
 
     def test_existing_data_bucket_must_differ_from_ops_bucket(self):
         wizard, _ = self.wizard('existing', 'automq-ops-test', 'kafka-data-example', 'yes')
