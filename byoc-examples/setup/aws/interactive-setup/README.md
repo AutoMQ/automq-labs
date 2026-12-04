@@ -4,36 +4,55 @@ last_updated: 2026-12-04
 
 # AWS interactive setup
 
-Use Python 3.9 or later. Automatic discovery needs AWS CLI credentials. Private TLS certificate validation also needs OpenSSL. Choose one platform for Kafka and Console. Use an existing AWS VPC for EC2 or run both components on the same existing EKS cluster. When reusing a Console, use one that matches the selected platform and, for EKS, the selected EKS cluster. The guide covers single- and three-AZ layouts, EBS and S3 WAL, EFS WAL on both platforms, and FSx for ONTAP on EC2. It generates commands for a new Console or grants for an existing Console.
+Use this wizard to deploy AutoMQ BYOC on AWS. It checks your resources, exports IAM policies for review, and can install Console and create a Kafka cluster from the same deployment plan.
 
-From the root of the AutoMQ Labs repository, enter the wizard directory and install its dependencies.
+## Before you start
+
+| What you need | Where to get it |
+| --- | --- |
+| AutoMQ Cloud environment and its full Docker installation command | For a new environment, choose AWS and your target Region in AutoMQ Cloud. For an existing environment, copy the command from **Environment Details → Installation Script**. The command contains credentials. Paste it into the wizard’s hidden prompt. |
+| AWS VPC and existing subnets | Select an existing VPC and its subnets in the environment’s Region. For three AZs, select one Kafka subnet in each AZ. |
+| Kubernetes resources for EKS deployments | Use an existing EKS cluster in that VPC and prepare a managed node group or Karpenter NodePool for Kafka. Run Console and Kafka in the same EKS cluster. |
+| Tools and credentials on the execution machine | Install Python 3.9 or later. For automatic discovery and local deployment, configure AWS CLI and check the account with `aws sts get-caller-identity`. EKS deployments also need `kubectl`, Helm, and access to the Kubernetes API. The private TLS workflow uses OpenSSL. |
+
+For an existing Console, also have its reachable address and the credentials of a Console service account allowed to create Kafka clusters. To configure the plan on a machine without AWS credentials, choose manual entry and hand off the generated files to an operator.
+
+## Deploy your first cluster
+
+1. From the root of the AutoMQ Labs checkout, install the dependencies and start the wizard. Use a fresh output directory for each deployment.
 
 ```bash
 cd byoc-examples/setup/aws/interactive-setup
 python3 -m venv .venv
 source .venv/bin/activate
 python3 -m pip install -r requirements.txt
+deployment_dir="$HOME/automq-deployments/first-aws"
+python3 setup.py --lang zh-CN --output "$deployment_dir"
 ```
 
-Rich renders the startup diagram, step headings and elapsed-time spinners. Commands and policies are printed literally so they can be copied into another terminal.
+2. Choose EC2 or EKS, paste the installation command, and select your network and capacity. Keep the default EBS data volume for a new Console, or select dedicated or existing EFS if you need to reuse Console data after moving its workload.
 
-Build the Huh executable with Go 1.25.8 or later to use interactive form controls:
+3. Review the plan and choose how to execute it. For the first deployment, run preparation and deployment in the wizard if your identity has the reviewed permissions. If a separate AWS or Kubernetes administrator prepares access, share the preparation directory identified by the wizard. The exported README also provides AWS CLI and Terraform instructions.
+
+4. Open Console using the displayed login address and check that Kafka appears in the cluster list. Use the displayed Kafka bootstrap addresses from the network where your applications run. Keep the deployment folder for reopening Console, resuming, and uninstalling.
+
+If you pause, repeat the original command with the same output path while configuring. After the plan is saved, use `--deploy-from` to resume deployment.
+
+| After deployment | Command from the wizard directory |
+| --- | --- |
+| Reopen Console | `python3 setup.py --open-console-from "$deployment_dir"` |
+| Resume from saved files | `python3 setup.py --deploy-from "$deployment_dir"` |
+| Preview uninstall | `python3 setup.py --cleanup-from "$deployment_dir" --preview` |
+
+English is the default when you omit `--lang`. The numbered prompts work without a Go build. To use the interactive forms, build the Huh executable with Go 1.25.8 or later.
 
 ```bash
 (cd huh-ui && go build -o automq-setup-huh .)
 ```
 
-The guide uses Huh when the executable is present and input and output are attached to a terminal. Use `--ui huh` to require it, or `--ui plain` for numbered prompts. The numbered prompts also support redirected output with periodic waiting messages.
+## Deployment files and handoff
 
-Start with a new output directory. English is the default.
-
-```bash
-python3 setup.py --output /path/to/new-output
-```
-
-The guide writes deployment files to your output folder and displays the next steps in the terminal. Run deployment preparation, then install and initialize Console if needed and submit the cluster creation request. The opening diagram shows what each component does. Press Enter in an interactive terminal to start setup. [What is AutoMQ BYOC?](https://docs.automq.com/automq-cloud/overview/what-is-automq-cloud)
-
-Open the generated deployment folder’s `README.md` for IAM policy links, deployment commands and handoff instructions. The wizard refreshes it after deployment. Earlier bundles have a `deployment-files.md` guide. The completion screen shows the Console login and Kafka endpoints first.
+Open the generated deployment folder’s `README.md` for commands and handoff instructions. Review `iam/README.md` for the configure and create, run and maintain, and delete and uninstall policy groups. The default preparation attaches all reviewed policies so operators can continue to create and delete Kafka clusters through Console.
 
 Keep the output folder outside the Git checkout. It can contain Console and AutoMQ Cloud credentials, TLS private keys, SSH keys, kubeconfig files and deployment records. Keep the original output for resume and uninstall. Share only the specific files needed for a handoff.
 
@@ -56,7 +75,7 @@ In manual mode, the guide uses its bundled AutoMQ instance catalog to recommend 
 
 The guide checks VPC state and DNS when you select a VPC. After subnet selection, the AWS network preflight checks active S3 Gateway Endpoint routes, EC2 Interface Endpoint coverage and HTTPS ingress, and the NAT path for EKS. Resolve blocked checks and select **Recheck network**. Share `network-preflight.md` with the network team for the full list and read-only commands. The report also shows which checks to run from the Console, Kafka, and client networks to verify runtime access. On the EKS route, the operator’s AWS CLI identity needs `ec2:DescribeNatGateways` for preflight. [Prepare your AWS VPC](https://docs.automq.com/automq-cloud/getting-started/install-byoc-environment/aws/prepare-vpc)
 
-At **Review and prepare the deployment**, run preparation in the wizard or send `state/records/deployment-preparation/` to the team that manages AWS and Kubernetes access. The deployment root also contains each role’s IAM policy JSON files for review. Copy each permissions file into its own IAM policy and attach it to the role. Use the trust policy under the role’s trust relationships. The administrator handoff explains any Console EKS access grant and its scope. Preparation verifies the JSON policy files against `preparation-plan.json` before contacting AWS.
+At **Review and prepare the deployment**, run preparation in the wizard or send `state/records/deployment-preparation/` to the team that manages AWS and Kubernetes access. The generated `iam/README.md` links to each role’s policy files. To attach policies manually, create one IAM policy per permissions file and attach it to the named role. Apply the trust policy under the role’s trust relationships. Preparation verifies the policy files against `preparation-plan.json` before contacting AWS.
 
 Choose **Prepare IAM roles and deploy AutoMQ from this machine** to prepare permissions, install Console if needed, and submit the reviewed Kafka request. Choose **Console and Kafka IAM roles are ready. Continue deployment in the wizard** when you or another team already prepared the runtime roles. The wizard shows the executing identity’s permissions, checks the existing roles or reads a matching preparation receipt, then continues with installation and Kafka creation. An administrator can run `bash verify-deployment.sh` from the preparation directory to check existing permissions and return `preparation-result.json`. Choose **Exit the wizard to prepare IAM roles and deploy AutoMQ yourself** for the AWS CLI and Terraform handoff instructions. The wizard saves a receipt for each completed stage and uses the original output directory to resume.
 
@@ -211,3 +230,7 @@ python3 tests/live_aws_precreate.py --run \
 ```
 
 Check `results.json`, `resources.json` and `commands.log`. Cleanup failures remain explicit in the ledger and must be resolved; an interrupted process may require manual cleanup using that ledger.
+
+## License
+
+The AWS setup wizard in this directory is available under the [Apache License 2.0](LICENSE).
