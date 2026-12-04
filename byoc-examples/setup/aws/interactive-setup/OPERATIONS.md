@@ -37,6 +37,8 @@ The output directory is private to your user. During configuration, `.configurat
 
 In manual mode, the guide uses its bundled AutoMQ instance catalog to recommend a Kafka instance type and node count. The list includes CPU, memory and architecture for each candidate. Check that the selected EC2 Availability Zones, EKS node group or Karpenter NodePool can provide the chosen type and capacity.
 
+For Karpenter, **Use default scheduling for the selected NodePool (recommended)** pins Kafka to that pool and generates precise tolerations for its regular taints from the EKS results. Startup taints remain subject to node initialization. Choose **Import Kafka scheduling settings from YAML or JSON** for additional affinity or tolerations. In manual mode without EKS results, confirm that the pool needs no additional rules before using the default, or import a file from the EKS administrator.
+
 ### Verify the network and deploy
 
 When you select EKS in automatic discovery, the wizard immediately tests Kubernetes API connectivity and permission to read nodes, kube-system DaemonSets and Deployments, and CSI drivers. Installing a new Console also requires permission to list Pods across namespaces for capacity checks. If a proxy is configured, the wizard also tries a direct route for the exact EKS endpoint after a network failure. It keeps the verified route for local evidence collection. A failed check stays at EKS selection: retry, select another cluster, or explicitly choose to collect results and deploy from another machine. This handoff leaves local access unverified. Manual entry provides the same connectivity and read-permission commands and requires you to confirm their results before accepting EKS.

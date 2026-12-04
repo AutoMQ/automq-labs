@@ -2375,15 +2375,25 @@ class AWSWizard(Wizard):
         from eks import scheduling
         if self.state['capacity_mode'] == 'karpenter':
             pool = self.state['karpenter_nodepool']
-            if self.manual_enabled('eks'):
-                mode = self.option(tr('Scheduling'), [
-                    ('default', tr('Pin Kafka to the selected NodePool')),
-                    ('file', tr('Import Kafka scheduling settings from YAML or JSON')),
-                ])
-                if mode == 'default':
+            mode = self.option(tr('Scheduling'), [
+                ('default', tr('Use default scheduling for the selected NodePool (recommended)')),
+                ('file', tr('Import Kafka scheduling settings from YAML or JSON')),
+            ])
+            if mode == 'default':
+                evidence = self.state.get('automq-eks_evidence')
+                if self.manual_enabled('eks') and evidence is None:
                     self.ui.confirm(tr('Confirm that Kafka Pods need no additional affinity or tolerations for NodePool {0}. Go back and choose a scheduling file if the NodePool needs them.', pool))
-                    self.state['schedule'] = scheduling('{}', nodepool=pool)
-                    return
+                    normalized = scheduling('{}', nodepool=pool)
+                else:
+                    from eks import check_scheduling_selection, default_karpenter_scheduling
+
+                    if not evidence or evidence.get('clusterArn') != self.state['eks']['arn']:
+                        raise SetupError(tr('Default NodePool scheduling needs current EKS results for the selected cluster. Return to EKS checks for Kafka and collect or import the results.'))
+                    normalized = default_karpenter_scheduling(pool, evidence)
+                    check_scheduling_selection(json.loads(normalized), self.state, evidence)
+                self.ui.explain(tr('Kafka Pods will use NodePool {0}. Matching tolerations are included for its regular taints.', pool))
+                self.state['schedule'] = normalized
+                return
             self.ui.explain(tr('Enter the path to the scheduling file for NodePool {0}. The guide pins Kafka to this NodePool.', pool))
             if self.manual_enabled('eks'):
                 self.show_input_source((tr('Get the scheduling YAML or JSON from your EKS administrator. The file can contain affinity and tolerations for Kafka Pods.'),), None)

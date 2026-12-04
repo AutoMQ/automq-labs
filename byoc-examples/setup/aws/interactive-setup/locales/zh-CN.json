@@ -1,4 +1,9 @@
 {
+  "Use default scheduling for the selected NodePool (recommended)": "使用默认调度（推荐）",
+  "Default NodePool scheduling needs current EKS results for the selected cluster. Return to EKS checks for Kafka and collect or import the results.": "默认调度需要所选 EKS 集群的最新检查结果。请返回 Kafka 的 EKS 检查步骤，重新采集或导入结果。",
+  "Kafka Pods will use NodePool {0}. Matching tolerations are included for its regular taints.": "Kafka Pod 将固定到 NodePool {0}，所需的污点容忍规则已自动生成。",
+  "The EKS results must contain exactly one NodePool named {0}. Collect fresh results before using default scheduling.": "EKS 检查结果须包含唯一的 NodePool {0}。请重新采集结果，再使用默认调度。",
+  "The EKS results for NodePool {0} contain invalid scheduling settings. Collect fresh results or import a scheduling file.": "检查结果中 NodePool {0} 的调度配置不完整或格式有误。请重新采集结果，或导入调度文件。",
   "Kubernetes denied access to the read checks for EKS cluster {0}. Ask the EKS administrator to grant read access to nodes, kube-system DaemonSets and Deployments, CSI drivers, and Pods across all namespaces for Console capacity checks.": "当前身份没有完成 EKS 集群 {0} 核验所需的读取权限。请让 EKS 管理员授权读取节点、kube-system 下的 DaemonSet 和 Deployment、CSI 驱动，以及所有命名空间的 Pod（用于核验新 Console 的可用容量）。",
   "After kubeconfig setup, all five permission checks must return yes. They cover read access to nodes, kube-system DaemonSets and Deployments, CSI drivers, and Pods across all namespaces for Console capacity checks. If a check returns no, ask the EKS administrator to grant that access or collect EKS results from an authorized machine.": "建立临时 kubeconfig 后，五项权限检查都须返回 yes。它们核验读取节点、kube-system 下的 DaemonSet 和 Deployment、CSI 驱动，以及所有命名空间 Pod 的权限；Pod 信息用于计算新 Console 的可用容量。任一项返回 no 时，请让 EKS 管理员补齐权限，或改用已有授权的机器采集结果。",
   "Confirm that the execution identity can also list Pods across all namespaces to check capacity for the new Console.": "安装新 Console 时，还须确认执行身份能读取所有命名空间的 Pod，用于核验节点可用容量。",

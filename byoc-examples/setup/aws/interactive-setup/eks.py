@@ -454,6 +454,36 @@ def scheduling(raw, *, nodepool=None, instance_type=None):
     return json.dumps(value)
 
 
+def default_karpenter_scheduling(pool_name, evidence):
+    """Pin Kafka to its NodePool and tolerate only the pool's persistent taints."""
+    pools = evidence.get('nodepools') if isinstance(evidence, dict) else None
+    items = pools.get('items') if isinstance(pools, dict) else None
+    matches = [item for item in items if isinstance(item, dict)
+               and isinstance(item.get('metadata'), dict)
+               and item['metadata'].get('name') == pool_name] if isinstance(items, list) else []
+    if not isinstance(pool_name, str) or not pool_name or len(matches) != 1:
+        raise SetupError(tr('The EKS results must contain exactly one NodePool named {0}. Collect fresh results before using default scheduling.', pool_name))
+    spec = matches[0].get('spec')
+    template = spec.get('template') if isinstance(spec, dict) else None
+    node = template.get('spec') if isinstance(template, dict) else None
+    taints = node.get('taints', []) if isinstance(node, dict) else None
+    if not isinstance(taints, list):
+        raise SetupError(tr('The EKS results for NodePool {0} contain invalid scheduling settings. Collect fresh results or import a scheduling file.', pool_name))
+    tolerations = []
+    seen = set()
+    for taint in taints:
+        if (not isinstance(taint, dict) or not isinstance(taint.get('key'), str)
+                or not taint['key'] or taint['key'] != taint['key'].strip()
+                or not isinstance(taint.get('value', ''), str)
+                or taint.get('effect') not in ('NoSchedule', 'PreferNoSchedule', 'NoExecute')):
+            raise SetupError(tr('The EKS results for NodePool {0} contain invalid scheduling settings. Collect fresh results or import a scheduling file.', pool_name))
+        identity = (taint['key'], taint.get('value', ''), taint['effect'])
+        if identity not in seen:
+            seen.add(identity)
+            tolerations.append({'key': identity[0], 'value': identity[1], 'operator': 'Equal', 'effect': identity[2]})
+    return scheduling(json.dumps({'tolerations': tolerations}), nodepool=pool_name)
+
+
 def check_scheduling_selection(schedule, state, evidence=None):
     """Check required affinity against the capacity already selected in the wizard."""
     terms = (schedule.get('affinity', {}).get('nodeAffinity', {})

@@ -1082,7 +1082,7 @@ class EKSCapacityTests(unittest.TestCase):
             results.write_text(json.dumps(data))
             schedule_file = root / 'schedule.json'
             schedule_file.write_text('{"tolerations": [{"key": "dedicated", "operator": "Exists"}]}')
-            answers = iter(['karpenter', 'import', str(results), '1', 'yes', 'yes', str(schedule_file)])
+            answers = iter(['karpenter', 'import', str(results), '1', 'yes', 'yes', 'file', str(schedule_file)])
             messages = []
             wizard = AWSWizard(root / 'bundle', UI(lambda _: next(answers), messages.append))
             wizard.aws = AWS()
