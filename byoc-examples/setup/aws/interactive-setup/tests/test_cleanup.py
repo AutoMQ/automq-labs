@@ -425,7 +425,7 @@ class CleanupTests(unittest.TestCase):
                     owned.workload_object(item, approved=uid)
             delete.assert_not_called()
             rows = [{'kind': 'ServiceAccount', 'metadata': {'name': 'default'}}]
-            with patch.object(owned, 'kube', side_effect=[kinds, {'items': rows}]):
+            with patch.object(owned, 'kube', side_effect=[kinds, {'items': rows}, {'items': []}]):
                 owned.workload_object(item, approved=uid)
             delete.assert_called_once_with('/api/v1/namespaces/' + namespace, uid)
 

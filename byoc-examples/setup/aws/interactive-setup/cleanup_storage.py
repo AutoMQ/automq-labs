@@ -149,27 +149,58 @@ def inspect_bucket(aws, name, account, region, expected_tags):
     return name
 
 
+def _s3_response(value, operation, *, allow_empty=False):
+    # AWS CLI suppresses the empty JSON object returned for an unversioned bucket
+    # and for a successful quiet DeleteObjects request. Other reads need a map.
+    if value is None and allow_empty:
+        return {}
+    require(isinstance(value, dict), tr('AWS returned an invalid S3 response for {0}. Check the bucket and rerun uninstall.', operation))
+    return value
+
+
+def _s3_items(value, key, operation, fields):
+    items = value.get(key, [])
+    require(isinstance(items, list) and all(
+        isinstance(item, dict) and all(isinstance(item.get(field), str) and item[field] for field in fields)
+        for item in items), tr('AWS returned an invalid S3 response for {0}. Check the bucket and rerun uninstall.', operation))
+    return items
+
+
 def delete_bucket(aws, name, account):
     args = ('--bucket', name, '--expected-bucket-owner', account)
     deadline = time.monotonic() + 300
-    while uploads := aws.call('s3api', 'list-multipart-uploads', *args, '--no-paginate').get('Uploads', []):
+    while True:
+        response = _s3_response(aws.call('s3api', 'list-multipart-uploads', *args, '--no-paginate'), 'list-multipart-uploads')
+        uploads = _s3_items(response, 'Uploads', 'list-multipart-uploads', ('Key', 'UploadId'))
+        if not uploads:
+            break
         for upload in uploads:
             require(time.monotonic() < deadline, tr('S3 bucket cleanup is still in progress. Rerun uninstall to resume.'))
             aws.call('s3api', 'abort-multipart-upload', *args, '--key', upload['Key'], '--upload-id', upload['UploadId'],
                      missing='NoSuchUpload')
-    versioned = aws.call('s3api', 'get-bucket-versioning', *args).get('Status') in ('Enabled', 'Suspended')
+    response = _s3_response(aws.call('s3api', 'get-bucket-versioning', *args), 'get-bucket-versioning', allow_empty=True)
+    require('Status' not in response or response['Status'] in ('Enabled', 'Suspended'),
+            tr('AWS returned an invalid S3 response for {0}. Check the bucket and rerun uninstall.', 'get-bucket-versioning'))
+    versioned = response.get('Status') in ('Enabled', 'Suspended')
     command = 'list-object-versions' if versioned else 'list-objects-v2'
     while True:
-        result = aws.call('s3api', command, *args, '--max-keys', '1000', '--no-paginate')
-        items = (result.get('Versions', []) + result.get('DeleteMarkers', [])) if versioned else result.get('Contents', [])
+        result = _s3_response(aws.call('s3api', command, *args, '--max-keys', '1000', '--no-paginate'), command)
+        fields = ('Key', 'VersionId') if versioned else ('Key',)
+        items = (_s3_items(result, 'Versions', command, fields) + _s3_items(result, 'DeleteMarkers', command, fields)
+                 if versioned else _s3_items(result, 'Contents', command, fields))
+        require(items or not result.get('IsTruncated'),
+                tr('AWS returned an invalid S3 response for {0}. Check the bucket and rerun uninstall.', command))
         if not items:
             break
         require(time.monotonic() < deadline, tr('S3 bucket cleanup is still in progress. Rerun uninstall to resume.'))
-        objects = [{key: item[key] for key in (('Key', 'VersionId') if versioned else ('Key',))} for item in items]
+        objects = [{key: item[key] for key in fields} for item in items]
         # Use a file for the request body so long object keys stay within OS argument limits.
         with tempfile.TemporaryDirectory(prefix='automq-delete-s3-') as temp:
             request = Path(temp) / 'objects.json'
             request.write_text(json.dumps({'Objects': objects, 'Quiet': True}))
-            deleted = aws.call('s3api', 'delete-objects', *args, '--delete', f'file://{request}')
+            deleted = _s3_response(aws.call('s3api', 'delete-objects', *args, '--delete', f'file://{request}'),
+                                   'delete-objects', allow_empty=True)
+        require(isinstance(deleted.get('Errors', []), list),
+                tr('AWS returned an invalid S3 response for {0}. Check the bucket and rerun uninstall.', 'delete-objects'))
         require(not deleted.get('Errors'), tr('S3 reported that some objects could not be deleted.'))
     aws.call('s3api', 'delete-bucket', *args, missing='NoSuchBucket')

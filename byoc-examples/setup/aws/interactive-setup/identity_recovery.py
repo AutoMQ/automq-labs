@@ -140,6 +140,15 @@ def _verified_revision(source, candidate):
             path = section_directory(expected, section) / name
             if path.is_file() and _read_record(path) != _read_record(section_directory(records, section) / name):
                 raise ValueError()
+        expected_receipts = _creation_receipts(expected, _read_record(expected / 'review.json'),
+                                               _read_record(section_directory(expected, 'cluster') / 'cluster-request.json'))
+        actual_receipts = _creation_receipts(records, _read_record(records / 'review.json'),
+                                             _read_record(section_directory(records, 'cluster') / 'cluster-request.json'))
+        # Older revisions did not inherit these records. Preserve their resume
+        # links, but never accept a present record with a different resource.
+        if any(path not in expected_receipts or value != expected_receipts[path]
+               for path, value in actual_receipts.items()):
+            raise ValueError()
     return proposal
 
 
@@ -322,6 +331,44 @@ def _copy_input(source, destination):
         raise PreparationError(tr('A required deployment input is missing or unreadable. Restore the original deployment files.'))
 
 
+def _creation_receipts(directory, review, request):
+    """Carry only selected, same-deployment resources across identity-only changes."""
+    receipts = {}
+    try:
+        name, account, region, vpc = (review[key] for key in ('name', 'account', 'region', 'vpc'))
+        zone_root = directory / 'private-zone-receipts'
+        if zone_root.is_symlink() or zone_root.exists() and not zone_root.is_dir():
+            raise ValueError()
+        reference = f'automq-setup-{account}-{region}-{vpc}-{name}'
+        if Path(reference).name != reference:
+            raise ValueError()
+        relative = Path('private-zone-receipts') / (reference + '.json')
+        path = directory / relative
+        if path.exists() or path.is_symlink():
+            saved = _read_record(path)
+            identifier = saved['hostedZoneId']
+            if (not isinstance(identifier, str) or not re.fullmatch(r'Z[A-Z0-9]+', identifier)
+                    or identifier != review.get('dnsZone', '').removeprefix('/hostedzone/')
+                    or identifier != request['spec'].get('dnsZone', '').removeprefix('/hostedzone/')
+                    or saved != {'hostedZoneId': identifier, 'domain': f'{name}.automq.internal',
+                                 'account': account, 'vpcId': vpc, 'region': region}):
+                raise ValueError()
+            receipts[relative] = saved
+
+        relative = Path('data-bucket-creation.json')
+        path = directory / relative
+        if path.exists() or path.is_symlink():
+            saved = _read_record(path)
+            bucket = f'automq-setup-{name}-{account}-{region}'
+            if (saved != {'bucket': bucket, 'account': account, 'region': region, 'deployment': name}
+                    or not any(item.get('bucketName') == bucket for item in request['spec'].get('dataBuckets', []))):
+                raise ValueError()
+            receipts[relative] = saved
+    except (OSError, AttributeError, KeyError, TypeError, ValueError):
+        raise PreparationError(tr('A resource creation receipt does not match this deployment. Restore the original receipt before creating an independent plan.')) from None
+    return receipts
+
+
 def _revised_manual_checks(directory, state, review, changes):
     original = review.pop('manualVerification', None)
     if original is None:
@@ -361,6 +408,7 @@ def _build(proposal, directory):
     if (receipt_for(plan)['planSha256'] != proposal.plan_digest
             or _inputs_digest(source, review, request) != proposal.inputs_digest):
         raise PreparationError(tr('The original preparation plan changed. Run the check again to review the new targets.'))
+    creation_receipts = _creation_receipts(source, review, request)
     state = {'name': review['name'], 'account': plan['account'], 'home': {'region': plan['region']},
              'deploy_type': 'K8S', 'eks': plan['accessCluster'], 'workload_bindings': {}}
     if plan.get('privateDns'):
@@ -414,6 +462,8 @@ def _build(proposal, directory):
     _revised_manual_checks(directory, state, review, proposal.identities)
     write_private(directory / 'review.json', review)
     write_private(section_directory(directory, 'cluster') / 'cluster-request.json', request)
+    for path, record in creation_receipts.items():
+        write_private(directory / path, record)
     if bundle_root(directory) == directory:
         write_role_authorizations(directory, state, documents, policy_prefix=proposal.name_prefix)
     phased = any('phase' in entry for role in plan['roles'] for entry in role['policies'])
