@@ -1,0 +1,5 @@
+#!/usr/bin/env bash
+set -euo pipefail
+mountpoint -q /data
+[ "$(findmnt -n -o FSTYPE --mountpoint /data)" = nfs4 ]
+[ "$(cat /data/.automq-console-efs)" = "$(cat /etc/automq-console/data.uuid)" ]

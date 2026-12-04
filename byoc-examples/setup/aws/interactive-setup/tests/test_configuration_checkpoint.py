@@ -1,0 +1,195 @@
+"""Stop and resume the configuration process without any AWS or Kubernetes calls."""
+from contextlib import redirect_stderr, redirect_stdout
+from io import StringIO
+import json
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import Mock, patch
+
+from configuration_checkpoint import FILENAME, locked
+from core import Back, SetupError, request_body, write_private
+from flows import AWSWizard
+from i18n import current_language, use_language
+from manual_verification import VerificationCommand
+from setup import UI, Wizard, main
+from step_info import summary_lines
+from test_setup import fixture
+
+
+class ConfigurationRecovery(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.directory = Path(temp.name).resolve() / 'output'
+        self.lines = []
+
+    def wizard(self, *, resume=False):
+        wizard = Wizard(self.directory, UI(show=self.lines.append), resume=resume)
+        wizard.nodes = ['first', 'second', 'last']
+        return wizard
+
+    def test_interrupted_field_reopens_and_accepted_values_stay_private(self):
+        first = self.wizard()
+        def accept():
+            first.state.update(console_password='secret-from-earlier-step', configuration_mode='manual')
+            check = VerificationCommand('aws ec2 describe-vpcs', 'Check the CIDR')
+            first.state['manual_confirmations'] = {'VPC': {'commands': [check]}}
+            first.ui.remember_input('text', 'cluster', 'previous')
+        def partial():
+            first.state['incomplete'] = 'unsubmitted-field'
+            raise KeyboardInterrupt
+        first.first, first.second = accept, partial
+        with use_language('zh-CN'), self.assertRaises(KeyboardInterrupt):
+            first.run(persist=True)
+        path = self.directory / FILENAME
+        self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+        self.assertIn('secret-from-earlier-step', path.read_text())
+        self.assertNotIn('unsubmitted-field', path.read_text())
+        self.assertNotIn('secret-from-earlier-step', '\n'.join(self.lines))
+        self.assertTrue(any('--deploy-from' in line and str(self.directory) in line for line in self.lines))
+        self.assertTrue(any('second' in line and '配置已暂停' in line for line in self.lines))
+        second = self.wizard(resume=True)
+        def resumed():
+            self.assertEqual(current_language(), 'zh-CN')
+            self.assertEqual(second.state['console_password'], 'secret-from-earlier-step')
+            self.assertNotIn('incomplete', second.state)
+            command = second.state['manual_confirmations']['VPC']['commands'][0]
+            self.assertEqual(command.expected, 'Check the CIDR')
+            second.state['confirmed'] = True
+        second.second, second.last = resumed, lambda: None
+        self.assertTrue(second.run(persist=True, resume=True)['confirmed'])
+        self.assertFalse(path.exists())
+
+    def test_resume_at_legacy_ec2_purchase_step_uses_on_demand(self):
+        wizard = AWSWizard(self.directory, UI(show=self.lines.append))
+        wizard.nodes = ['payment', 'payment_term', 'client_network']
+        wizard.state.update(fixture(), deploy_type='IAAS', configuration_mode='manual')
+        wizard.node_enabled = Mock(return_value=True)
+        wizard.payment = lambda: wizard.state.update(payment={'paymentType': 'RESERVED'})
+        wizard.payment_term = Mock(side_effect=KeyboardInterrupt)
+        with use_language('en'), self.assertRaises(KeyboardInterrupt):
+            wizard.run(persist=True)
+
+        resumed = AWSWizard(self.directory, UI(show=self.lines.append), resume=True)
+        resumed.nodes = wizard.nodes
+        resumed.client_network = Mock()
+        state = resumed.run(persist=True, resume=True)
+        resumed.client_network.assert_called_once_with()
+        self.assertNotIn('payment', state)
+        self.assertIn('Kafka EC2 purchase option: On demand', summary_lines(state))
+        self.assertEqual(request_body(state)['spec']['nodeConfig'],
+                         {'paymentType': 'ON_DEMAND', 'instanceTypes': ['r6i.large']})
+
+    def test_back_then_interrupt_reopens_earlier_step_with_defaults(self):
+        one = self.wizard()
+        visits = []
+        def first_step():
+            visits.append(1)
+            if len(visits) == 2:
+                raise EOFError
+            one.state['first'] = 'old'
+            one.ui.remember_input('text', 'name', 'old')
+        def second_step():
+            one.state['later'] = 'stale'
+            raise Back
+        one.first, one.second = first_step, second_step
+        with self.assertRaises(EOFError):
+            one.run(persist=True)
+        two = self.wizard(resume=True)
+        def edit():
+            self.assertEqual(two.ui.remembered_input('text', 'name'), 'old')
+            self.assertNotIn('later', two.state)
+            two.state['first'] = 'changed'
+        two.first, two.second, two.last = edit, lambda: None, lambda: None
+        self.assertEqual(two.run(persist=True, resume=True)['first'], 'changed')
+
+    def test_changed_output_reopens_its_producer_and_rechecks_dependencies(self):
+        source = self.wizard()
+        source.first = lambda: write_private(self.directory / 'prepare-data-bucket.sh', 'original')
+        source.second = lambda: source.state.update(confirmed_later=True)
+        source.last = lambda: (_ for _ in ()).throw(EOFError())
+        with self.assertRaises(EOFError):
+            source.run(persist=True)
+        generated = self.directory / 'prepare-data-bucket.sh'
+        generated.write_text('changed')
+        restored = self.wizard(resume=True)
+        def rewind():
+            self.assertNotIn('confirmed_later', restored.state)
+            write_private(generated, 'regenerated')
+        restored.first, restored.second, restored.last = rewind, lambda: None, lambda: None
+        restored.run(persist=True, resume=True)
+        self.assertEqual(generated.read_text(), 'regenerated')
+
+    def test_untrusted_path_insecure_mode_and_concurrent_resume_are_rejected(self):
+        first = self.wizard()
+        first.first = lambda: (_ for _ in ()).throw(EOFError())
+        with self.assertRaises(EOFError):
+            first.run(persist=True)
+        path = self.directory / FILENAME
+        external = self.directory.parent / 'outside'
+        external.write_text('kept')
+        data = json.loads(path.read_text())
+        data['artifacts'] = [['../outside', 0, '0' * 64]]
+        path.write_text(json.dumps(data))
+        with self.assertRaises(SetupError):
+            self.wizard(resume=True).run(persist=True, resume=True)
+        self.assertEqual(external.read_text(), 'kept')
+        path.chmod(0o644)
+        with self.assertRaises(SetupError):
+            self.wizard(resume=True).run(persist=True, resume=True)
+        with locked(self.directory), self.assertRaises(SetupError):
+            self.wizard(resume=True).run(persist=True, resume=True)
+        path.unlink()
+        path.symlink_to(external)
+        with self.assertRaises(SetupError):
+            self.wizard(resume=True).run(persist=True, resume=True)
+        self.assertEqual(external.read_text(), 'kept')
+
+    def test_automatic_resume_checks_target_account_before_continuing(self):
+        nodes = ['discovery_preflight', 'last']
+        first = self.wizard()
+        first.nodes = nodes
+        first.state.update(home={'region': 'us-east-1'}, account='123456789012', configuration_mode='automatic')
+        first.discovery_preflight = lambda: None
+        first.last = lambda: (_ for _ in ()).throw(KeyboardInterrupt())
+        with self.assertRaises(KeyboardInterrupt):
+            first.run(persist=True)
+        aws = Mock()
+        for account in ('000000000000', '123456789012'):
+            aws.read.return_value = {'Account': account}
+            retry = Wizard(self.directory, UI(show=self.lines.append), aws_factory=lambda _: aws, resume=True)
+            retry.nodes = nodes
+            retry.last = Mock()
+            if account == first.state['account']:
+                retry.run(persist=True, resume=True)
+                retry.last.assert_called_once()
+            else:
+                with self.assertRaisesRegex(SetupError, first.state['account']):
+                    retry.run(persist=True, resume=True)
+                retry.last.assert_not_called()
+            aws.read.assert_called_with('sts', 'get-caller-identity')
+
+    def test_cli_accepts_same_output_and_deploy_from_but_not_an_old_unfinished_folder(self):
+        def answers(menu):
+            def show(message):
+                self.lines.append(message)
+            show.introduction = lambda: None
+            return UI(read=lambda _: next(menu), show=show)
+        with patch('setup.UI', side_effect=lambda **kw: answers(iter(['2', '1']))), \
+                patch('setup.read_home_command', side_effect=KeyboardInterrupt), \
+                redirect_stderr(StringIO()), redirect_stdout(StringIO()):
+            self.assertEqual(main(['--output', str(self.directory)]), 130)
+        for flag in ('--deploy-from', '--output'):
+            self.lines.clear()
+            with self.subTest(flag=flag), patch('setup.UI', side_effect=lambda **kw: answers(iter([]))), \
+                    patch('setup.read_home_command', side_effect=KeyboardInterrupt), \
+                    redirect_stderr(StringIO()), redirect_stdout(StringIO()):
+                self.assertEqual(main([flag, str(self.directory)]), 130)
+                self.assertTrue(any('Get the Console installation command' in line for line in self.lines))
+                self.assertFalse(any('How should the wizard get your AWS resources?' in line for line in self.lines))
+        old = self.directory.parent / 'old'
+        old.mkdir()
+        with redirect_stderr(StringIO()) as output:
+            self.assertEqual(main(['--deploy-from', str(old)]), 1)
+        self.assertIn('Earlier wizard versions', output.getvalue())
