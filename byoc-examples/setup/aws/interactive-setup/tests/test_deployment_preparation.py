@@ -10,7 +10,10 @@ import tempfile
 import unittest
 from unittest.mock import Mock, patch
 
+import yaml
+
 from core import export_preparation, policies, received_script_command
+from deployment_operation import LOCK_FD_ENV, held_descriptor, operation_lock
 from deployment_preparation import (
     DNS_CHECK_PREFIX, EKS_CHECK_PREFIX, PreparationError, _alternate_endpoint_env, bind_service_account, eks_probe_command,
     load_policy_files, pod_identity_conflicts, prepare_identity_provider, verify_managed_scheduling,
@@ -217,6 +220,22 @@ class PreparationBundle(unittest.TestCase):
     def run_bundle(self, **env):
         return subprocess.run(['bash', str(self.command)], env={**self.env, **env},
                               text=True, capture_output=True, timeout=30)
+
+    def test_preparation_shares_the_original_deployment_lock(self):
+        receipt_path = self.bundle / 'preparation-result.json'
+        receipt_path.write_text('previous receipt')
+        with operation_lock(self.bundle.parent):
+            result = self.run_bundle()
+            self.assertEqual(result.returncode, 1)
+            self.assertIn('already running in another terminal', result.stderr)
+            self.assertFalse(self.aws_state.with_suffix('.log').exists())
+            self.assertEqual(receipt_path.read_text(), 'previous receipt')
+            fd = held_descriptor(self.bundle.parent)
+            result = subprocess.run(['bash', str(self.command)], pass_fds=(fd,),
+                                    env={**self.env, LOCK_FD_ENV: str(fd)},
+                                    text=True, capture_output=True, timeout=30)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(receipt_path.read_text()), self.receipt)
 
     def test_ec2_preparation_creates_and_retries_role_and_instance_profile_bindings(self):
         from flows import AWSWizard
@@ -854,7 +873,14 @@ class PreparationBundle(unittest.TestCase):
                 self.assertIn(purpose + '/README.md', index)
                 review = (bundle / purpose / 'README.md').read_text()
                 self.assertIn(role['arn'], review)
-                self.assertNotIn('```', review)
+                binding = role['binding']
+                manifest_yaml = (bundle / purpose / 'service-account.yaml').read_text()
+                self.assertIn('[service-account.yaml](service-account.yaml)', review)
+                metadata = {'name': binding['serviceAccount'], 'namespace': binding['namespace']}
+                if binding['method'] == 'irsa':
+                    metadata['annotations'] = {'eks.amazonaws.com/role-arn': role['arn']}
+                self.assertEqual(yaml.safe_load(manifest_yaml),
+                                 {'apiVersion': 'v1', 'kind': 'ServiceAccount', 'metadata': metadata})
                 self.assertNotIn('"Statement"', review)
                 self.assertEqual(manifest['accessCluster']['policyArn'] in review, purpose == 'console-role')
                 self.assertIn('[trust-policy.json](trust-policy.json)', review)

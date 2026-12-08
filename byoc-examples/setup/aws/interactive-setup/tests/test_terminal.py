@@ -75,6 +75,46 @@ class TerminalSession(unittest.TestCase):
 
 
 class PlainPasteTests(TerminalSession):
+    def test_no_console_requires_yes_in_plain_mode(self):
+        with tempfile.TemporaryDirectory() as directory:
+            process, expect, send, output = self.terminal([
+                str(SCRIPT / 'setup.py'), '--ui', 'plain',
+                '--output', str(Path(directory) / 'out'),
+            ], no_color=True)
+            expect('Press Enter to start')
+            send(b'\r')
+            expect('> ')
+            send(b'2\r')
+            for action in (b'b\r', b'yes\r'):
+                expect('Deploy to EKS without Console')
+                expect('> ')
+                send(b'3\r')
+                expect('Deploy Kafka without Console?')
+                expect('This option is for advanced teams')
+                expect('increases your operations')
+                expect('governance costs')
+                expect('If you want a managed experience')
+                expect('b. Back to choices')
+                expect('yes. Continue to EKS configuration')
+                expect('> ')
+                send(b'\r')
+                expect('Explicit confirmation is required')
+                expect('> ')
+                self.assertNotIn(b'Step 3', output)
+                send(action)
+            expect('Step 3')
+            expect('AWS Region for Kafka')
+            expect('> ')
+            send(b'\r')
+            expect('Check the data plane release notes for the latest version.')
+            expect('https://docs.automq.com/automq-cloud/release-notes#historical-versions-of-data-plane-cluster')
+            expect('Helm Chart and image version')
+            expect('Current/default: 5.5.16 (Enter to keep)')
+            expect('> ')
+            send(b'\x0c')
+            expect('AutoMQ data plane release notes')
+            self.stop(process)
+
     def test_blank_paste_can_retry_and_bracketed_paste_submits_without_enter(self):
         code = '''
 import hashlib
@@ -243,7 +283,7 @@ except SetupError as error:
 
 class TerminalTests(unittest.TestCase):
     def test_introduction_precedes_output_creation(self):
-        from display import Display, OVERVIEW_URL
+        from display import Display
         from rich.console import Console
 
         with tempfile.TemporaryDirectory() as directory:
@@ -256,15 +296,11 @@ class TerminalTests(unittest.TestCase):
                 self.assertFalse(output.exists())
                 overview = stream.getvalue()
                 overview_text = ' '.join(overview.split())
-                for text in ('AWS AutoMQ BYOC 安装向导', '配置阶段', '部署阶段', '控制面 IAM 权限清单',
-                             '数据面 IAM 权限清单', 'Terraform', 'OpenAPI', 'AutoMQ Cloud',
-                             'AutoMQ Console', 'Kafka 客户端', 'Data Bucket', 'Ops Bucket',
-                             '如果你是首次部署 AutoMQ', OVERVIEW_URL):
+                for text in ('AWS AutoMQ 安装向导', '选择部署方式', 'AutoMQ Console', '无需 Console',
+                             '自行承担运维和治理', 'IAM 策略'):
                     self.assertIn(text, overview_text)
-                self.assertNotIn('本次部署的权限关系', overview_text)
-                self.assertNotIn('EKS 访问条目', overview_text)
-                self.assertNotIn('实例配置文件', overview_text)
-                self.assertLess(overview.index('如果你是首次部署 AutoMQ'), overview.index(OVERVIEW_URL))
+                self.assertNotIn('BYOC', overview_text)
+                self.assertNotIn('Software', overview_text)
                 self.assertNotIn('\x1b', overview)
                 raise EOFError
 
@@ -279,18 +315,16 @@ class TerminalTests(unittest.TestCase):
             completed = subprocess.run([sys.executable, str(SCRIPT / 'setup.py'), '--output', directory + '/out'],
                                        input='', capture_output=True, text=True, timeout=10)
         self.assertEqual(completed.returncode, 130)
-        self.assertLess(completed.stdout.index('AutoMQ BYOC setup on AWS'), completed.stdout.index('Step 1'))
+        self.assertLess(completed.stdout.index('AutoMQ setup on AWS'), completed.stdout.index('Step 1'))
         overview_text = ' '.join(completed.stdout.split())
-        for text in ('Configuration · Generate IAM policies and deployment files', 'Deployment · Run locally or hand off',
-                     'Control plane IAM policies', 'Data plane IAM policies', 'Terraform configuration and commands',
-                     'submit the Kafka creation request through AutoMQ Console OpenAPI'):
+        for text in ('Choose a deployment method', 'Deployment · Run locally or hand off',
+                     'Use AutoMQ Console on EC2 or EKS', 'Deploy Kafka directly to EKS with Helm, without Console',
+                     'manage operations and governance themselves', 'IAM policies'):
             self.assertIn(text, overview_text)
-        self.assertNotIn('Permissions for this deployment', completed.stdout)
-        self.assertNotIn('EKS access entry', completed.stdout)
-        self.assertNotIn('Instance profile', completed.stdout)
-        self.assertIn('If this is your first AutoMQ deployment, read What is AutoMQ BYOC?', completed.stdout)
+        self.assertNotIn('BYOC', completed.stdout)
+        self.assertNotIn('Software', completed.stdout)
         self.assertIn('1. Discover and check AWS resources using this machine', completed.stdout)
-        self.assertIn('2. Enter AWS resources manually without AWS or Kubernetes access', completed.stdout)
+        self.assertIn('2. Plan manually and export (no cloud permissions required)', completed.stdout)
         self.assertNotIn('Press Enter to start', completed.stdout)
         self.assertNotIn('\x1b', completed.stdout)
 

@@ -141,10 +141,12 @@ class ManualResourceTests(unittest.TestCase):
                             subnets=[{'AvailabilityZone': 'us-east-1a', 'AvailableIpAddressCount': 2}])
         with self.assertRaises(Back):
             wizard.instance_type()
-        catalog_hint = next(line for line in messages if line.startswith('The AutoMQ instance catalog in this wizard includes'))
+        catalog_hint = next(line for line in messages if line.startswith('Instance types in the wizard catalog for EBS WAL'))
         self.assertIn('r6in.large', catalog_hint)
-        self.assertIn('m7g.4xlarge', catalog_hint)
-        self.assertIn('No Kafka capacity option fits', '\n'.join(messages))
+        self.assertNotIn('m7g.4xlarge', catalog_hint)
+        output = '\n'.join(messages)
+        self.assertIn('No Kafka capacity option fits', output)
+        self.assertIn('free IPv4 addresses for at most 2 Kafka nodes', output)
 
     def test_public_dns_uses_prepared_values_without_auto_mq_cloud(self):
         wizard, _ = self.wizard('/hostedzone/ZENV123', 'arn:aws:iam::999999999999:role/env/public-dns', 'yes')

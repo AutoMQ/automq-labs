@@ -3,6 +3,7 @@
 import ast
 import inspect
 import json
+import os
 from pathlib import Path
 from string import Formatter
 import subprocess
@@ -24,7 +25,9 @@ class LanguageTests(unittest.TestCase):
     def test_option_detail_copy_is_translated(self):
         messages = catalog('zh-CN')
         for guides in (CONFIG_GUIDES, DEPLOY_GUIDES, CONSOLE_ACCESS):
-            for intro, choices in guides.values():
+            for title, (intro, choices) in guides.items():
+                for key, detail in choices.items():
+                    self.assertEqual(len(detail), 2, (title, key))
                 for message in (intro, *(line for detail in choices.values() for line in detail)):
                     if message:
                         self.assertIn(message, messages)
@@ -90,25 +93,29 @@ class LanguageTests(unittest.TestCase):
 
     def test_cli_help_defaults_to_english_and_accepts_explicit_chinese(self):
         setup = Path(inspect.getfile(Wizard))
-        en = subprocess.check_output([sys.executable, str(setup), '--help'], text=True)
+        environment = {**os.environ, 'LANG': 'zh_CN.UTF-8', 'LC_ALL': 'zh_CN.UTF-8'}
+        en = subprocess.check_output([sys.executable, str(setup), '--help'], text=True, env=environment)
         zh = subprocess.check_output([sys.executable, str(setup), '--lang', 'zh-CN', '--help'], text=True)
         self.assertIn('Interactive AWS AutoMQ setup', en)
+        self.assertNotRegex(en, r'[\u3400-\u4dbf\u4e00-\u9fff]')
         self.assertIn('AWS AutoMQ 安装向导', zh)
         self.assertIn('--instance-configs', zh)
 
     def test_cli_quick_start_shows_commands_without_starting_setup(self):
         setup = Path(inspect.getfile(Wizard))
+        environment = {**os.environ, 'LANG': 'zh_CN.UTF-8', 'LC_ALL': 'zh_CN.UTF-8'}
         with tempfile.TemporaryDirectory() as cwd:
-            for flags, heading, language_hint in (
-                ([], 'Start a new setup', '简体中文'),
-                (['--lang', 'zh-CN'], '开始新配置', '--lang zh-CN --output'),
-            ):
+            for flags, heading in (([], 'Start a new setup'), (['--lang', 'zh-CN'], '开始新配置')):
                 with self.subTest(flags=flags):
                     result = subprocess.run([sys.executable, str(setup), *flags], cwd=cwd,
-                                            stdin=subprocess.DEVNULL, capture_output=True, text=True, check=True)
+                                            stdin=subprocess.DEVNULL, capture_output=True, text=True, check=True,
+                                            env=environment)
                     self.assertEqual(result.stderr, '')
                     self.assertIn(heading, result.stdout)
-                    self.assertIn(language_hint, result.stdout)
+                    if flags:
+                        self.assertIn('--lang zh-CN --output', result.stdout)
+                    else:
+                        self.assertNotRegex(result.stdout, r'[\u3400-\u4dbf\u4e00-\u9fff]')
                     for command in ('--output', '--deploy-from', '--open-console-from',
                                     '--cleanup-from ./automq-deployment --preview', '--help'):
                         self.assertIn(command, result.stdout)

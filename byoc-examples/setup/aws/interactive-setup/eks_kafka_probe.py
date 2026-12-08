@@ -4,9 +4,10 @@ import json
 import re
 import subprocess
 import time
+from uuid import uuid4
 
 from deployment_preparation import local_eks_route
-from eks import kubeconfig_name
+from eks import kubeconfig_name, temporary_kafka_job
 
 EKS_ARN = re.compile(r'arn:[a-z0-9-]+:eks:([a-z0-9-]+):([0-9]{12}):cluster/([A-Za-z0-9_-]+)')
 
@@ -39,12 +40,15 @@ def check_from_eks(directory, cluster, endpoint):
     if (not target or target.groups() != (spec['region'], spec['scope'], name)
             or spec.get('deployType') != 'K8S' or endpoint['protocol'] != 'PLAINTEXT'):
         raise ValueError('EKS context or listener mismatch')
-    base = kubectl_arguments({'name': name, 'arn': arn}, '-n', spec['kubernetesNamespace'])
+    kube = kubectl_arguments({'name': name, 'arn': arn})
+    kube[2] = str((directory / kube[2]).resolve())
+    namespace = spec['kubernetesNamespace']
+    base = [*kube, '-n', namespace]
     env = local_eks_route(arn)
 
-    def invoke(*args, manifest=None, timeout=20):
-        return subprocess.run(base + list(args), cwd=directory, input=manifest, text=True, capture_output=True,
-                              check=True, timeout=timeout, env=env).stdout.strip()
+    def invoke(*args):
+        return subprocess.run([*base, *args], text=True, capture_output=True,
+                              check=True, timeout=20, env=env).stdout.strip()
 
     # Use the exact Kafka image already deployed for this instance.
     image = invoke('get', 'statefulset', cluster['instanceId'] + '-automq-enterprise-controller',
@@ -58,10 +62,14 @@ def check_from_eks(directory, cluster, endpoint):
                  'resources': {'requests': {'cpu': '50m', 'memory': '128Mi'},
                                'limits': {'cpu': '500m', 'memory': '256Mi'}}}
     pod = {'restartPolicy': 'Never', 'automountServiceAccountToken': False, 'containers': [container]}
-    job = {'apiVersion': 'batch/v1', 'kind': 'Job', 'metadata': {'generateName': 'automq-kafka-check-'},
+    job = {'apiVersion': 'batch/v1', 'kind': 'Job', 'metadata': {'name': 'automq-kafka-check-' + uuid4().hex[:12]},
            'spec': {'activeDeadlineSeconds': 90, 'ttlSecondsAfterFinished': 60,
                     'backoffLimit': 0, 'template': {'spec': pod}}}
-    resource = invoke('create', '-f', '-', '-o', 'name', manifest=json.dumps(job))
+    with temporary_kafka_job(kube, namespace, job, env=env) as resource:
+        return check_probe_result(invoke, resource, cluster['kafkaClusterId'])
+
+
+def check_probe_result(invoke, resource, cluster_id):
     deadline = time.monotonic() + 105
     while time.monotonic() < deadline:
         status = json.loads(invoke('get', resource, '-o', 'jsonpath={.status}') or '{}')
@@ -77,4 +85,4 @@ def check_from_eks(directory, cluster, endpoint):
     # A cluster ID identifies the deployment. At least one broker must also reply.
     if not any('(id: ' in line and ' -> (' in line for line in output.splitlines()):
         return False
-    return any(line.strip() == 'Cluster ID: ' + cluster['kafkaClusterId'] for line in output.splitlines())
+    return any(line.strip() == 'Cluster ID: ' + cluster_id for line in output.splitlines())

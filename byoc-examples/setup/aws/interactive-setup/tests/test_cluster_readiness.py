@@ -216,7 +216,8 @@ class ReadinessTests(unittest.TestCase):
                         kubernetesClusterId='eks1', kubernetesNamespace='demo')
             (root / 'cluster-request.json').write_text(json.dumps({'spec': spec}))
             for expected in ['correct', 'wrong']:
-                outputs = ['image:1', 'job.batch/probe', '{"succeeded":1}', 'Cluster ID: correct\nbroker:9092 (id: 1 rack: null) -> (']
+                outputs = ['image:1', '{"metadata":{"uid":"probe-uid"}}', '{"succeeded":1}',
+                           'Cluster ID: correct\nbroker:9092 (id: 1 rack: null) -> (', '{}', '']
                 env = {'NO_PROXY': 'selected.fixture'}
                 with patch('eks_kafka_probe.local_eks_route', return_value=env), patch('eks_kafka_probe.subprocess.run', side_effect=[subprocess.CompletedProcess([], 0, o) for o in outputs]) as run:
                     result = check_from_eks(root, dict(self.receipt, kafkaClusterId=expected), self.endpoint)
@@ -224,6 +225,10 @@ class ReadinessTests(unittest.TestCase):
                     self.assertTrue(all(command.kwargs['env'] is env for command in run.call_args_list))
                     manifest = json.loads(run.call_args_list[1].kwargs['input'])
                     self.assertTrue(manifest['spec']['ttlSecondsAfterFinished'])
+                    self.assertEqual(json.loads(run.call_args_list[4].kwargs['input'])['preconditions'],
+                                     {'uid': 'probe-uid'})
+                    self.assertEqual(json.loads(run.call_args_list[4].kwargs['input'])['propagationPolicy'],
+                                     'Foreground')
                     pod = manifest['spec']['template']['spec']
                     self.assertFalse(pod['automountServiceAccountToken'])
                     self.assertEqual(pod['containers'][0]['command'][-1], self.endpoint['bootstrapServers'])

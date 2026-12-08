@@ -1,6 +1,79 @@
 """Option guidance for the wizard’s configuration menus."""
 
 GUIDES = {
+    'How should Kafka get its AWS role?': (
+        'Kafka uses an IAM role to access the two S3 buckets selected for this deployment.',
+        {
+            'create': (
+                'Choose this if your team has no dedicated Kafka role. The wizard creates a role limited to the reviewed service account and buckets.',
+                'The wizard saves the commands and policies so you can ask an AWS administrator to prepare the role separately.',
+            ),
+            'list': (
+                'Choose this to find a role with matching trust for the Kafka service account. Ask the role owner to confirm that it can access both S3 buckets.',
+                '',
+            ),
+            'manual': (
+                'Choose this if you already know the role ARN or your AWS identity cannot list roles. The wizard provides a check you can hand to an IAM administrator.',
+                '',
+            ),
+        },
+    ),
+    'How should the wizard find the existing EFS?': (
+        '',
+        {
+            'list': (
+                'The wizard looks for encrypted Regional file systems with enough provisioned throughput, mount targets in the selected VPC and zones, and a compatible access point.',
+                '',
+            ),
+            'manual': (
+                'Use the file system and access point IDs from your storage administrator. The wizard verifies them if it has read permissions.',
+                '',
+            ),
+        },
+    ),
+    'How should Kafka’s client security files be prepared?': (
+        '',
+        {
+            'prepare': (
+                'Choose this when your Kubernetes Secrets are still pending. The wizard gives you copyable commands using the selected namespace and file names.',
+                '',
+            ),
+            'existing': (
+                'Choose this when the Secrets already exist. Enter the names so the wizard can check the required keys. You can hand the checks to your EKS administrator.',
+                '',
+            ),
+        },
+    ),
+    'How should Kafka’s metadata disk be configured?': (
+        'Choose a storage class that EKS can use to create the Kafka metadata disks.',
+        {
+            'create': (
+                'Choose this when you need a dedicated encrypted gp3 configuration and the EBS CSI driver is available.',
+                'After you confirm deployment, the wizard creates a storage class for Kafka. You can give the configuration and command to an EKS administrator.',
+            ),
+            'manual': (
+                'Choose this if you already know the storage class name or need an EKS administrator to verify it.',
+                'With read access the wizard verifies the name. Otherwise it provides the command and the expected result.',
+            ),
+        },
+    ),
+    'How should Kafka’s S3 buckets be prepared?': (
+        '',
+        {
+            'create': (
+                'Choose this if you need two buckets reserved for this Kafka deployment.',
+                'The wizard creates them after deployment confirmation. You can also give the generated commands to an AWS administrator.',
+            ),
+            'existing': (
+                'Choose this when the current AWS identity can list buckets and your team already has dedicated buckets.',
+                'The wizard lists available names and verifies the selected buckets against the deployment account and Region.',
+            ),
+            'manual': (
+                'Choose this when you know the dedicated bucket names or need an administrator to verify them.',
+                'The wizard gives you commands to verify the buckets and saves those commands with the deployment files.',
+            ),
+        },
+    ),
     'How will you prepare the Console security group?': (
         '',
         {
@@ -65,7 +138,11 @@ GUIDES = {
             ),
             'current': (
                 'Choose this to continue with the access you already have.',
-                'Where AWS denies a query, you can enter the value and verify it yourself.',
+                'Where AWS denies a query, request that permission or enter and verify the value yourself.',
+            ),
+            'manual': (
+                'Choose this to finish planning without granting the wizard AWS or Kubernetes access.',
+                'Enter and verify the resource details, then export deployment files and IAM policies for an operator with access.',
             ),
         },
     ),
@@ -176,7 +253,7 @@ GUIDES = {
             ),
         },
     ),
-    'Which Console will manage your cluster?': (
+    'How do you want to deploy AutoMQ?': (
         '',
         {
             'new': (
@@ -187,8 +264,13 @@ GUIDES = {
             'existing': (
                 'Choose this if an installed Console already manages the AWS environment where this Kafka cluster '
                 'will run.',
-                'The wizard uses that environment’s installation command to read its settings and uses the existing '
-                'Console for cluster creation.',
+                'The wizard reads that environment’s settings from its installation command and submits the '
+                'Kafka creation request through the existing Console OpenAPI.',
+            ),
+            'software': (
+                'Choose this if you need full control of the Kafka deployment and your team operates Kubernetes and Helm.',
+                'The wizard provides Helm configuration for EKS. Your team takes on the operational and governance '
+                'costs of upgrades, scaling, monitoring and access management.',
             ),
         },
     ),
@@ -220,6 +302,19 @@ GUIDES = {
                 'permissions.',
                 'Kafka runs as Kubernetes workloads. When you install a new Console, the wizard puts both workloads '
                 'in the selected EKS cluster.',
+            ),
+        },
+    ),
+    'Choose the deployment platform for Kafka': (
+        '',
+        {
+            'IAAS': (
+                'Choose EC2 to run the new Kafka cluster on virtual machines.',
+                'The wizard prepares the Kafka instance, subnet and security group settings for the existing Console.',
+            ),
+            'K8S': (
+                'Choose EKS to run the new Kafka cluster as Kubernetes workloads.',
+                'Select an EKS cluster with eligible nodes. The existing Console needs access to manage Kafka there.',
             ),
         },
     ),

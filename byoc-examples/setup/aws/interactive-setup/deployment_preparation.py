@@ -15,11 +15,15 @@ import tempfile
 import time
 from urllib.parse import unquote, urlsplit
 
+from deployment_operation import DeploymentBusy, LOCK_NAME, operation_lock
 
 ADMIN_POLICY = 'arn:aws:eks::aws:cluster-access-policy/AmazonEKSClusterAdminPolicy'
 PLAN_FILE = 'preparation-plan.json'
 PLAN_VERSION = 2
 RESULT_FILE = 'preparation-result.json'
+WORKLOAD_PLAN = 'kafka-identity-plan.json'
+WORKLOAD_RECEIPT = 'kafka-identity-result.json'
+WORKLOAD_INLINE_POLICY = 'automq-kafka-buckets'
 EKS_CHECK_PREFIX = 'AUTOMQ_PREPARATION_EKS_CHECK '
 DNS_CHECK_PREFIX = 'AUTOMQ_PREPARATION_DNS_CHECK '
 SCHEDULING_CHECK_PREFIX = 'AUTOMQ_PREPARATION_SCHEDULING_CHECK '
@@ -135,23 +139,29 @@ def ready_schedulable_node(node):
 
 
 def eligible_node_counts(settings, nodes, *, check_taints=True):
+    counts = dict.fromkeys(sorted({row['zone'] for row in settings['networks']}), 0)
+    for node in eligible_managed_nodes(settings, nodes, check_taints=check_taints):
+        counts[node['metadata']['labels']['topology.kubernetes.io/zone']] += 1
+    return counts
+
+
+def eligible_managed_nodes(settings, nodes, *, check_taints=True):
     schedule = settings['schedule']
     terms = schedule.get('affinity', {}).get('nodeAffinity', {}).get(
         'requiredDuringSchedulingIgnoredDuringExecution', {}).get('nodeSelectorTerms', [])
     expressions = terms[0].get('matchExpressions', []) if terms else []
-    counts = dict.fromkeys(sorted({row['zone'] for row in settings['networks']}), 0)
+    zones = {row['zone'] for row in settings['networks']}
     for node in nodes:
         labels = node.get('metadata', {}).get('labels', {})
         spec = node.get('spec', {})
         zone = labels.get('topology.kubernetes.io/zone')
-        if (zone in counts
+        if (zone in zones
                 and labels.get('eks.amazonaws.com/nodegroup') == settings['nodeGroup']
                 and labels.get('node.kubernetes.io/instance-type') == settings['instanceType']
                 and ready_schedulable_node(node)
                 and all(labels.get(rule['key']) in rule['values'] for rule in expressions)
                 and (not check_taints or not missing_tolerations(spec.get('taints', []), schedule.get('tolerations', [])))):
-            counts[zone] += 1
-    return counts
+            yield node
 
 
 def nodes_per_zone(total, zones):
@@ -325,9 +335,9 @@ def kube_check_category(error):
     return 'kube_error'
 
 
-def run(command, *, timeout=120, env=None):
+def run(command, *, timeout=120, env=None, pass_fds=()):
     try:
-        result = subprocess.run(command, capture_output=True, text=True, timeout=timeout, env=env)
+        result = subprocess.run(command, capture_output=True, text=True, timeout=timeout, env=env, pass_fds=pass_fds)
     except subprocess.TimeoutExpired:
         raise PreparationError(f'{command[0]} timed out. Check network access and retry.', timed_out=True) from None
     except OSError as error:
@@ -414,6 +424,8 @@ def role_ready(call, role):
         raise PreparationError(f'Role {role["name"]} differs from the reviewed role. Check its trust or choose another role in the wizard.')
     if role['create'] and not all(tag in actual.get('Tags', []) for tag in role['tags']):
         raise PreparationError(f'Role {role["name"]} already exists with different deployment tags. Select a different role or deployment name.')
+
+    return actual
 
 
 def instance_profile_ready(call, role):
@@ -646,10 +658,10 @@ def prepare_eks_environment(plan, *, require_bindings=False):
     return env
 
 
-def pod_identity_conflicts(plan, *, require_present=False):
+def reviewed_pod_associations(plan, *, require_present=False):
     """Read existing EKS associations for the reviewed service accounts before binding them."""
     region, account = plan['region'], plan['account']
-    conflicts = []
+    associations = []
     for role in plan['roles']:
         binding = role.get('binding')
         if not binding or binding['method'] != 'pod':
@@ -704,11 +716,17 @@ def pod_identity_conflicts(plan, *, require_present=False):
         actual = association.get('roleArn')
         if not isinstance(actual, str) or not re.fullmatch(r'arn:[a-z0-9-]+:iam::[0-9]{12}:role/[!-~]+', actual):
             raise PreparationError(message, category='aws_error')
-        if actual != expected:
-            conflicts.append({'cluster': name, 'namespace': namespace, 'serviceAccount': service_account,
-                              'expectedRole': expected, 'actualRole': actual})
-    return conflicts
+        associations.append((expected, association))
+    return associations
 
+
+def pod_identity_conflicts(plan, *, require_present=False):
+    return [
+        {'cluster': association['clusterName'], 'namespace': association['namespace'],
+         'serviceAccount': association['serviceAccount'], 'expectedRole': expected, 'actualRole': association['roleArn']}
+        for expected, association in reviewed_pod_associations(plan, require_present=require_present)
+        if association['roleArn'] != expected
+    ]
 
 def prepare_identity_provider(call, plan, binding, *, verify_only=False):
     cluster = binding['cluster']
@@ -1032,13 +1050,138 @@ def apply(plan):
     return prepared
 
 
+def workload_identity_receipt(directory, plan):
+    path = directory / WORKLOAD_RECEIPT
+    if not path.exists() and not path.is_symlink():
+        return {}
+    if path.is_symlink():
+        raise PreparationError(f'Restore the original {WORKLOAD_RECEIPT} before continuing.')
+    saved = json.loads(path.read_text())
+    if (not isinstance(saved, dict) or saved.get('planSha256') != receipt_for(plan)['planSha256']
+            or any(saved.get(key) is not None and not re.fullmatch(r'[a-zA-Z0-9_-]+', str(saved[key]))
+                   for key in ('roleId', 'associationId'))):
+        raise PreparationError(f'{WORKLOAD_RECEIPT} belongs to a different plan. Restore the original reviewed deployment and retry.')
+    return saved
+
+
+def prepare_workload_identity(plan, directory):
+    verify_preparation_account(plan)
+
+    def call(*args, **kwargs):
+        return aws(plan['region'], *args, **kwargs)
+
+    role, = plan['roles']
+    binding = role['binding']
+    cluster = verify_cluster(call, binding['cluster'])
+    if binding['method'] == 'irsa' and cluster.get('identity', {}).get('oidc', {}).get('issuer') != binding['issuer']:
+        raise PreparationError('The selected EKS cluster no longer uses the reviewed OIDC issuer. Save a fresh plan before preparing the IRSA role.')
+    namespace, service_account = binding['namespace'], binding['serviceAccount']
+    scope = ('--cluster-name', binding['cluster']['name'], '--namespace', namespace, '--service-account', service_account)
+    pod = binding['method'] == 'pod'
+
+    def association():
+        current = reviewed_pod_associations(plan)
+        if not current:
+            return None
+        expected, actual = current[0]
+        if actual['roleArn'] != expected or actual.get('targetRoleArn') or actual.get('disableSessionTags'):
+            raise PreparationError(f'{namespace}/{service_account} has a conflicting EKS Pod Identity association. '
+                                   'Ask the EKS administrator to inspect the association or select a dedicated service account.')
+        return actual
+
+    bound = association() if pod else None
+    previous = workload_identity_receipt(directory, plan)
+    reviewed = receipt_for(plan)
+    association_id = previous.get('associationId')
+    if bound is not None and association_id and bound['associationId'] != association_id:
+        raise PreparationError(f'The association for {namespace}/{service_account} changed after preparation. '
+                               'Ask the EKS administrator to inspect the original association.')
+
+    def save(role_id, association_id):
+        result = {**reviewed, 'roleId': role_id, 'associationId': association_id}
+        with tempfile.NamedTemporaryFile('w', dir=directory, prefix='.kafka-identity-', delete=False) as output:
+            json.dump(result, output)
+        Path(output.name).replace(directory / WORKLOAD_RECEIPT)
+
+    role_args = ('--role-name', role['name'])
+    policy, = role['policies']
+    policy_args = (*role_args, '--policy-name', WORKLOAD_INLINE_POLICY)
+    if role['create']:
+        actual = role_ready(call, role)
+        role_id = actual['RoleId']
+        if previous.get('roleId', role_id) != role_id:
+            raise PreparationError(f'IAM role {role["arn"]} changed since it was prepared. Review the original resources before retrying.')
+        save(role_id, association_id)
+        current = call('iam', 'get-role-policy', *policy_args, missing='NoSuchEntity')
+        if current is None:
+            call('iam', 'put-role-policy', *policy_args, '--policy-document', json.dumps(policy['document']))
+        elif policy_document(current['PolicyDocument']) != policy_document(policy['document']):
+            raise PreparationError(f'The policy {WORKLOAD_INLINE_POLICY} on {role["arn"]} differs from the reviewed policy. '
+                                   'Ask the IAM administrator to inspect it before retrying.')
+    else:
+        # The administrator owns this role. Verify its identity and leave its policies untouched.
+        current = call('iam', 'get-role', *role_args, missing='NoSuchEntity')
+        if not current or current['Role']['Arn'] != role['arn']:
+            raise PreparationError(f'Ask the IAM administrator to prepare the reviewed role {role["arn"]}.')
+        role_id = None
+    if pod and bound is None:
+        created = call('eks', 'create-pod-identity-association', *scope, '--role-arn', role['arn'],
+                       '--client-request-token', reviewed['planSha256'],
+                       '--tags', json.dumps({'automq-deployment': plan['deployment']}))['association']
+        association_id = created['associationId']
+        save(role_id, association_id)
+        deadline = time.monotonic() + 30
+        while (bound := association()) is None and time.monotonic() < deadline:
+            time.sleep(2)
+        if bound is None or bound['associationId'] != association_id:
+            raise PreparationError(f'The association for {namespace}/{service_account} is not yet visible. '
+                                   'Check the association in Amazon EKS and retry preparation from the same folder.')
+    save(role_id, association_id)
+
+
+def run_workload_preparation():
+    directory = Path(__file__).resolve().parent
+    try:
+        with operation_lock(directory, inherit=True):
+            plan = json.loads((directory / WORKLOAD_PLAN).read_text())
+            if len(plan['roles']) != 1 or plan['accessCluster'] is not None or not plan['roles'][0].get('binding'):
+                raise PreparationError('The reviewed Kafka IAM plan must contain one Kafka role and no EKS access grant.')
+            prepare_workload_identity(load_policy_files(plan, directory), directory)
+    except (DeploymentBusy, OSError, PreparationError, ValueError, KeyError, TypeError) as error:
+        print(str(error), file=sys.stderr)
+        print('Check the Kafka IAM role, its trust and the EKS service account in the reviewed plan. Retry the same preparation command.', file=sys.stderr)
+        return 1
+    print(f'Kafka IAM preparation succeeded. Keep {WORKLOAD_RECEIPT} with the deployment files.')
+    return 0
+
+
 def main():
     os.umask(0o077)
-    result = Path(RESULT_FILE)
+    if sys.argv[1:] == ['--kafka-identity']:
+        return run_workload_preparation()
     verify_only = sys.argv[1:] == ['--verify-only']
     if sys.argv[1:] and not verify_only:
         print('Usage: deployment_preparation.py [--verify-only]', file=sys.stderr)
         return 2
+    preparation = Path.cwd()
+    parent = preparation.parent
+    in_bundle = (preparation.name == 'deployment-preparation'
+                 and ((parent / LOCK_NAME).is_file() or (parent / 'review.json').is_file()
+                      or (parent.name == 'records' and (parent.parent / '.bundle-v1').is_file())))
+    try:
+        with operation_lock(parent if in_bundle else preparation, inherit=True):
+            return run_preparation(verify_only)
+    except DeploymentBusy as error:
+        print(str(error), 'Wait for that operation to finish, then rerun the command.', file=sys.stderr)
+        return 1
+    except OSError as error:
+        print(f'Could not lock {preparation}. Check the folder and its permissions before retrying. {error.strerror}',
+              file=sys.stderr)
+        return 1
+
+
+def run_preparation(verify_only):
+    result = Path(RESULT_FILE)
     retry_command = shlex.join(['bash', str(Path.cwd() / ('verify-deployment.sh' if verify_only else 'prepare-deployment.sh'))])
     try:
         if not verify_only:

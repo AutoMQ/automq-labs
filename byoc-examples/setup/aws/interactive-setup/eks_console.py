@@ -152,6 +152,8 @@ def check_efs_driver(region, cluster):
 
 
 def generate_eks_console(directory,state):
+    from eks import ebs_storage_class
+
     cluster=state['console_eks']; name='automq-console'; storage=f'automq-setup-{state["name"]}-console-gp3'
     namespace = state.get('console_namespace', name)
     chart=directory/'console-chart'
@@ -163,10 +165,12 @@ def generate_eks_console(directory,state):
     secret={'apiVersion':'v1','kind':'Secret','metadata':{'name':name+'-config','namespace':namespace},'type':'Opaque',
             'stringData':{'config':state['home']['config'],'password':state['console_password'],**state['api_credentials']}}
     write_private(directory/'console-secret.json',secret)
-    params={'type':'gp3','encrypted':'true'}
-    for i,tag in enumerate(tags(state['name'],'console-data'),1): params[f'tagSpecification_{i}']=tag['Key']+'='+tag['Value']
-    sc={'apiVersion':'storage.k8s.io/v1','kind':'StorageClass','metadata':{'name':storage,'labels':{'app.kubernetes.io/part-of':'automq','app.kubernetes.io/managed-by':'automq-setup'}},
-        'provisioner':'ebs.csi.aws.com','parameters':params,'reclaimPolicy':'Retain','volumeBindingMode':'WaitForFirstConsumer','allowVolumeExpansion':True}
+    params = {f'tagSpecification_{i}': tag['Key'] + '=' + tag['Value']
+              for i, tag in enumerate(tags(state['name'], 'console-data'), 1)}
+    sc = ebs_storage_class(
+        {'name': storage, 'labels': {'app.kubernetes.io/part-of': 'automq', 'app.kubernetes.io/managed-by': 'automq-setup'}},
+        reclaim_policy='Retain', parameters=params,
+    )
     efs = state.get('console_efs')
     if efs:
         (directory/'console-storageclass.json').unlink(missing_ok=True)

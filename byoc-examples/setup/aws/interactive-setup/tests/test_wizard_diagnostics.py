@@ -1,0 +1,153 @@
+"""Exercise the shareable diagnostics through the CLI and its common UI."""
+
+from contextlib import redirect_stderr, redirect_stdout
+from io import StringIO
+import json
+from pathlib import Path
+import stat
+import tempfile
+import unittest
+from unittest.mock import Mock, patch
+
+from core import AWSReadError, SetupError
+from deployment_preparation import PreparationError
+from progress import ReportingAWS, operation
+from setup import UI, main
+from wizard_diagnostics import FILENAME, begin_step, complete_step, diagnostic_session, pause, record_error, record_named_choice
+
+
+def read_events(root):
+    return [json.loads(line) for line in (root / FILENAME).read_text().splitlines()]
+
+
+class WizardDiagnosticTests(unittest.TestCase):
+    def test_interrupt_and_resume_append_ordered_sessions_in_the_original_folder(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp) / 'deployment'
+
+            def plain_ui(inputs):
+                show = Mock()
+                def read(_prompt):
+                    return next(inputs)
+                return UI(read=read, show=show)
+
+            with redirect_stderr(StringIO()), redirect_stdout(StringIO()) as output, \
+                 patch('setup.UI', side_effect=lambda **kwargs: plain_ui(iter(['2', '1']))), \
+                 patch('setup.read_home_command', side_effect=KeyboardInterrupt):
+                self.assertEqual(main(['--output', str(root), '--ui', 'plain']), 130)
+
+            original = read_events(root)
+            self.assertEqual(original[0]['command'], 'configure')
+            self.assertEqual(original[-1]['step'], 'home')
+            self.assertEqual(original[-1]['outcome'], 'interrupted')
+            self.assertEqual(output.getvalue(), '')
+            self.assertEqual(stat.S_IMODE((root / FILENAME).stat().st_mode), 0o600)
+            self.assertTrue((root / 'state' / 'records' / '.configuration-resume.private.json').is_file())
+
+            with redirect_stderr(StringIO()), redirect_stdout(StringIO()), \
+                 patch('setup.UI', side_effect=lambda **kwargs: plain_ui(iter([]))), \
+                 patch('setup.read_home_command', side_effect=EOFError):
+                self.assertEqual(main(['--deploy-from', str(root), '--ui', 'plain']), 130)
+
+            events = read_events(root)
+            self.assertEqual(events[:len(original)], original)
+            resumed = events[len(original):]
+            self.assertEqual(resumed[0]['command'], 'resume_configuration')
+            self.assertNotEqual(resumed[0]['session'], original[0]['session'])
+            steps = [row['step'] for row in resumed if row['event'] == 'step_started']
+            self.assertEqual(steps, ['home'])
+            self.assertEqual(resumed[-1]['outcome'], 'interrupted')
+
+    def test_only_unresolved_operation_failures_show_contact_details(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            for outcome, status in (('finished', 0), ('paused', 0), ('failed', 1)):
+                with self.subTest(outcome=outcome), redirect_stdout(StringIO()) as out, diagnostic_session() as report:
+                    report.start(root, 'continue_helm_deployment')
+                    record_error(SetupError('A check failed on the first attempt'))
+                    if outcome == 'paused':
+                        pause()
+                    report.finish(status)
+                    self.assertEqual(read_events(root)[-1]['outcome'], outcome)
+                    if outcome == 'failed':
+                        self.assertIn(str(root / FILENAME), out.getvalue())
+                        self.assertIn('include it when you contact AutoMQ Support', out.getvalue())
+                        self.assertIn('https://go.automq.com/slack', out.getvalue())
+                        self.assertIn('support@automq.com', out.getvalue())
+                    else:
+                        self.assertEqual(out.getvalue(), '')
+
+    def test_console_revision_failure_shows_support_even_on_the_interactive_exit_path(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            (root / 'review.json').write_text('{}')
+            with redirect_stdout(StringIO()) as out, \
+                 patch('identity_recovery.selected_revision', side_effect=PreparationError('Missing revision')):
+                main(['--deploy-from', str(root), '--ui', 'plain'])
+            self.assertIn(str(root / FILENAME), out.getvalue())
+            self.assertIn('support@automq.com', out.getvalue())
+            self.assertEqual(read_events(root)[-1]['outcome'], 'failed')
+
+    def test_only_explicit_safe_fields_survive_choices_errors_and_aws_checks(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            private = {
+                'name': 'unique-customer-kafka-name',
+                'account': '981122334455',
+                'home': {'config': 'UNIQUE_DOCKER_CONFIG_TOKEN'},
+                'role': 'arn:aws:iam::981122334455:role/customer-role',
+                'certificate': 'UNIQUE_PRIVATE_KEY_DATA',
+                'vpc': {'VpcId': 'vpc-unique-customer-vpc'},
+                'instance_type': 'unique-unpublished-instance',
+                'software_fs': 'efs',
+                'capacity_mode': 'karpenter',
+            }
+            private_value = 'unique-secret-from-terminal'
+            ui = UI(read=lambda _: private_value, show=lambda _: None)
+            aws = Mock(region='us-east-1')
+            aws.read.side_effect = AWSReadError('ec2', 'describe-vpcs', 'AccessDenied',
+                                                command='aws ec2 describe-vpcs --vpc-ids vpc-unique-customer-vpc')
+            wrapped = ReportingAWS(aws, ui.show)
+
+            with redirect_stdout(StringIO()), diagnostic_session() as report:
+                report.start(root, 'configure')
+                begin_step('software_identity', 21, private)
+                record_named_choice('create')
+                record_named_choice(private_value)
+                ui.prompt('Private input')
+                ui.choose('Choose a resource', lambda: [private_value], str, str)
+                ui.show_error('Dynamic title ' + private['name'], SetupError(
+                    private['role'], details=(private['certificate'],), recovery=(private_value,)))
+                with self.assertRaises(AWSReadError):
+                    wrapped.read('ec2', 'describe-vpcs', '--vpc-ids', private['vpc']['VpcId'])
+                with self.assertRaises(SetupError):
+                    with operation(ui.show, private['home']['config'], stage='deploy.kafka_traffic_check'):
+                        raise SetupError(private_value, diagnostic_code='bootstrap-dns')
+                complete_step(private)
+                report.finish(1)
+
+            data = (root / FILENAME).read_text()
+            for value in (private['name'], private['account'], private['home']['config'], private['role'],
+                          private['certificate'], private['vpc']['VpcId'], private['instance_type'], private_value):
+                self.assertNotIn(value, data)
+            events = read_events(root)
+            step = next(row for row in events if row['event'] == 'step_completed')
+            self.assertEqual(step['configuration'], {'capacity_mode': 'karpenter', 'software_fs': 'efs'})
+            failed = [row for row in events if row['event'] == 'check_finished']
+            self.assertEqual(failed[0]['aws_code'], 'AccessDenied')
+            self.assertEqual(failed[0]['action'], 'describe-vpcs')
+            self.assertEqual(failed[1]['verification_phase'], 'bootstrap-dns')
+            selection = next(row for row in events if row['event'] == 'choice')
+            self.assertEqual(selection['index'], 1)
+
+    def test_existing_unrelated_diagnostics_file_is_neither_changed_nor_presented_as_shareable(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            existing = root / FILENAME
+            existing.write_text('existing private data\n')
+            with redirect_stdout(StringIO()) as out, redirect_stderr(StringIO()) as err, diagnostic_session() as report:
+                report.start(root, 'configure')
+                report.finish(0)
+            self.assertEqual(existing.read_text(), 'existing private data\n')
+            self.assertEqual(out.getvalue(), '')
+            self.assertIn('Could not save the complete diagnostic log', err.getvalue())

@@ -11,7 +11,8 @@ import time
 
 from cleanup import document, require
 from i18n import tr
-from templates.console_efs import ACCESS_POINT, FILE_SYSTEM, PLAN, RECEIPT, SECURITY_GROUP, tagged
+from templates.console_efs import (ACCESS_POINT, FILE_SYSTEM, PLAN, RECEIPT, SECURITY_GROUP,
+                                   access_point_path, resource_token, tagged, tags)
 
 
 @dataclass(frozen=True)
@@ -31,6 +32,10 @@ def _wait_for_absence(read, message):
 
 
 def inspect_console_efs(aws, install, review):
+    return inspect_owned_efs(aws, install, review['consoleStorage'], review)
+
+
+def inspect_owned_efs(aws, install, expected, review):
     plan_path = install / PLAN
     saved = document(install / RECEIPT)
     plan = document(plan_path)
@@ -38,13 +43,14 @@ def inspect_console_efs(aws, install, review):
     fs_id, point_id = saved['fileSystemId'], saved['accessPointId']
     mismatch = tr('The Console EFS resources do not match their installation plan and receipt.')
     require(not plan_path.is_symlink() and not (install / RECEIPT).is_symlink()
-            and plan == review['consoleStorage'] and plan['source'] == 'create'
+            and plan == expected and plan['source'] == 'create'
             and all(plan[key] == review[key] for key in ('name', 'account', 'region', 'vpc'))
             and saved['planSha256'] == digest and re.fullmatch(FILE_SYSTEM, fs_id)
             and re.fullmatch(ACCESS_POINT, point_id), mismatch)
 
+    group_name = tags(plan)[0]['Value']
     groups = aws.call('ec2', 'describe-security-groups', '--filters', f'Name=vpc-id,Values={plan["vpc"]}',
-                      f'Name=group-name,Values=automq-setup-{plan["name"]}-console-efs')['SecurityGroups']
+                      f'Name=group-name,Values={group_name}')['SecurityGroups']
     group_id = None
     if groups:
         require(len(groups) == 1, mismatch)
@@ -56,7 +62,7 @@ def inspect_console_efs(aws, install, review):
     rows = console_efs_file_systems(aws, fs_id)
     targets, points = [], []
     if rows:
-        token = f'automq-console-{digest[:32]}'
+        token = resource_token(plan, digest)
         require(len(rows) == 1 and rows[0]['FileSystemId'] == fs_id and rows[0]['OwnerId'] == plan['account']
                 and rows[0]['CreationToken'] == token and tagged(rows[0], plan)
                 and rows[0]['LifeCycleState'] in ('available', 'deleting'), mismatch)
@@ -64,7 +70,7 @@ def inspect_console_efs(aws, install, review):
         require(len(points) <= 1 and all(
             row['AccessPointId'] == point_id and row['FileSystemId'] == fs_id
             and row['OwnerId'] == plan['account'] and row['ClientToken'] == token and tagged(row, plan)
-            and row['RootDirectory']['Path'] == '/automq-console/' + plan['name']
+            and row['RootDirectory']['Path'] == access_point_path(plan)
             and row['LifeCycleState'] in ('available', 'deleting') for row in points),
             tr('The Console EFS file system has an unverified access point.'))
         targets = console_efs_mount_targets(aws, fs_id)

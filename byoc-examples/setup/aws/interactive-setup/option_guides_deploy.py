@@ -1,6 +1,78 @@
 """Option details for AWS workload configuration and deployment."""
 
 GUIDES = {
+    "How do you want to run this deployment?": (
+        "",
+        {
+            "export": (
+                "Choose this to deploy later or give the files to an administrator with deployment access.",
+                "Keep the generated deployment folder. Its README gives the command and lists the AWS and Kubernetes permissions.",
+            ),
+            "install": (
+                "Choose this from a machine that can reach EKS and has the AWS and Kubernetes permissions in the deployment folder.",
+                "Review the target and the changes, then confirm before the wizard installs Kafka with Helm.",
+            ),
+        },
+    ),
+    "Continue the saved Kafka deployment": (
+        "The wizard reads the Helm release and recommends the next step for this deployment.",
+        {
+            "done": (
+                "Choose this to leave after viewing the address from the saved verification.",
+                "The wizard exits without running another Kafka test.",
+            ),
+            "install": (
+                "Choose this to install Kafka or retry a failed Helm installation.",
+                "The wizard shows the changes for confirmation and checks the Helm release again before applying them.",
+            ),
+            "verify": (
+                "Choose this when Helm already installed the reviewed Kafka release.",
+                "The wizard uses the installed Kafka release and runs a temporary Job in EKS to test writing and reading messages.",
+            ),
+            "complete_access": (
+                "Choose this when Kafka is installed and the Service for internal access is missing.",
+                "After confirmation, the wizard creates the missing Service and verifies Kafka using the installed release.",
+            ),
+            "check": (
+                "Choose this after resolving an access problem or while waiting for a Helm operation to finish.",
+                "The wizard checks the state again without changing AWS or Kubernetes resources.",
+            ),
+            "commands": (
+                "Choose this to check the deployment from a machine that can reach EKS.",
+                "The wizard shows ready-to-copy commands for the AWS account, EKS cluster and Helm release in this deployment.",
+            ),
+            "export": (
+                "Choose this to stop here or have a colleague continue the deployment.",
+                "Keep the original folder. The wizard shows the command to continue from it.",
+            ),
+        },
+    ),
+    "How should you prepare the Kafka service account?": (
+        "",
+        {
+            "create": (
+                "Choose this when the administrator installing Kafka can let Helm create the dedicated service account.",
+                "The generated README explains how to connect the AWS role. The wizard checks the reviewed binding at deployment.",
+            ),
+            "existing": (
+                "Choose this if the account already exists or your EKS administrator creates service accounts.",
+                "Preview the service account YAML and role binding steps. The deployment folder includes both, with the target cluster and namespace already filled in.",
+            ),
+        },
+    ),
+    "EFS source for the Kafka WAL": (
+        "",
+        {
+            "create": (
+                "Choose this when Kafka needs a new dedicated EFS file system and the deployer can create it.",
+                "The wizard prepares the file system, access point and mount targets during deployment.",
+            ),
+            "existing": (
+                "Choose this when your AWS team provides a Regional EFS file system and a dedicated access point.",
+                "The wizard verifies the file system, access point and mount targets. If you lack read access, it shows commands for your AWS team to run.",
+            ),
+        },
+    ),
     "Existing EKS cluster": (
         "Choose the active cluster in the selected VPC that will run Kafka. It must allow EKS access entries. A new EKS Console uses this same cluster.",
         {},

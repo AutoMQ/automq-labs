@@ -60,14 +60,18 @@ def connect_console(directory, review, receipt, override=None, *, env=None):
 
 
 def uninstall_deployment(ui, directory, *, preview=False, cluster_only=False, console_url=None, receipt=None,
-                         include_created_resources=False):
+                         include_created_resources=False, timeout=900, console_launch=None):
     from identity_recovery import selected_revision
 
     directory = records_directory(directory.expanduser().resolve())
     try:
         directory = selected_revision(directory) or directory
     except PreparationError as error:
-        ui.show_error(tr('Could not select the revised deployment'), SetupError(str(error)), expand=False)
+        ui.show_error(tr('Could not select the revised deployment'), SetupError(str(error)), recovery=(
+            tr('Restore the files for the saved revision, then run the uninstall preview.'),
+        ), expand=False)
+        ui.show(cleanup_command(directory, cluster_only=cluster_only,
+                                include_created_resources=include_created_resources) + ' --preview')
         return 1
     if receipt is not None:
         receipt = receipt.expanduser()
@@ -75,8 +79,8 @@ def uninstall_deployment(ui, directory, *, preview=False, cluster_only=False, co
             receipt = bundle_root(directory) / receipt
         else:
             receipt = directory / receipt
-    args = Namespace(bundle=directory, receipt=receipt, console_url=console_url, console_launch=None,
-                     cluster_only=cluster_only, apply=not preview, timeout=900,
+    args = Namespace(bundle=directory, receipt=receipt, console_url=console_url, console_launch=console_launch,
+                     cluster_only=cluster_only, apply=not preview, timeout=timeout,
                      include_created_resources=include_created_resources)
     ui.section(tr('Uninstall AutoMQ deployment'))
     access = route = None
@@ -136,7 +140,8 @@ def uninstall_deployment(ui, directory, *, preview=False, cluster_only=False, co
             'kafka': tr('The wizard was waiting for Kafka cluster {0}. Preview its current state before continuing.', cluster_id),
             'console': tr('Kafka cluster {0} is gone. Preview the Helm release before continuing Console removal.', cluster_id),
         }[stage]
-        ui.show_error(title, error, recovery=(state, resume + ' --preview'), expand=False)
+        ui.show_error(title, error, recovery=(state,), expand=False)
+        ui.show(resume + ' --preview')
         if error.details:
             show_execution_details(ui, error.details)
 

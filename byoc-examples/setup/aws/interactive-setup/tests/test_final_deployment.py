@@ -15,6 +15,7 @@ from cmp_sign import generate_bundle
 from console import (CONSOLE_SSH_KEY, PREPARE_CONSOLE_GROUP, PREPARE_SSH_KEY, ec2_install_entry,
                      generate_console, public_console_tunnel, write_console_group_preparation)
 from core import received_script_command
+from deployment_operation import child_options, operation_lock
 from deployment_preparation import (EKS_CHECK_PREFIX, PLAN_FILE, RESULT_FILE, EKSPreparationCheckError,
                                     PreparationError, receipt_for)
 from eks_console import eks_install_entry
@@ -177,6 +178,7 @@ printf 201""")
         self.assertTrue(install.call_args.kwargs['start_local'])
         self.assertTrue(submit.call_args.kwargs['start_local'])
         self.assertEqual(json.loads((self.root / EXECUTION_FILE).read_text())['mode'], 'existing_roles')
+        self.assertIn('IAM roles ready · Install Console and create Kafka', '\n'.join(self.messages))
 
     def test_self_deployment_shows_file_guide_without_starting_any_stage(self):
         with patch('final_deployment.prepare_permissions') as prepare, \
@@ -185,6 +187,9 @@ printf 201""")
         for action in (prepare, install, submit):
             action.assert_not_called()
         self.assertFalse((self.root / EXECUTION_FILE).exists())
+        menu = '\n'.join(self.messages)
+        self.assertIn('Configure IAM and create Kafka through the existing Console', menu)
+        self.assertIn('Keep the files and deploy later or hand off', menu)
         self.assertIn(f'Deployment file guide: {self.root.resolve() / "deployment-files.md"}', self.messages)
         hint = self.messages.index('Resume this deployment from its saved choices with the following command.')
         self.assertEqual(shlex.split(self.messages[hint + 1])[-2:], ['--deploy-from', str(self.root.resolve())])
@@ -583,6 +588,25 @@ printf 201""")
         self.assertNotEqual(duplicate.returncode, 0)
         self.assertEqual((signed / 'curl-calls').read_text(), 'called\n')
         self.assertIn('already returned cluster', '\n'.join(self.messages))
+
+    def test_signed_submission_in_original_folder_shares_the_deployment_lock(self):
+        lock_module = Path(__file__).resolve().parents[1] / 'deployment_operation.py'
+        shutil.copyfile(lock_module, self.root / lock_module.name)
+        (self.root / 'review.json').write_text(json.dumps(self.review))
+        request = self.root / 'cluster-request.json'
+        request.write_text('{"name":"demo"}')
+        signed = generate_bundle('https://console.example', request,
+                                 self.root / 'cmp-credentials.json', self.root / 'signed-create')
+        self.fake_curl('printf \'{"instanceId":"kf-example","name":"demo"}\' > create-response.json\nprintf 201')
+        command = ['bash', str(signed / 'create-cluster.sh')]
+        with operation_lock(self.root):
+            blocked = subprocess.run(command, text=True, capture_output=True, timeout=5)
+            self.assertEqual(blocked.returncode, 1)
+            self.assertIn('already running in another terminal', blocked.stderr)
+            self.assertFalse((signed / '.create-attempt').exists())
+            allowed = subprocess.run(command, text=True, capture_output=True, timeout=5, **child_options(self.root))
+        self.assertEqual(allowed.returncode, 0, allowed.stderr)
+        self.assertEqual((signed / 'curl-calls').read_text(), 'called\n')
 
     def test_verified_local_deployment_ends_with_dedicated_console_uninstall(self):
         self.eks()

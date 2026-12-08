@@ -161,6 +161,15 @@ def generate_bundle(url, request_file, credential_file, output, *, connection_se
     origin = console_origin(url)
     now = datetime.now(timezone.utc)
     output = Path(output).resolve()
+    guarded = (output.parent / 'review.json').is_file() and (output.parent / 'deployment_operation.py').is_file()
+    lock_start = 'automq_submit_reviewed_cluster() {\n' if guarded else ''
+    lock_end = '''}
+if [[ -f ../review.json && -f ../deployment_operation.py ]]; then
+  export -f automq_submit_reviewed_cluster
+  exec python3 ../deployment_operation.py --submit-signed-request
+fi
+automq_submit_reviewed_cluster
+''' if guarded else ''
     output.mkdir(mode=0o700, parents=True, exist_ok=False)
     def save(name, content):
         with os.fdopen(os.open(output / name, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), 'wb') as stream:
@@ -181,7 +190,7 @@ def generate_bundle(url, request_file, credential_file, output, *, connection_se
 set -euo pipefail
 umask 077
 cd -- "$(dirname -- "$0")"
-''' + connection_setup + '''# Read BEFORE-CREATE.md. Run after Home is ACTIVE and a UsageBased subscription or trial is available.
+''' + lock_start + connection_setup + '''# Read BEFORE-CREATE.md. Run after Home is ACTIVE and a UsageBased subscription or trial is available.
 if [ -e create-response.json ] || ! mkdir .create-attempt 2>/dev/null; then
   echo 'Submission is on hold because this folder has a response or an attempt record. Check the creation task for the Kafka cluster in the target Console.' >&2
   echo 'Keep this folder. If create-response.json contains the requested cluster name and ID, return it to the wizard operator to resume.' >&2
@@ -215,7 +224,7 @@ if [ "$SETUP_CURL_STATUS" -ne 0 ] || [[ "$SETUP_HTTP_STATUS" != 2?? ]]; then
   exit "$SETUP_CURL_STATUS"
 fi
 printf '%s\n' 'Response saved to create-response.json. Return it to the wizard operator to check readiness and obtain the Kafka bootstrap address.'
-''')
+''' + lock_end)
         save('BEFORE-CREATE.md', '''# Before creating the cluster
 
 1. Complete Console installation, initialization and IAM authorization.

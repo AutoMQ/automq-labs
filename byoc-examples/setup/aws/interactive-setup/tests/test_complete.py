@@ -597,6 +597,37 @@ class CompleteModelTests(unittest.TestCase):
                 if file.is_file(): self.assertEqual(file.stat().st_mode & 0o777,0o600)
 
 class EKSCapacityTests(unittest.TestCase):
+    def test_compute_catalog_uses_wal_for_quick_start_and_workload_plans(self):
+        block_types = {'r6in.large', 'r6i.large', 'c6g.2xlarge'}
+        direct_types = {'m7g.xlarge', 'm7g.2xlarge', 'm7g.4xlarge'}
+        for mode, platform in (('new', 'IAAS'), ('existing', 'K8S'), ('software', 'K8S')):
+            for wal, expected in (('EBSWAL', block_types), ('S3WAL', direct_types), ('FSWAL', direct_types)):
+                if mode == 'software' and wal == 'EBSWAL':
+                    continue
+                for sizing in ('quick', 'plan'):
+                    with self.subTest(mode=mode, platform=platform, wal=wal, sizing=sizing), tempfile.TemporaryDirectory() as temp:
+                        wizard = AWSWizard(Path(temp) / 'bundle')
+                        wizard.state.update(console_mode=mode, deploy_type=platform, wal=wal, sizing_mode=sizing,
+                                            node_count=3, peak=10, read_peak=20, replay_peak=0, az_count=3)
+                        plans = wizard.compute_options(wizard.instance_catalog())
+                        self.assertEqual({item['type'] for item, _ in plans}, expected)
+                        hint = wizard.instance_catalog_hint()
+                        self.assertTrue(all(name in hint for name in expected))
+                        self.assertFalse(any(name in hint for name in (direct_types | block_types) - expected))
+
+    def test_ec2_explains_missing_wal_offering_and_insufficient_subnet_addresses(self):
+        with tempfile.TemporaryDirectory() as temp:
+            wizard = AWSWizard(Path(temp) / 'bundle', UI(show=lambda _: None))
+            wizard.state.update(wal='S3WAL', sizing_mode='quick', node_count=3, az_count=1,
+                                subnets=[{'AvailabilityZone': 'us-east-1a', 'AvailableIpAddressCount': 2}])
+            catalog = {item['type']: item for item in wizard.instance_catalog()}
+            with patch.object(wizard, 'offered_instance_types', return_value=[catalog['r6i.large']]):
+                with self.assertRaisesRegex(SetupError, 'does not offer any instance type for S3 WAL.*us-east-1a'):
+                    wizard.discover_instance_type()
+            with patch.object(wizard, 'offered_instance_types', return_value=[catalog['m7g.xlarge']]):
+                with self.assertRaisesRegex(SetupError, 'IPv4 addresses for at most 2.*needs 3 nodes of type m7g.xlarge'):
+                    wizard.discover_instance_type()
+
     def test_subnet_step_shows_quick_start_capacity_before_selection(self):
         messages = []
         temp = tempfile.TemporaryDirectory()
@@ -1074,20 +1105,24 @@ class EKSCapacityTests(unittest.TestCase):
                     {'key': 'karpenter.k8s.aws/instance-generation', 'operator': 'Gt', 'values': ['5']},
                     {'key': 'topology.kubernetes.io/zone', 'operator': 'In', 'values': ['us-east-1a']},
                     {'key': 'karpenter.sh/capacity-type', 'operator': 'In', 'values': ['on-demand']},
-                ]}}}}
+                ], 'taints': [{'key': 'dedicated', 'value': 'kafka', 'effect': 'NoSchedule'}]}}}}
             results = root / 'checks.json'
             data = evidence()
+            data['collectedAt'] = '2026-12-08T08:14:00+00:00'
+            data['nodes']['items'][0]['metadata']['labels'] = {
+                'karpenter.sh/nodepool': 'kafka-pool',
+                'node.kubernetes.io/instance-type': 'm7g.xlarge',
+                'topology.kubernetes.io/zone': 'us-east-1a',
+            }
             data.update(nodepools={'items': [pool]}, nodeclasses={'items': [
                 {'metadata': {'name': 'nodes'}, 'status': {'subnets': [{'id': 'subnet-123'}]}}]})
             results.write_text(json.dumps(data))
-            schedule_file = root / 'schedule.json'
-            schedule_file.write_text('{"tolerations": [{"key": "dedicated", "operator": "Exists"}]}')
-            answers = iter(['karpenter', 'import', str(results), '1', 'yes', 'yes', 'file', str(schedule_file)])
+            answers = iter(['karpenter', 'import', str(results), '1', 'view', 'continue'])
             messages = []
             wizard = AWSWizard(root / 'bundle', UI(lambda _: next(answers), messages.append))
             wizard.aws = AWS()
             state = fixture()
-            wizard.state.update(state, deploy_type='K8S', wal='EBSWAL', eks=target, node_count=3, subnets=[state['subnet']],
+            wizard.state.update(state, deploy_type='K8S', wal='S3WAL', eks=target, node_count=3, subnets=[state['subnet']],
                                 sizing_mode='plan', az_count=1, peak=10, read_peak=650, replay_peak=0,
                                 lb_subnets=[state['subnet']], namespace='automq', service_account='automq-sa')
             wizard.eks_capacity()
@@ -1102,8 +1137,14 @@ class EKSCapacityTests(unittest.TestCase):
             schedule = json.loads(body['spec']['scheduleSpec'])
             terms = schedule['affinity']['nodeAffinity']['requiredDuringSchedulingIgnoredDuringExecution']['nodeSelectorTerms']
             self.assertEqual(terms[0]['matchExpressions'], [{'key': 'karpenter.sh/nodepool', 'operator': 'In', 'values': ['kafka-pool']}])
-            self.assertEqual(schedule['tolerations'], [{'key': 'dedicated', 'operator': 'Exists'}])
-            self.assertTrue(any('karpenter.sh/capacity-type' in message for message in messages))
+            self.assertEqual(schedule['tolerations'], [
+                {'key': 'dedicated', 'operator': 'Equal', 'value': 'kafka', 'effect': 'NoSchedule'},
+            ])
+            output = '\n'.join(messages)
+            self.assertIn('EC2 capacity types allowed by kafka-pool · On-Demand', output)
+            self.assertIn('Ready m7g.xlarge nodes in kafka-pool · us-east-1a 1', output)
+            self.assertIn('Imported EKS results collected at 2026-12-08 08:14:00 UTC', output)
+            self.assertNotIn('The wizard could not evaluate these requirements', output)
 
     def test_karpenter_scheduling_rejects_an_unrelated_pool(self):
         spec = {'affinity': {'nodeAffinity': {'requiredDuringSchedulingIgnoredDuringExecution': {'nodeSelectorTerms': [
@@ -1111,6 +1152,43 @@ class EKSCapacityTests(unittest.TestCase):
         ]}}}}
         with self.assertRaisesRegex(SetupError, 'excludes NodePool kafka-pool'):
             scheduling(json.dumps(spec), nodepool='kafka-pool')
+
+    def test_karpenter_explains_instance_type_and_cpu_limit_failures_separately(self):
+        with tempfile.TemporaryDirectory() as temp:
+            wizard = AWSWizard(Path(temp) / 'bundle')
+            wizard.state.update(console_mode='software', wal='FSWAL', sizing_mode='quick', node_count=3,
+                                subnets=[{'SubnetId': 'subnet-a', 'AvailabilityZone': 'us-east-1a'}])
+            requirement = {'key': 'node.kubernetes.io/instance-type', 'operator': 'In', 'values': ['r6i.large']}
+            pool = {'metadata': {'name': 'test-pool'}, 'spec': {'limits': {'cpu': 6}, 'template': {'spec': {
+                'nodeClassRef': {'name': 'nodes'}, 'requirements': [requirement],
+            }}}}
+            evidence = {'nodeclasses': {'items': [
+                {'metadata': {'name': 'nodes'}, 'status': {'subnets': [{'id': 'subnet-a'}]}},
+            ]}}
+            with patch.object(wizard, 'offered_instance_types') as offered:
+                with self.assertRaisesRegex(SetupError, 'r6i.large.*None can be used for File system WAL') as error:
+                    wizard.karpenter_compute_options(pool, evidence)
+                self.assertIn('m7g.xlarge', ' '.join(error.exception.recovery))
+                offered.assert_not_called()
+                requirement['values'] = ['m7g.xlarge']
+                offered.return_value = []
+                with self.assertRaisesRegex(SetupError, 'AWS does not list.*m7g.xlarge'):
+                    wizard.karpenter_compute_options(pool, evidence)
+                offered.return_value = [entry for entry in wizard.instance_catalog() if entry['type'] == 'm7g.xlarge']
+                with self.assertRaisesRegex(SetupError, 'CPU limit is 6 vCPU.*3 × m7g.xlarge.*12 vCPU total'):
+                    wizard.karpenter_compute_options(pool, evidence)
+                pool['spec']['limits']['cpu'] = 12
+                requirements = pool['spec']['template']['spec']['requirements']
+                requirements.append({'key': 'example.com/workload', 'operator': 'In', 'values': ['kafka']})
+                requirements.append({'key': 'karpenter.sh/capacity-type', 'operator': 'NotIn',
+                                     'values': ['spot', 'reserved']})
+                plans, unchecked, capacity_types = wizard.karpenter_compute_options(pool, evidence)
+                self.assertEqual([(entry['type'], count) for entry, count in plans], [('m7g.xlarge', 3)])
+                self.assertEqual(unchecked, ['example.com/workload'])
+                self.assertEqual(capacity_types, ('on-demand',))
+                requirements[-1]['values'].append('on-demand')
+                with self.assertRaisesRegex(SetupError, 'excludes all supported EC2 capacity types'):
+                    wizard.karpenter_compute_options(pool, evidence)
 
     def test_scheduling_rejects_scalar_tolerations_at_the_bad_entry(self):
         spec = {'tolerations': [{'key': 'dedicated', 'operator': 'Exists'}, 'invalid']}
@@ -1132,20 +1210,14 @@ class CustomEKSSchedulingTests(unittest.TestCase):
         with self.assertRaisesRegex(SetupError, 'r6i.xlarge.*wizard selected m7g.xlarge'):
             scheduling(raw, instance_type='m7g.xlarge')
 
-    def test_incompatible_karpenter_instance_family_stops_the_wizard_before_snapshot_import(self):
-        with tempfile.TemporaryDirectory() as temp:
-            root = Path(temp)
-            config = root / 'schedule.json'
-            config.write_text(json.dumps(self.affinity('karpenter.k8s.aws/instance-family', 'r6i')))
-            answers = iter(('file', str(config)))
-            wizard = AWSWizard(root / 'out', UI(lambda _: next(answers), lambda _: None))
-            wizard.state.update(configuration_mode='manual', capacity_mode='karpenter', karpenter_nodepool='brokers',
-                                instance_type='m7g.xlarge', instance_spec={
-                                    'type': 'm7g.xlarge', 'architecture': 'arm', 'cpu': 4, 'memoryGiB': 16,
-                                })
-            with self.assertRaisesRegex(SetupError, 'instance-family allows r6i.*uses m7g'):
-                wizard.eks_schedule()
-            self.assertNotIn('schedule', wizard.state)
+    def test_incompatible_karpenter_instance_family_fails_validation(self):
+        from eks import check_scheduling_selection
+
+        spec = self.affinity('karpenter.k8s.aws/instance-family', 'r6i')
+        state = {'capacity_mode': 'karpenter', 'karpenter_nodepool': 'brokers', 'instance_type': 'm7g.xlarge',
+                 'instance_spec': {'type': 'm7g.xlarge', 'architecture': 'arm', 'cpu': 4, 'memoryGiB': 16}}
+        with self.assertRaisesRegex(SetupError, 'instance-family allows r6i.*uses m7g'):
+            check_scheduling_selection(spec, state)
 
     def test_empty_karpenter_pool_can_still_disprove_a_custom_label(self):
         from eks import check_scheduling_selection
@@ -1158,47 +1230,27 @@ class CustomEKSSchedulingTests(unittest.TestCase):
         with self.assertRaisesRegex(SetupError, 'NodePool brokers requires workload-tier In batch'):
             check_scheduling_selection(spec, {'capacity_mode': 'karpenter', 'karpenter_nodepool': 'brokers'}, data)
 
-    def test_manual_snapshot_import_reports_label_and_taint_mismatches_without_cloud_calls(self):
-        with tempfile.TemporaryDirectory() as temp:
-            root = Path(temp)
-            target = cluster()
-            config = root / 'schedule.yaml'
-            config.write_text('''affinity:
-  nodeAffinity:
-    requiredDuringSchedulingIgnoredDuringExecution:
-      nodeSelectorTerms:
-      - matchExpressions:
-        - key: workload-tier
-          operator: In
-          values: [streaming]
-''')
-            nodes = {'clusterArn': target['arn'], 'nodes': {'items': [{
-                'metadata': {'name': 'worker-a', 'labels': {
-                    'node.kubernetes.io/instance-type': 'm7g.xlarge',
-                    'topology.kubernetes.io/zone': 'us-east-1a',
-                    'eks.amazonaws.com/nodegroup': 'brokers',
-                    'workload-tier': 'batch',
-                }},
-                'spec': {'unschedulable': False, 'taints': [
-                    {'key': 'dedicated', 'value': 'kafka', 'effect': 'NoSchedule'},
-                ]},
-                'status': {'conditions': [{'type': 'Ready', 'status': 'True'}]},
-            }]}}
-            snapshot = root / 'automq-eks-evidence.json'
-            snapshot.write_text(json.dumps(nodes))
-            answers = iter(('file', str(config), 'import', str(snapshot)))
-            output = []
-            wizard = AWSWizard(root / 'out', UI(lambda _: next(answers), output.append))
-            wizard.state.update(configuration_mode='manual', capacity_mode='managed', eks=target,
-                                nodegroup={'nodegroupName': 'brokers'}, instance_type='m7g.xlarge',
-                                subnets=[{'AvailabilityZone': 'us-east-1a'}])
-            wizard.aws = MagicMock()
-            wizard.eks_schedule()
-            wizard.aws.read.assert_not_called()
-            self.assertIn('schedule', wizard.state)
-            message = '\n'.join(output)
-            for phrase in ('No Ready node', 'workload-tier', 'dedicated:NoSchedule'):
-                self.assertIn(phrase, message)
+    def test_snapshot_reports_label_and_taint_mismatches(self):
+        from eks import scheduling_snapshot_message
+
+        target = cluster()
+        nodes = {'clusterArn': target['arn'], 'nodes': {'items': [{
+            'metadata': {'name': 'worker-a', 'labels': {
+                'node.kubernetes.io/instance-type': 'm7g.xlarge',
+                'topology.kubernetes.io/zone': 'us-east-1a',
+                'eks.amazonaws.com/nodegroup': 'brokers',
+                'workload-tier': 'batch',
+            }},
+            'spec': {'unschedulable': False, 'taints': [
+                {'key': 'dedicated', 'value': 'kafka', 'effect': 'NoSchedule'},
+            ]},
+            'status': {'conditions': [{'type': 'Ready', 'status': 'True'}]},
+        }]}}
+        state = {'nodegroup': {'nodegroupName': 'brokers'}, 'instance_type': 'm7g.xlarge',
+                 'subnets': [{'AvailabilityZone': 'us-east-1a'}]}
+        message = scheduling_snapshot_message({}, {'workload-tier': {'streaming'}}, state, nodes)
+        for phrase in ('No Ready node', 'workload-tier', 'dedicated:NoSchedule'):
+            self.assertIn(phrase, message)
 
     def test_legacy_evidence_leaves_node_match_pending(self):
         from eks import scheduling_snapshot_message
@@ -1270,6 +1322,7 @@ class FullAWSStories(unittest.TestCase):
                 subnets=[{'SubnetId':f'subnet-{i}','VpcId':'vpc-123','State':'available','AvailabilityZone':f'us-east-1{letter}',
                     'AvailabilityZoneId':f'use1-az{i}','CidrBlock':f'10.0.{i}.0/24','AvailableIpAddressCount':200} for i,letter in enumerate('abc',1)]
                 eks_cluster=cluster();eks_cluster['resourcesVpcConfig']['subnetIds']=[x['SubnetId'] for x in subnets]
+                expected_type = 'r6i.large' if wal == 'EBSWAL' else 'm7g.xlarge'
                 node_evidence = []
                 for subnet in subnets:
                     for index in range(8):
@@ -1277,7 +1330,7 @@ class FullAWSStories(unittest.TestCase):
                         node_evidence.append({
                             'metadata': {'name': f'node-{zone}-{index}', 'labels': {
                                 'topology.kubernetes.io/zone': zone,
-                                'node.kubernetes.io/instance-type': 'm7g.xlarge',
+                                'node.kubernetes.io/instance-type': expected_type,
                                 'eks.amazonaws.com/nodegroup': 'group'}},
                             'spec': {'taints': [], 'unschedulable': False},
                             'status': {'conditions': [{'type': 'Ready', 'status': 'True'}]},
@@ -1341,7 +1394,7 @@ class FullAWSStories(unittest.TestCase):
                         if op=='list-clusters': return {'clusters':['test-eks']}
                         if op=='describe-cluster': return {'cluster':eks_cluster}
                         if op=='list-nodegroups': return {'nodegroups':['group']}
-                        if op=='describe-nodegroup': return {'nodegroup':{'nodegroupName':'group','status':'ACTIVE','instanceTypes':['m7g.xlarge'],'subnets':[x['SubnetId'] for x in subnets],'scalingConfig':{'maxSize':10,'desiredSize':4},'taints':[]}}
+                        if op=='describe-nodegroup': return {'nodegroup':{'nodegroupName':'group','status':'ACTIVE','instanceTypes':[expected_type],'subnets':[x['SubnetId'] for x in subnets],'scalingConfig':{'maxSize':10,'desiredSize':4},'taints':[]}}
                         if op=='list-addons': return {'addons':['eks-pod-identity-agent']}
                         if op=='describe-addon': return {'addon':{'status':'ACTIVE'}}
                         if op=='list-pod-identity-associations': return {'associations':[{'associationId': arg('--namespace')}]}
@@ -1359,7 +1412,9 @@ class FullAWSStories(unittest.TestCase):
                     def preparation(self,*args,**kwargs): return 'b'
                     def choose(self,title,fetch,label,identity,current=None,prepare=None,refresh=True,**display_options):
                         rows=fetch()
-                        preferred={'Which Console will manage your cluster?':'new' if console_new else 'existing','Choose the deployment platform for Kafka and Console':deploy,
+                        platform_prompt = ('Choose the deployment platform for Kafka and Console' if console_new
+                                           else 'Choose the deployment platform for Kafka')
+                        preferred={'How do you want to deploy AutoMQ?':'new' if console_new else 'existing',platform_prompt:deploy,
                             'How many availability zones should the Kafka cluster run in?':str(az_count),
                             'How do you want to size Kafka?':sizing,
                             'WAL storage':wal,'DNS mode':dns,'AWS workload identity':binding,
@@ -1448,7 +1503,7 @@ class FullAWSStories(unittest.TestCase):
                 milestone_lines = [
                     tr('Deployment summary'),
                     tr('Permissions and cluster creation'),
-                    tr('Deploy AutoMQ Console and Kafka'),
+                    tr('Deploy AutoMQ Console and Kafka') if console_new else tr('Deploy Kafka through an existing AutoMQ Console'),
                     tr('Share the permission preparation directory with your IAM administrator. Use the AWS CLI scripts or Terraform instructions in the file guide to deploy.'),
                 ]
                 from deployment_layout import section_directory
@@ -1492,7 +1547,7 @@ class FullAWSStories(unittest.TestCase):
                 self.assertNotIn('SECRET_HOME',(output/'review.json').read_text())
                 if deploy=='K8S':
                     self.assertEqual(body['spec']['kubernetesServiceAccount'],'automq-sa')
-                    self.assertEqual(body['spec']['nodeConfig']['instanceTypes'], ['m7g.xlarge'])
+                    self.assertEqual(body['spec']['nodeConfig']['instanceTypes'], [expected_type])
                 if console_new and deploy=='K8S':
                     console_directory = section_directory(output, 'console')
                     review = json.loads((output/'review.json').read_text())

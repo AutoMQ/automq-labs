@@ -7,9 +7,10 @@ import shlex
 import unicodedata
 import uuid
 from collections import Counter
+from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import urlparse
-from console import PUBLIC_EC2_MODES
+from console import CONSOLE_EC2_INSTANCE_TYPE, PUBLIC_EC2_MODES
 from i18n import tr
 from deployment_layout import bundle_root, section_directory
 from setup import Wizard
@@ -18,17 +19,28 @@ from manual_resource_values import (bucket_name, dns_name, ec2_id, hosted_zone_i
                                     integer_at_least, ipv4_cidr, nonempty_name, pattern)
 from manual_verification import VerificationCommand
 from model import MAX_NODE_COUNT, TARGET_UTILIZATION, cluster_version, estimated_node_count, filesystem, filesystem_peak_limit, listeners
+from wizard_diagnostics import record_named_choice
 from progress import ReportingAWS, operation
 from resources import read_aws_list
+from software_flow import SoftwareFlow, SOFTWARE_STEPS
 
 EKS_TAINT_EFFECTS = {'NO_SCHEDULE': 'NoSchedule', 'NO_EXECUTE': 'NoExecute', 'PREFER_NO_SCHEDULE': 'PreferNoSchedule'}
 
 
-class AWSWizard(Wizard):
+def valid_managed_nodegroup_taints(taints):
+    return isinstance(taints, list) and all(
+        isinstance(taint, dict) and isinstance(taint.get('key'), str)
+        and isinstance(taint.get('value', ''), str)
+        and isinstance(taint.get('effect'), str) and taint['effect'] in EKS_TAINT_EFFECTS
+        for taint in taints
+    )
+
+
+class AWSWizard(SoftwareFlow, Wizard):
     # Keep retired steps in the node sequence so existing checkpoints can resume.
     RETIRED_NODES = frozenset({'payment', 'payment_term'})
     NODE_TITLES = {
-        'console_choice': 'Choose AutoMQ Console', 'home': 'Get the Console installation command', 'context': 'Choose VPC',
+        'console_choice': 'Choose a deployment method', 'home': 'Get the Console installation command', 'context': 'Choose VPC',
         'cluster_name': 'AutoMQ Kafka cluster name', 'description': 'Kafka cluster description', 'deployment': 'Kafka cluster deployment',
         'eks_target': 'EKS cluster for Kafka',
         'layout': 'Kafka cluster availability zones', 'sizing': 'Kafka cluster sizing', 'network': 'Kafka node subnets',
@@ -59,19 +71,14 @@ class AWSWizard(Wizard):
             'clusters.'
         ),
         'home': 'The installation command links this deployment to its environment in AutoMQ Cloud.',
-        'context': (
-            'AutoMQ Console and Kafka use the selected VPC. Use this VPC to identify the subnets and '
-            'network settings for your deployment.'
-        ),
+        'context': 'Use the Kafka deployment VPC to identify the subnets and network settings.',
         'cluster_name': (
             'AutoMQ uses this name for the Kafka cluster and to label the AWS resources prepared for it.'
         ),
         'description': (
             'Use an optional description to identify what this Kafka cluster is for in AutoMQ Console.'
         ),
-        'deployment': (
-            'Kafka and Console use the same deployment platform. Choose EC2 for both, or run both on the same EKS cluster.'
-        ),
+        'deployment': 'The deployment platform determines which compute and network resources Kafka needs.',
         'layout': (
             'This choice determines how many availability zones host Kafka nodes and how many subnets you '
             'need to select.'
@@ -143,13 +150,10 @@ class AWSWizard(Wizard):
         'custom_tags': (
             'Add optional tags to identify the AWS resources AutoMQ creates for this Kafka deployment.'
         ),
-        'eks_target': (
-            'AutoMQ Console deploys Kafka Pods into the EKS cluster you select. The cluster provides '
-            'the nodes that run Kafka.'
-        ),
+        'eks_target': 'Kafka Pods run on worker nodes in the selected EKS cluster.',
         'workload_namespace': 'The namespace groups the Kubernetes resources for this Kafka deployment.',
         'workload_serviceaccount': (
-            'Kafka Pods use this Kubernetes service account to obtain their AWS permissions.'
+            'Kafka on EKS uses this account to get the AWS permissions it needs to access its S3 buckets.'
         ),
         'eks_capacity': (
             'Choose where Kafka Pods can run. Check the instance types and capacity of the managed node group '
@@ -200,7 +204,7 @@ class AWSWizard(Wizard):
             'availability zones for the Console Pod.'
         ),
         'console_web': 'Choose how your team will reach Console after deployment. A private address requires network access and DNS from the machine using it.',
-        'console_storage': 'Choose where the new Console stores its data. EFS lets another EKS node mount the same data after the previous Pod has stopped.',
+        'console_storage': 'Choose an EBS volume or Amazon EFS for the new Console data.',
         'console_password': 'Use this password to sign in to the new AutoMQ Console for the first time.',
         'service_access': (
             'This check shows whether the selected subnets have an S3 route and what outbound access the '
@@ -233,17 +237,49 @@ class AWSWizard(Wizard):
     })
 
     def console_choice(self):
-        self.ui.explain(tr('If you need a Console, choose Install a new Console.'))
-        self.state['console_mode'] = self.option(
-            tr('Which Console will manage your cluster?'),
-            [('new', tr('Install a new Console')), ('existing', tr('Use an existing Console'))],
-            self.state.get('console_mode'),
-        )
+        options = [('new', tr('Install a new Console')), ('existing', tr('Use an existing Console'))]
+        if 'software_target' in self.nodes:
+            options.append(('software', tr('Deploy to EKS without Console')))
+        else:
+            self.ui.explain(tr('If you need a Console, choose Install a new Console.'))
+        current = next((row for row in options if row[0] == self.state.get('console_mode')), options[0])
+        while True:
+            mode, label = self.ui.choose(tr('How do you want to deploy AutoMQ?'), lambda: options,
+                                         lambda row: row[1], lambda row: row[0], current,
+                                         refresh=False, announce_selection=False)
+            if mode != 'software':
+                break
+            if self.ui.confirm_dialog(
+                tr('Deploy Kafka without Console?'),
+                tr('This option is for advanced teams that need extensive control over how they deploy and manage Kafka '
+                   'and are familiar with Helm and Kubernetes.\n\n'
+                   'You deploy Kafka to EKS with Helm. Your team handles upgrades, scaling, monitoring and access '
+                   'policies, which increases your operations and governance costs.\n\n'
+                   'If you want a managed experience with less day-to-day work, go back and install AutoMQ Console '
+                   'or use an existing Console.'),
+                accept=tr('Continue to EKS configuration'),
+                decline=tr('Back to choices'),
+            ):
+                self.state['deploy_type'] = 'K8S'
+                break
+        self.state['console_mode'] = mode
+        self.ui.show(tr('\nSelected: {0}', label))
+
+    def enable_configuration_modes(self):
+        super().enable_configuration_modes()
+        for node, (before, title) in SOFTWARE_STEPS.items():
+            self.NODE_TITLES[node] = title
+            self.nodes.insert(self.nodes.index(before), node)
 
     def node_enabled(self, node):
         if node in self.RETIRED_NODES:
             return False
         s = self.state
+        if node in SOFTWARE_STEPS:
+            return s.get('console_mode') == 'software' and (
+                node != 'software_client_security' or s.get('software_protocol') in ('SSL', 'SASL_SSL'))
+        if s.get('console_mode') == 'software':
+            return self.software_step_enabled(node)
         eks = s.get('deploy_type') == 'K8S'
         new = s.get('console_mode') == 'new'
         rules = {'peak': s.get('sizing_mode') == 'plan', 'read_peak': s.get('sizing_mode') == 'plan',
@@ -271,6 +307,7 @@ class AWSWizard(Wizard):
                               next((x for x in options if x[0] == current), options[0]), refresh=False)[0]
         saved[title]=choice
         self.ui.remember_input('option', title, choice)
+        record_named_choice(choice)
         return choice
 
     def file(self, title):
@@ -494,8 +531,17 @@ class AWSWizard(Wizard):
         self.state['description'] = value
 
     def deployment(self):
-        options = [('IAAS', tr('EC2 for Kafka and Console')), ('K8S', tr('One EKS cluster for Kafka and Console'))]
-        platform = self.option(tr('Choose the deployment platform for Kafka and Console'), options, self.state.get('deploy_type'))
+        if self.state['console_mode'] == 'existing':
+            self.ui.explain(tr('The wizard submits the Kafka creation request through the existing Console OpenAPI. '
+                               'Choose where Kafka will run.'))
+            title = tr('Choose the deployment platform for Kafka')
+            options = [('IAAS', tr('Run Kafka on EC2')), ('K8S', tr('Run Kafka on an existing EKS cluster'))]
+        else:
+            self.ui.explain(tr('Kafka and Console use the same deployment platform. Choose EC2 for both, '
+                               'or run both on the same EKS cluster.'))
+            title = tr('Choose the deployment platform for Kafka and Console')
+            options = [('IAAS', tr('EC2 for Kafka and Console')), ('K8S', tr('One EKS cluster for Kafka and Console'))]
+        platform = self.option(title, options, self.state.get('deploy_type'))
         self.state['deploy_type'] = platform
         if self.state['console_mode'] == 'new':
             self.state['console_deploy'] = platform
@@ -534,7 +580,7 @@ class AWSWizard(Wizard):
 
         selector = f'eks.amazonaws.com/nodegroup,topology.kubernetes.io/zone={zone}'
         try:
-            with operation(self.ui.show, tr('Checking Ready nodes in the selected Kafka availability zones')):
+            with operation(self.ui.show, tr('Checking Ready nodes in the selected Kafka availability zones'), stage='eks.ready_nodes'):
                 nodes = read_eks_nodes(self.aws.region, self.state['eks'], selector)['nodes']['items']
         except PreparationError:
             nodes = None
@@ -542,16 +588,24 @@ class AWSWizard(Wizard):
             self.ui.explain(tr('Could not read managed nodes in {0}. The wizard can check again when you select the Kafka compute resources.', zone))
             return
 
-        types = {entry['type'] for entry in self.instance_catalog()}
+        types = {entry['type'] for entry in self.instance_types_for_wal(self.instance_catalog())}
         counts = Counter()
         for node in nodes:
             labels = node['metadata']['labels']
             group = labels.get('eks.amazonaws.com/nodegroup')
             instance_type = labels.get('node.kubernetes.io/instance-type')
-            if (group and instance_type in types and labels.get('topology.kubernetes.io/zone') == zone
+            if (group and instance_type and labels.get('topology.kubernetes.io/zone') == zone
                     and ready_schedulable_node(node)):
                 counts[group, instance_type] += 1
-        most_ready = max(counts.values(), default=0)
+        most_ready = max((count for (_, instance_type), count in counts.items() if instance_type in types), default=0)
+        if counts and not most_ready:
+            running_types = ', '.join(sorted({instance_type for _, instance_type in counts}))
+            raise SetupError(
+                tr('Ready managed nodes in {0} use {1}. None of those instance types are eligible in the wizard.',
+                   zone, running_types),
+                recovery=(self.instance_catalog_hint(),
+                          tr('Choose a subnet in another availability zone or use a managed node group with an eligible instance type.')),
+            )
         if most_ready < minimum:
             raise SetupError(
                 tr('Managed node capacity is too low in {0}. A single node group has at most {1} schedulable Ready nodes of the same supported instance type. Kafka needs {2}.',
@@ -652,10 +706,23 @@ class AWSWizard(Wizard):
     def instance_catalog(self):
         return json.loads(Path(__file__).with_name('instance-catalog.json').read_text())
 
+    def selected_wal_label(self):
+        wal = self.state.get('wal')
+        if wal == 'FSWAL':
+            filesystem_type = self.state.get('filesystem', {}).get('fileSystemType')
+            return tr({'EFS_PROVISIONED': 'EFS WAL', 'ONTAP_V2': 'FSx for NetApp ONTAP WAL'}
+                      .get(filesystem_type, 'File system WAL'))
+        if wal in ('EBSWAL', 'S3WAL'):
+            return tr({'EBSWAL': 'EBS WAL', 'S3WAL': 'S3 WAL'}[wal])
+        return None
+
     def instance_catalog_hint(self, catalog=None):
-        entries = self.instance_catalog() if catalog is None else catalog
-        return tr('The AutoMQ instance catalog in this wizard includes {0}.',
-                  ', '.join(entry['type'] for entry in entries))
+        entries = self.instance_types_for_wal(self.instance_catalog() if catalog is None else catalog)
+        types = ', '.join(entry['type'] for entry in entries)
+        wal = self.selected_wal_label()
+        if wal:
+            return tr('Instance types in the wizard catalog for {0} · {1}', wal, types)
+        return tr('The AutoMQ instance catalog in this wizard includes {0}.', types)
 
     def offered_instance_types(self):
         available = None
@@ -667,6 +734,19 @@ class AWSWizard(Wizard):
             available = offered if available is None else available & offered
         return [entry for entry in self.instance_catalog() if entry['type'] in available]
 
+    def available_instance_types_for_wal(self):
+        offered = self.offered_instance_types()
+        eligible = self.instance_types_for_wal(offered)
+        if not eligible:
+            zones = ', '.join(sorted({subnet['AvailabilityZone'] for subnet in self.state['subnets']}))
+            raise SetupError(
+                tr('AWS does not offer any instance type for {0} in every selected availability zone ({1}).',
+                   self.selected_wal_label(), zones),
+                recovery=(self.instance_catalog_hint(),
+                          tr('Return to Kafka node subnets and choose availability zones that offer a listed instance type.')),
+            )
+        return eligible
+
     def choose_instance_type(self, title, candidates):
         current = next((entry for entry in candidates if entry['type'] == self.state.get('instance_type')), None)
         return self.ui.choose(title, lambda: candidates,
@@ -675,31 +755,68 @@ class AWSWizard(Wizard):
                               no_match=tr('No matching instance type. Choose from the available types ({0}).',
                                           ', '.join(item['type'] for item in candidates)))
 
-    def compute_options(self, candidates, max_nodes=MAX_NODE_COUNT):
+    def instance_types_for_wal(self, candidates):
+        wal = self.state.get('wal')
+        if wal is None:
+            # Before storage is chosen, all direct EKS options share the S3 WAL instance list.
+            if self.state.get('console_mode') != 'software':
+                return candidates
+            wal = 'S3WAL'
+        return [item for item in candidates if wal in item.get('walModes', ())]
+
+    def check_wal_instance_types(self, candidates, target, catalog):
+        eligible = self.instance_types_for_wal(candidates)
+        if not eligible:
+            raise SetupError(
+                tr('{0} matches these instance types: {1}. None can be used for {2} in the wizard.',
+                   target, ', '.join(item['type'] for item in candidates), self.selected_wal_label()),
+                recovery=(self.instance_catalog_hint(catalog),
+                          tr('Choose a node group or NodePool that allows one of the listed instance types.')),
+            )
+        return eligible
+
+    def compute_options(self, candidates):
+        candidates = self.instance_types_for_wal(candidates)
         mode = self.state.get('sizing_mode')
         if mode != 'plan':
             count = self.state.get('node_count', 3)
-            wal = self.state.get('wal')
-            preferred_wal = 'S3WAL' if wal == 'FSWAL' else wal
             if mode == 'quick':
                 candidates = sorted(candidates, key=lambda item: (
-                    preferred_wal not in item.get('walModes', []),
                     item['cpu'], item['memoryGiB'], item['bandwidthMiBps'], item['type']))
-            return [(item, count) for item in candidates] if count <= max_nodes else []
+            return [(item, count) for item in candidates] if count <= MAX_NODE_COUNT else []
 
         plans = []
         for item in candidates:
             count = estimated_node_count(item, self.state['wal'], self.state['peak'], self.state['read_peak'],
                                          self.state['replay_peak'], self.state['az_count'])
-            if count is not None and count <= max_nodes:
+            if count is not None:
                 plans.append((item, count))
         return sorted(plans, key=lambda plan: (plan[0]['cpu'] * plan[1], plan[1],
                                                plan[0]['memoryGiB'] * plan[1], plan[0]['type']))
 
-    def select_compute(self, title, plans, *, always_choose=False):
+    def capacity_plans(self, candidates):
+        plans = self.compute_options(candidates)
         if not plans:
-            raise SetupError(tr('No available capacity fits this configuration. Choose different compute resources, or go back to review the workload, availability zones and WAL.')
-                             + ' ' + self.instance_catalog_hint())
+            raise SetupError(
+                tr('The compatible instance types need more than {0} Kafka nodes for the current workload.',
+                   MAX_NODE_COUNT),
+                recovery=(self.instance_catalog_hint(candidates),
+                          tr('Choose larger instances or go back to review the workload estimate.')),
+            )
+        return plans
+
+    def plans_with_subnet_capacity(self, plans, max_nodes):
+        fitting = [(item, count) for item, count in plans if count <= max_nodes]
+        if not fitting:
+            item, count = min(plans, key=lambda plan: plan[1])
+            raise SetupError(
+                tr('The selected subnets have enough free IPv4 addresses for at most {0} Kafka nodes with even placement. The smallest plan needs {1} nodes of type {2}.',
+                   max_nodes, count, item['type']),
+                recovery=(tr('Choose subnets with more free IPv4 addresses or go back to review the workload estimate.'),),
+            )
+        return fitting
+
+    def select_compute(self, title, plans, *, always_choose=False):
         mode = self.state.get('sizing_mode')
         if mode == 'quick' or (len(plans) == 1 and not always_choose):
             return plans[0]
@@ -714,15 +831,16 @@ class AWSWizard(Wizard):
             no_match=tr('No matching instance type. Choose from the available types ({0}).',
                         ', '.join(item['type'] for item, _ in plans)))
 
-    def manual_compute_options(self, max_nodes=MAX_NODE_COUNT):
+    def manual_compute_options(self, max_nodes=None):
         catalog = self.instance_catalog()
-        plans = self.compute_options(catalog, max_nodes=max_nodes)
         self.ui.explain(self.instance_catalog_hint(catalog))
-        if not plans:
-            self.ui.show_error(tr('No Kafka capacity option fits'), SetupError(
-                tr('The AutoMQ instance catalog has no plan that fits this workload and its capacity limits.')),
-                recovery=(tr('Go back to review the Kafka workload, WAL and availability zones. If the subnet has too few free IPv4 addresses, choose another subnet.'),))
-            raise Back()
+        try:
+            plans = self.capacity_plans(catalog)
+            if max_nodes is not None:
+                plans = self.plans_with_subnet_capacity(plans, max_nodes)
+        except SetupError as error:
+            self.ui.show_error(tr('No Kafka capacity option fits'), error)
+            raise Back() from None
         if self.state.get('sizing_mode') == 'plan':
             self.ui.explain(tr('The estimates use your peak writes, reads, replay traffic, WAL and availability zones at {0}% modeled utilization.',
                                int(TARGET_UTILIZATION * 100)))
@@ -787,18 +905,9 @@ class AWSWizard(Wizard):
 
     def discover_instance_type(self):
         max_nodes = min(subnet['AvailableIpAddressCount'] for subnet in self.state['subnets']) * self.state['az_count']
-        offered = self.offered_instance_types()
-        if not offered:
-            self.ui.explain(tr('There is no supported EC2 instance type available in all selected availability zones ({0}). Return to Kafka node subnets and choose a different set of zones.',
-                               ', '.join(subnet['AvailabilityZone'] for subnet in self.state['subnets'])))
-            self.ui.explain(self.instance_catalog_hint())
-            raise Back()
-        plans = self.compute_options(offered, max_nodes=max_nodes)
-        if not plans:
-            self.ui.explain(tr('No supported EC2 configuration fits the workload and subnet capacity. The selected subnets allow at most {0} nodes with even placement. Choose subnets with more free IPv4 addresses or review the workload and WAL settings.',
-                               max_nodes))
-            self.ui.explain(self.instance_catalog_hint())
-            raise Back()
+        self.ui.explain(self.instance_catalog_hint())
+        offered = self.available_instance_types_for_wal()
+        plans = self.plans_with_subnet_capacity(self.capacity_plans(offered), max_nodes)
         version = cluster_version(self.state['home'])
         image_available = {}
         available = []
@@ -814,10 +923,11 @@ class AWSWizard(Wizard):
                 if self.state.get('sizing_mode') == 'quick':
                     break
         if not available:
-            self.ui.explain(tr('No available AutoMQ {0} AMI was found in {1} for the candidate instance architectures ({2}). Verify image availability with your AWS administrator or review the selected subnets and capacity settings.',
-                               version, self.aws.region, ', '.join(image_available)))
-            self.ui.explain(self.instance_catalog_hint())
-            raise Back()
+            raise SetupError(
+                tr('No AutoMQ {0} machine image is available to this AWS account in {1} for the candidate instance architectures ({2}).',
+                   version, self.aws.region, ', '.join(image_available)),
+                recovery=(tr('Ask the AWS administrator to verify access to the required AutoMQ machine image.'),),
+            )
         chosen, count = self.select_compute(tr('Instance type available in every selected AZ'), available)
         self.ui.explain(tr('Selected Kafka capacity: {0} nodes × {1}', count, chosen['type']))
         self.state.update(instance_type=chosen['type'], instance_spec=chosen, node_count=count)
@@ -973,7 +1083,7 @@ class AWSWizard(Wizard):
             self.ui.confirm(tr('After you confirm, the wizard asks AutoMQ Cloud to prepare the public DNS zone and IAM role for this environment. With TLS enabled, AutoMQ Console requests a server certificate when it creates Kafka.'))
         except RetryNode:
             raise Back() from None
-        with operation(self.ui.show, tr('Preparing public DNS in AutoMQ Cloud')):
+        with operation(self.ui.show, tr('Preparing public DNS in AutoMQ Cloud'), stage='dns.public_prepare'):
             result = prepare_public_dns(self.state['home'])
         self.state['public_dns'] = result
         self.state['zone'] = {'Id': result['hostedZoneId']}
@@ -1208,11 +1318,11 @@ class AWSWizard(Wizard):
             raise SetupError(tr('Tag {0} starts its value with the reserved aws: prefix. Enter a different value.', index))
 
     def data_bucket(self):
-        self.ui.explain(tr('Let Console create the data bucket for this deployment, or choose a bucket you manage if you need to control its access, encryption, or lifecycle.'))
+        self.ui.explain(tr('The data bucket stores Kafka messages. Choose a dedicated bucket in the deployment Region if your team manages its own storage.'))
         existing = (tr('Enter an existing Kafka data bucket name') if self.manual_enabled('buckets')
                     else tr('Select or create a Kafka data bucket'))
         mode = self.option(tr('Data Bucket'), [
-            ('managed', tr('Let AutoMQ Console create and manage the Kafka data bucket')),
+            ('managed', tr('Let AutoMQ Console create and manage the Kafka data bucket (recommended)')),
             ('existing', existing),
         ])
         if mode == 'managed':
@@ -1259,17 +1369,16 @@ class AWSWizard(Wizard):
         self.state['data_bucket'] = values['name']
 
     def discover_data_bucket(self):
-        from resources import bucket_command
+        from resources import bucket_command, s3_bucket_choices
 
         ops_bucket = self.state['home']['opsBucket']['bucketName']
         row = self.ui.choose(tr('Data Bucket'),
-            lambda: [bucket for bucket in read_aws_list(self.aws, 's3api', 'list-buckets', 'Buckets',
-                                                       required={'Name': str}) if bucket['Name'] != ops_bucket],
+            lambda: s3_bucket_choices(self.aws, excluded=(ops_bucket,)),
             lambda x: f'{x["Name"]} | arn:aws:s3:::{x["Name"]}', lambda x: x['Name'],
             prepare=lambda: bucket_command(self.directory, self.state),
             prepare_label=tr('c. Create a Kafka data bucket'))
         name = row['Name']
-        with operation(self.ui.show,tr('Checking Bucket Region and lifecycle')):
+        with operation(self.ui.show,tr('Checking Bucket Region and lifecycle'), stage='s3.bucket_checks'):
             region = self.aws.read('s3api','get-bucket-location','--bucket',name).get('LocationConstraint') or 'us-east-1'
             if region == 'EU': region = 'eu-west-1'
             if region != self.aws.region:
@@ -1298,7 +1407,10 @@ class AWSWizard(Wizard):
         for port,cidr,purpose in rules: self.ui.show(tr('TCP {0} | {1} | {2}', port, cidr, purpose))
         existing = (tr('Enter existing security group IDs') if self.manual_enabled('network')
                     else tr('Select or create security groups in this VPC'))
-        mode = self.option(tr('Security group preparation'), [('managed', tr('Let AutoMQ Console create and manage the security group')), ('existing', existing)])
+        mode = self.option(tr('Security group preparation'), [
+            ('managed', tr('Let AutoMQ Console create the security group at deployment (recommended)')),
+            ('existing', existing),
+        ])
         if mode == 'managed':
             self.confirm_deferred_permissions(tr('AutoMQ Console will create a security group with the rules shown above when it deploys Kafka.'))
             return []
@@ -1351,11 +1463,9 @@ class AWSWizard(Wizard):
                                 ', '.join(mismatched), self.state['vpc']['VpcId']))
         combined={'VpcId':self.state['vpc']['VpcId'],'IpPermissions':[r for g in groups for r in g.get('IpPermissions',[])],
                   'IpPermissionsEgress':[r for g in groups for r in g.get('IpPermissionsEgress',[])]}
-        with operation(self.ui.show,tr('Checking selected security-group rules')):
+        with operation(self.ui.show,tr('Checking selected security-group rules'), stage='network.security_group_rules'):
             validate_sg(combined,self.state['vpc']['VpcId'],rules)
-        self.ui.section(tr('Rules on the selected security groups'))
-        self.ui.confirm(tr('The selected groups cover the required inbound rules. Verify client and workload connectivity from their actual networks.'),
-                        details=lambda: self.ui.show(json.dumps(combined, indent=2)))
+        self.ui.explain(tr('The selected security groups allow the required inbound traffic. Test connectivity from the client and workload networks after deployment.'))
         return groups
 
     def cluster_sg(self):
@@ -1368,7 +1478,10 @@ class AWSWizard(Wizard):
 
     def fs_sg(self):
         groups = self.security_group(True)
-        if groups: self.state['filesystem']['securityGroups'] = [x['GroupId'] for x in groups]
+        if groups:
+            self.state['filesystem']['securityGroups'] = [x['GroupId'] for x in groups]
+        else:
+            self.state['filesystem'].pop('securityGroups', None)
 
     def console_subnet(self):
         vpc = self.state['vpc']['VpcId']
@@ -1420,10 +1533,12 @@ class AWSWizard(Wizard):
     def console_sg(self):
         previous = self.state.get('console_security_group', {})
         while True:
+            reuse = (tr('Enter an existing Console security group ID') if self.manual_enabled('network')
+                     else tr('Use an existing Console security group'))
             choice = self.option(tr('How will you prepare the Console security group?'), [
-                ('existing', 'Use an existing Console security group'),
-                ('create', 'Let the wizard create the Console security group at installation'),
-            ], 'create' if previous.get('CreateAtInstall') else 'existing')
+                ('existing', reuse),
+                ('create', 'Let the wizard create a dedicated Console security group at installation (recommended)'),
+            ], 'existing' if previous.get('GroupId') else 'create')
             if choice == 'create':
                 vpc, source = self.state['vpc']['VpcId'], self.state['console_source']
                 name = previous.get('GroupName') if previous.get('CreateAtInstall') else self.new_console_group_name()
@@ -1521,9 +1636,10 @@ class AWSWizard(Wizard):
                     tr('In Images, find your ImageId. Check State is available and Architecture is x86_64. Verify from the image Name that it is Amazon Linux 2023 and match RootDeviceName to your input.')),
                 VerificationCommand(
                     aws_command(region, 'ec2', 'describe-instance-type-offerings', '--location-type', 'availability-zone',
-                                '--filters', f'Name=location,Values={zone}', 'Name=instance-type,Values=t3.large',
+                                '--filters', f'Name=location,Values={zone}', f'Name=instance-type,Values={CONSOLE_EC2_INSTANCE_TYPE}',
                                 '--output', 'json'),
-                    tr('InstanceTypeOfferings must contain t3.large with Location {0}. If empty, return to the Console subnet step and select a subnet in a zone that offers t3.large.', zone)),
+                    tr('InstanceTypeOfferings must contain {0} with Location {1}. If empty, return to the Console subnet step and select a subnet in a zone that offers {0}.',
+                       CONSOLE_EC2_INSTANCE_TYPE, zone)),
             ]
 
         values = self.manual_fields(tr('Console SSH key pair'), fields, checks, commands, source=source,
@@ -1601,7 +1717,7 @@ class AWSWizard(Wizard):
         previous = self.state.get('console_efs', {})
         mode = self.option(tr('Where should Console store its data?'), [
             ('ebs', 'Use the default EBS data volume'),
-            ('create', 'Create an EFS file system for Console at deployment'),
+            ('create', 'Let the wizard create dedicated Console EFS and a mount target security group at deployment'),
             ('existing', 'Use an existing EFS file system and Access Point'),
         ], previous.get('source', 'ebs'))
         if mode == 'ebs':
@@ -1626,7 +1742,7 @@ class AWSWizard(Wizard):
             elif not self.manual_enabled('eks'):
                 from eks_console import check_efs_driver
 
-                with operation(self.ui.show, tr('Checking the EFS CSI driver')):
+                with operation(self.ui.show, tr('Checking the EFS CSI driver'), stage='eks.efs_driver'):
                     check_efs_driver(plan['region'], self.state['console_eks'])
         else:
             self.ui.explain(tr('The EC2 Console will mount this EFS file system at /data. Keep the original data and recovery records if the Console instance needs replacing.'))
@@ -1670,14 +1786,23 @@ class AWSWizard(Wizard):
                 if evidence.get('clusterArn') != cluster['arn']:
                     raise SetupError(tr('Collect current EKS results for the selected Console cluster before choosing its node security group.'))
                 nodes = evidence.get('nodes', {}).get('items', [])
-            with operation(self.ui.show, tr('Checking security groups attached to eligible Console nodes')):
+            with operation(self.ui.show, tr('Checking security groups attached to eligible Console nodes'), stage='eks.console_node_security_groups'):
                 return console_node_security_groups(self.state['home']['region'], cluster,
                                                     self.state['console_eks_subnets'], self.aws.read, nodes=nodes)
 
-        current = previous.get('securityGroup') or cluster.get('resourcesVpcConfig', {}).get('clusterSecurityGroupId')
-        selected = self.ui.choose(tr('EKS node security group for Console EFS'), fetch,
-            lambda group: f'{group.get("GroupName") or name_of(group)} | {group["GroupId"]}', lambda group: group['GroupId'],
-            current={'GroupId': current} if current else None, default_first=True)
+        def candidates():
+            groups = fetch()
+            if len(groups) > 1:
+                self.ui.explain(tr('Several security groups match. Choose the group dedicated to your Console nodes if one is available.'))
+            return [dict(group, recommended=len(groups) == 1) for group in groups]
+
+        def label(group):
+            value = f'{group["GroupName"]} | {group["GroupId"]}'
+            return tr('{0} (recommended)', value) if group['recommended'] else value
+
+        current = previous.get('securityGroup')
+        selected = self.ui.choose(tr('EKS node security group for Console EFS'), candidates, label,
+            lambda group: group['GroupId'], current={'GroupId': current} if current else None)
         if selected['GroupId'] not in {group['GroupId'] for group in fetch()}:
             raise SetupError(tr('The selected security group no longer covers the eligible Console nodes. Refresh and select a verified group.'))
         return selected['GroupId']
@@ -1753,7 +1878,7 @@ class AWSWizard(Wizard):
             address = public_ip(previous['sourceCidr'])
         else:
             try:
-                with operation(self.ui.show, tr('Detecting this machine’s public IPv4 address')):
+                with operation(self.ui.show, tr('Detecting this machine’s public IPv4 address'), stage='network.public_source_ip'):
                     address = str(current_public_ipv4())
             except PreparationError:
                 self.ui.explain(tr('The wizard could not detect this machine’s public IPv4 address.'))
@@ -1852,8 +1977,9 @@ class AWSWizard(Wizard):
         self.manual_fields(tr('Console EC2 instance type in the public subnet'), [], [], lambda _: [
             VerificationCommand(
                 aws_command(self.aws.region, 'ec2', 'describe-instance-type-offerings', '--location-type', 'availability-zone',
-                            '--filters', f'Name=location,Values={zone}', 'Name=instance-type,Values=t3.large', '--output', 'json'),
-                tr('InstanceTypeOfferings must contain t3.large with Location {0}. If empty, choose another public subnet in a zone that offers t3.large.', zone)),
+                            '--filters', f'Name=location,Values={zone}', f'Name=instance-type,Values={CONSOLE_EC2_INSTANCE_TYPE}', '--output', 'json'),
+                tr('InstanceTypeOfferings must contain {0} with Location {1}. If empty, choose another public subnet in a zone that offers {0}.',
+                   CONSOLE_EC2_INSTANCE_TYPE, zone)),
         ])
 
     def discover_console_ingress(self, previous):
@@ -1952,6 +2078,7 @@ class AWSWizard(Wizard):
 
         region, account = self.state['home']['region'], self.state['account']
         vpc = self.state['vpc']['VpcId']
+        software = self.state.get('console_mode') == 'software'
         prefix = f'arn:aws:eks:{region}:{account}:cluster/'
 
         def cluster_arn(raw):
@@ -1984,10 +2111,12 @@ class AWSWizard(Wizard):
                     aws_command(region, 'eks', 'describe-cluster', '--name', cluster['name'],
                                 '--query', 'cluster.{Arn:arn,Status:status,Vpc:resourcesVpcConfig.vpcId,Authentication:accessConfig.authenticationMode,Version:version,Endpoint:endpoint,PublicAccess:resourcesVpcConfig.endpointPublicAccess,PrivateAccess:resourcesVpcConfig.endpointPrivateAccess,PublicCidrs:resourcesVpcConfig.publicAccessCidrs}',
                                 '--output', 'json'),
-                    tr('Match Arn to the ARN you entered. Vpc must be {0}, Status must be ACTIVE, and Authentication must be API or API_AND_CONFIG_MAP. Use Version to check AutoMQ compatibility. If Authentication shows CONFIG_MAP, ask the EKS administrator for a cluster with access entries enabled.', vpc)),
+                    tr('Match the ARN and confirm that the cluster is ACTIVE in VPC {0}. Check that your Kafka release supports this Kubernetes version.', vpc)
+                    if software else tr('Match Arn to the ARN you entered. Vpc must be {0}, Status must be ACTIVE, and Authentication must be API or API_AND_CONFIG_MAP. Use Version to check AutoMQ compatibility. If Authentication shows CONFIG_MAP, ask the EKS administrator for a cluster with access entries enabled.', vpc)),
                 VerificationCommand(
                     eks_probe_command(region, cluster),
-                    tr('Run this on the machine that will collect EKS results and deploy Console. It must return Kubernetes version JSON containing gitVersion. A timeout means that machine cannot reach the Kubernetes API. An authentication or permission error needs the EKS administrator to check the AWS identity and cluster access. The temporary kubeconfig leaves your default context intact.')),
+                    tr('Run this on the machine that will deploy Kafka. The temporary kubeconfig must return Kubernetes version information.')
+                    if software else tr('Run this on the machine that will collect EKS results or deploy AutoMQ. It must return Kubernetes version JSON containing gitVersion. A timeout means that machine cannot reach the Kubernetes API. An authentication or permission error needs the EKS administrator to check the AWS identity and cluster access. The temporary kubeconfig leaves your default context intact.')),
                 VerificationCommand(
                     read_access,
                     tr('After kubeconfig setup, all five permission checks must return yes. They cover read access to nodes, kube-system DaemonSets and Deployments, CSI drivers, and Pods across all namespaces for Console capacity checks. If a check returns no, ask the EKS administrator to grant that access or collect EKS results from an authorized machine.')
@@ -1998,8 +2127,10 @@ class AWSWizard(Wizard):
         values = self.manual_fields(tr('Existing EKS cluster'), [
             ('arn', tr('EKS cluster ARN'), self.state.get('eks', {}).get('arn'), cluster_arn),
         ], [
-            tr('In the cluster details, check that it is Active. Under Networking, check the VPC. Under Access → Access entries, check Authentication mode. AutoMQ Console needs EKS access entries to manage Kafka.'),
-            tr('Check that your AutoMQ release supports the Kubernetes version. Ask your network administrator to confirm that the Console workload can reach the Kubernetes API on TCP 443.'),
+            *([] if software else [
+                tr('In the cluster details, check that it is Active. Under Networking, check the VPC. Under Access → Access entries, check Authentication mode. AutoMQ Console needs EKS access entries to manage Kafka.'),
+                tr('Check that your AutoMQ release supports the Kubernetes version. Ask your network administrator to confirm that the Console workload can reach the Kubernetes API on TCP 443.'),
+            ]),
             tr('Confirm Kubernetes API access from the actual execution machine before continuing. For a public endpoint, its public access CIDRs must include the machine’s actual outbound IP, including its proxy exit if a proxy is used. Ask the EKS administrator to allow the required /32 address. For a private endpoint, use a machine with VPC, VPN or other private network access.'),
             tr('Confirm that the execution identity can authenticate to this EKS cluster and read nodes, kube-system DaemonSets and Deployments, and CSI drivers. The commands below verify connectivity and permissions before you confirm this resource.'),
             *([tr('Confirm that the execution identity can also list Pods across all namespaces to check capacity for the new Console.')]
@@ -2013,6 +2144,7 @@ class AWSWizard(Wizard):
         from eks import cluster_blocker, format_vpc, validate_cluster
 
         vpc = self.state['vpc']['VpcId']
+        require_access_entry = self.state.get('console_mode') != 'software'
         region = self.aws.region
         vpc_names = dict(self.state.get('vpc_names', {}))
         vpc_names.setdefault(vpc, name_of(self.state['vpc']))
@@ -2051,8 +2183,9 @@ class AWSWizard(Wizard):
                 tr('This step requires an EKS cluster that meets all of these conditions.'),
                 '• ' + tr('It belongs to the deployment AWS account, Region {0}, and VPC {1}.', region, current_vpc),
                 '• ' + tr('Its status is ACTIVE.'),
-                '• ' + tr('Its authentication mode is API or API_AND_CONFIG_MAP so AutoMQ Console can use EKS access entries.'),
             ))
+            if require_access_entry:
+                reasons.append('• ' + tr('Its authentication mode is API or API_AND_CONFIG_MAP so AutoMQ Console can use EKS access entries.'))
             for reason, message in (
                 ('waiting', '{0} clusters in this VPC are being created or updated. Recheck when they are ACTIVE.'),
                 ('inactive', '{0} clusters in this VPC are in another non-ACTIVE state. Ask your EKS administrator to check their status or prepare an ACTIVE cluster.'),
@@ -2090,7 +2223,7 @@ class AWSWizard(Wizard):
 
             eligible, blockers, alternatives = [], Counter(), Counter()
             unreadable, examples = Counter(), {}
-            with operation(self.ui.show, tr('Checking the VPC, status and authentication of {0} EKS clusters', len(names))):
+            with operation(self.ui.show, tr('Checking the VPC, status and authentication of {0} EKS clusters', len(names)), stage='eks.cluster_inventory'):
                 for name in names:
                     try:
                         cluster = describe(name, inventory)
@@ -2099,12 +2232,12 @@ class AWSWizard(Wizard):
                         unreadable[reason] += 1
                         examples.setdefault(reason, error)
                         continue
-                    blocker = cluster_blocker(cluster, vpc)
+                    blocker = cluster_blocker(cluster, vpc, require_access_entry=require_access_entry)
                     if blocker is None:
                         eligible.append(cluster)
                     elif blocker == 'other_vpc':
                         target = cluster['resourcesVpcConfig']['vpcId']
-                        if cluster_blocker(cluster, target) is None:
+                        if cluster_blocker(cluster, target, require_access_entry=require_access_entry) is None:
                             alternatives[target] += 1
                     else:
                         blockers[blocker] += 1
@@ -2122,7 +2255,7 @@ class AWSWizard(Wizard):
                 raise Back(target='context')
             try:
                 cluster = describe(selected['name'], self.aws)
-                validate_cluster(cluster, vpc, region, vpc_names)
+                validate_cluster(cluster, vpc, region, vpc_names, require_access_entry=require_access_entry)
             except SetupError as error:
                 self.ui.show_error(tr('Could not confirm the selected EKS cluster {0}', selected['name']), error,
                                    recovery=error.details, expand=False)
@@ -2137,7 +2270,8 @@ class AWSWizard(Wizard):
             if self.manual_enabled('eks') or self.precheck_eks_access(cluster):
                 break
         self.state['eks'] = cluster
-        self.state.update(namespace='automq', service_account='automq-sa')
+        namespace = self.state['name'] if self.state.get('console_mode') == 'software' else 'automq'
+        self.state.update(namespace=namespace, service_account='automq-sa')
 
     def precheck_eks_access(self, cluster, *, allow_handoff=True):
         import tempfile
@@ -2148,7 +2282,7 @@ class AWSWizard(Wizard):
         region = self.state['home']['region']
         while True:
             try:
-                with operation(self.ui.show, tr('Checking Kubernetes API access and read permissions for {0}', cluster['name'])):
+                with operation(self.ui.show, tr('Checking Kubernetes API access and read permissions for {0}', cluster['name']), stage='eks.api_and_read_permissions'):
                     with tempfile.TemporaryDirectory(prefix='automq-eks-selection-') as temp:
                         config = Path(temp) / 'kubeconfig'
                         route = verify_eks_api(region, cluster, kubeconfig_path=config)
@@ -2224,18 +2358,38 @@ class AWSWizard(Wizard):
                 return False
 
     def workload_namespace(self):
-        if self.manual_enabled('eks'):
+        from eks import kubectl, update_kubeconfig
+
+        if self.manual_enabled('eks') and self.state.get('eks'):
+            cluster = self.state['eks']
+            region = self.state['home']['region']
             self.show_input_source((
                 tr('Use automq for a new Kafka workload, or enter the namespace assigned by your EKS administrator. To reuse an existing namespace, run the lookup against the selected cluster and copy its NAME.'),
-            ), 'kubectl get namespaces')
+            ), update_kubeconfig(region, cluster) + ' && ' + kubectl(cluster, 'get', 'namespaces'))
         self.workload_name('namespace', tr('AutoMQ Kubernetes namespace'), 'automq')
 
     def workload_serviceaccount(self):
-        if self.manual_enabled('eks'):
-            self.show_input_source((
-                tr('Use automq-sa for a new Kafka workload, or enter the service account assigned by your EKS administrator. To reuse one, run the lookup against the selected cluster and copy its NAME.'),
-            ), shlex.join(['kubectl', 'get', 'serviceaccounts', '-n', self.state['namespace']]))
-        self.workload_name('service_account', tr('AutoMQ Kubernetes ServiceAccount'), 'automq-sa')
+        from eks import SERVICE_ACCOUNT_YAML
+
+        namespace, cluster = self.state['namespace'], self.state['eks']
+        self.ui.explain(tr('EKS cluster {0} · namespace {1}', cluster['name'], namespace))
+        direct = self.state.get('console_mode') == 'software'
+        managed_by_user = direct and self.choose_software_service_account_source() == 'existing'
+        if not direct:
+            self.ui.explain(tr('The prepare-deployment.sh script creates the namespace and service account if needed and connects the account to the role Kafka uses to access AWS. You can give the folder to your EKS administrator.'))
+        if managed_by_user:
+            self.ui.explain(tr('Enter the name of your existing Kafka service account or choose a name for the new one.'))
+        self.workload_name('service_account', tr('Kafka service account name'), 'automq-sa')
+        if managed_by_user:
+            root = bundle_root(self.directory)
+            self.ui.section(tr('Selected service account {0} in namespace {1}', self.state['service_account'], namespace))
+            self.ui.explain(tr('Next, select the role Kafka uses to access AWS. When you confirm the deployment plan, the wizard will generate these files and show their paths again.'))
+            self.ui.show(tr('Service account configuration: {0}', root / SERVICE_ACCOUNT_YAML))
+            self.ui.show(tr('Instructions to create the account and connect its AWS role: {0}', root / 'README.md'))
+            self.ui.explain(tr('The configuration file will contain your selected values. Give the whole deployment folder to your administrator so they can run the command in the README.'))
+        elif not direct:
+            self.ui.show(tr('Service account configuration after confirming the deployment plan: {0}',
+                             self.directory / 'deployment-preparation' / 'cluster-role' / SERVICE_ACCOUNT_YAML))
 
     def workload_name(self, key, title, example):
         default = self.state.get(key, example)
@@ -2267,7 +2421,7 @@ class AWSWizard(Wizard):
             checks = [tr('Verify that {0} can supply {1} nodes of type {2} across the selected Kafka subnets and availability zones.',
                          values['name'], count, values['instance_type'])]
             if mode == 'managed':
-                checks.append(tr('In the EKS cluster, open Compute → Node groups and select the node group. Check its status, subnets, instance type and maximum size. If it has taints, provide the matching tolerations in the scheduling step.'))
+                checks.append(tr('In the EKS cluster, open Compute → Node groups and select the node group. Check its status, subnets, instance type and maximum size. Keep the node group query results so the wizard can read its taints in the Kafka placement step.'))
             else:
                 checks.append(tr('Ask the EKS administrator to confirm that this NodePool can launch enough nodes of the selected instance type in the Kafka subnets. If capacity is insufficient, choose another NodePool or review the Kafka sizing.'))
                 checks.extend((evidence_collection_requirements(cluster['name']),
@@ -2339,6 +2493,8 @@ class AWSWizard(Wizard):
 
     def discover_eks_capacity(self, mode):
         from eks import nodegroup_command
+
+        self.ui.explain(self.instance_catalog_hint())
         if mode == 'karpenter':
             self.state['capacity_mode'] = mode
             self.state.pop('nodegroup', None)
@@ -2346,7 +2502,7 @@ class AWSWizard(Wizard):
             return
 
         def prepare_nodegroup():
-            plans = self.compute_options(self.offered_instance_types())
+            plans = self.capacity_plans(self.available_instance_types_for_wal())
             chosen, count = self.select_compute(tr('Instance type for the new node group'), plans, always_choose=True)
             return nodegroup_command(self.directory, dict(self.state, instance_type=chosen['type'],
                                                         instance_spec=chosen, node_count=count))
@@ -2371,20 +2527,13 @@ class AWSWizard(Wizard):
                 or not isinstance(subnets, list) or any(not isinstance(subnet, str) for subnet in subnets)
                 or not isinstance(size, dict) or not all(type(size.get(key)) is int for key in ('maxSize', 'desiredSize'))
                 or not 0 <= size['desiredSize'] <= size['maxSize']
-                or not isinstance(taints, list) or any(not isinstance(taint, dict)
-                    or not isinstance(taint.get('key'), str) or not isinstance(taint.get('value', ''), str)
-                    or not isinstance(taint.get('effect'), str) or taint['effect'] not in EKS_TAINT_EFFECTS
-                    for taint in taints)):
+                or not valid_managed_nodegroup_taints(taints)):
             raise SetupError(tr('AWS did not return a usable configuration for node group {0} in {1}. Verify the group with the read-only command, then select it again or choose another group.', name, eks),
                              details=(aws_command(self.aws.region, 'eks', 'describe-nodegroup', *args),))
         missing = {subnet['SubnetId'] for subnet in self.state['subnets']} - set(subnets)
         if missing:
             raise SetupError(tr('Node group {0} does not include the selected Kafka subnets {1}. Choose a group that spans those subnets or return to Kafka node subnets.',
                                 name, ', '.join(sorted(missing))))
-        if self.state.get('sizing_mode') != 'plan' and size['maxSize'] < self.state['node_count']:
-            raise SetupError(tr('Node group {0} can scale to {1} workers, and the deployment requires {2}. Choose a larger group or have the EKS administrator adjust its maximum, then select it again.',
-                                name, size['maxSize'], self.state['node_count']) + ' ' + self.instance_catalog_hint())
-
         types = group.get('instanceTypes') or []
         template = group.get('launchTemplate')
         if not types and isinstance(template, dict) and template.get('id'):
@@ -2400,17 +2549,51 @@ class AWSWizard(Wizard):
         if not candidates:
             raise SetupError(tr('AutoMQ supports none of the instance types in node group {0} ({1}). Select another node group.', name, ', '.join(types))
                              + ' ' + self.instance_catalog_hint(catalog))
-        plans = self.compute_options(candidates, max_nodes=size['maxSize'])
-        if not plans:
-            raise SetupError(tr('The workload does not fit the instance types in node group {0} within its {1}-worker maximum. Select a different group or review the workload estimate.',
-                                name, size['maxSize']) + ' ' + self.instance_catalog_hint(catalog))
-        chosen, count = self.select_compute(tr('Supported instance types in this node group'), plans)
+        candidates = self.check_wal_instance_types(candidates, tr('EKS managed node group {0}', name), catalog)
+        plans = self.capacity_plans(candidates)
+        fitting = [(item, count) for item, count in plans if count <= size['maxSize']]
+        if not fitting:
+            item, count = min(plans, key=lambda plan: plan[1])
+            raise SetupError(
+                tr('Node group {0} supports the selected WAL, but can scale to at most {1} workers. The smallest plan needs {2} workers of type {3}.',
+                   name, size['maxSize'], count, item['type']),
+                recovery=(tr('Choose a larger node group or ask the EKS administrator to raise its maximum size.'),),
+            )
+        chosen, count = self.select_compute(tr('Supported instance types in this node group'), fitting)
         selection = dict(capacity_mode=mode, nodegroup=group, instance_type=chosen['type'], instance_spec=chosen,
                          node_count=count)
         settings = self.managed_kafka_placement({**self.state, **selection, 'schedule': '{}'})
         self.check_current_managed_kafka_capacity(settings)
         self.ui.explain(tr('Kafka capacity · {0} × {1} · {2} availability zones', count, chosen['type'], len(settings['networks'])))
         self.state.update(selection)
+
+    def karpenter_compute_options(self, pool, evidence):
+        from eks import karpenter_cpu_limit, karpenter_instance_types
+
+        name = pool['metadata']['name']
+        catalog = self.instance_catalog()
+        candidates, unchecked, capacity_types = karpenter_instance_types(pool, evidence, self.state, catalog)
+        if not candidates:
+            raise SetupError(tr('NodePool {0} does not allow any instance type in the wizard catalog.', name),
+                             recovery=(self.instance_catalog_hint(catalog),))
+        eligible = self.check_wal_instance_types(candidates, tr('Karpenter NodePool {0}', name), catalog)
+        offered = {item['type'] for item in self.offered_instance_types()}
+        available = [item for item in eligible if item['type'] in offered]
+        if not available:
+            raise SetupError(tr('AWS does not list any of the compatible instance types for NodePool {0} in every selected availability zone. Compatible types: {1}.',
+                                name, ', '.join(item['type'] for item in eligible)),
+                             recovery=(tr('Choose another NodePool or go back and change the Kafka availability zones.'),))
+        plans = self.capacity_plans(available)
+        limit = karpenter_cpu_limit(pool)
+        fitting = [(item, count) for item, count in plans if item['cpu'] * count <= limit]
+        if not fitting:
+            item, count = min(plans, key=lambda plan: plan[0]['cpu'] * plan[1])
+            raise SetupError(
+                tr('NodePool {0} allows compatible instance types, but its CPU limit is {1} vCPU. The smallest plan needs {2} × {3} at {4} vCPU each ({5} vCPU total).',
+                   name, f'{limit:g}', count, item['type'], item['cpu'], count * item['cpu']),
+                recovery=(tr('Choose another NodePool or ask the EKS administrator to raise the NodePool CPU limit.'),),
+            )
+        return fitting, unchecked, capacity_types
 
     def check_current_managed_kafka_capacity(self, settings):
         from deployment_preparation import PreparationError
@@ -2420,7 +2603,7 @@ class AWSWizard(Wizard):
         region, group, instance_type = self.aws.region, settings['nodeGroup'], settings['instanceType']
         selector = kafka_node_selector(group, instance_type)
         try:
-            with operation(self.ui.show, tr('Checking Ready nodes in the selected Kafka availability zones')):
+            with operation(self.ui.show, tr('Checking Ready nodes in the selected Kafka availability zones'), stage='eks.ready_nodes'):
                 evidence = read_eks_nodes(region, cluster, selector)
         except PreparationError:
             evidence = None
@@ -2430,89 +2613,126 @@ class AWSWizard(Wizard):
         self.ui.show(kafka_node_inventory_command(region, cluster, group, instance_type))
 
     def eks_schedule(self):
-        from eks import scheduling
+        from eks import kafka_scheduling_artifact
+
+        self.configure_eks_schedule()
+        direct_helm = self.state.get('console_mode') == 'software'
+        artifact = kafka_scheduling_artifact(self.state, helm=direct_helm)
+        if direct_helm:
+            self.complete_software_efs_source_group()
+        choices = [('continue', tr('Continue with the generated configuration')),
+                   ('view', tr('View Kafka scheduling YAML'))]
+        self.ui.show_planned_file(artifact.path(self.directory))
+        while True:
+            choice, _ = self.ui.choose(tr('Kafka Pod placement'), lambda: choices, lambda row: row[1],
+                                       lambda row: row[0], current=choices[0], refresh=False)
+            if choice == 'continue':
+                return
+            self.ui.section(tr('Kafka scheduling YAML'))
+            self.ui.show(artifact.contents.rstrip())
+
+    def configure_eks_schedule(self):
+        from eks import (check_scheduling_selection, default_karpenter_scheduling, nodepool_read_command,
+                         pod_scheduling, scheduling, scheduling_snapshot_message)
+
+        evidence = self.state.get('automq-eks_evidence')
         if self.state['capacity_mode'] == 'karpenter':
             pool = self.state['karpenter_nodepool']
-            mode = self.option(tr('Scheduling'), [
-                ('default', tr('Use default scheduling for the selected NodePool (recommended)')),
-                ('file', tr('Import Kafka scheduling settings from YAML or JSON')),
-            ])
-            if mode == 'default':
-                evidence = self.state.get('automq-eks_evidence')
-                if self.manual_enabled('eks') and evidence is None:
-                    self.ui.confirm(tr('Confirm that Kafka Pods need no additional affinity or tolerations for NodePool {0}. Go back and choose a scheduling file if the NodePool needs them.', pool))
-                    normalized = scheduling('{}', nodepool=pool)
+            if self.manual_enabled('eks') and evidence is None:
+                command = nodepool_read_command(self.state['home']['region'], self.state['eks'], pool)
+                source = self.scheduling_taint_source()
+                if source == 'results':
+                    evidence = self.import_eks_scheduling_evidence()
                 else:
-                    from eks import check_scheduling_selection, default_karpenter_scheduling
-
-                    if not evidence or evidence.get('clusterArn') != self.state['eks']['arn']:
-                        raise SetupError(tr('Default NodePool scheduling needs current EKS results for the selected cluster. Return to EKS checks for Kafka and collect or import the results.'))
-                    normalized = default_karpenter_scheduling(pool, evidence)
-                    check_scheduling_selection(json.loads(normalized), self.state, evidence)
-                self.ui.explain(tr('Kafka Pods will use NodePool {0}. Matching tolerations are included for its regular taints.', pool))
-                self.state['schedule'] = normalized
-                return
-            self.ui.explain(tr('Enter the path to the scheduling file for NodePool {0}. The guide pins Kafka to this NodePool.', pool))
-            if self.manual_enabled('eks'):
-                self.show_input_source((tr('Get the scheduling YAML or JSON from your EKS administrator. The file can contain affinity and tolerations for Kafka Pods.'),), None)
-            self.custom_eks_schedule(nodepool=pool)
-            return
-        mode=self.option(tr('Scheduling'),[('default',tr('Schedule Kafka on the selected EKS managed node group')),('file',tr('Import Kafka scheduling settings from YAML or JSON'))])
-        if mode=='file':
-            if self.manual_enabled('eks'):
-                self.show_input_source((tr('Get the scheduling YAML or JSON from your EKS administrator. The file can contain affinity and tolerations for Kafka Pods.'),), None)
-            self.custom_eks_schedule()
+                    self.manual_fields(tr('Scheduling checks for NodePool {0}', pool), (), (), [VerificationCommand(
+                        command,
+                        tr('Run the command on a machine with EKS read access. Confirm spec.template.spec.taints and spec.template.spec.startupTaints are empty. If either contains a rule, return and use the administrator’s check results.'),
+                    )])
+            if evidence is None and self.manual_enabled('eks'):
+                normalized = scheduling('{}', nodepool=pool)
+            else:
+                if not evidence or evidence.get('clusterArn') != self.state['eks']['arn']:
+                    raise SetupError(tr('Default NodePool scheduling needs current EKS results for the selected cluster. Return to EKS checks for Kafka and collect or import the results.'))
+                normalized = default_karpenter_scheduling(pool, evidence)
+            self.ui.explain(tr('Kafka Pods will use NodePool {0}.', pool))
         else:
-            group=self.state['nodegroup']
-            if self.manual_enabled('eks'):
-                name = group['nodegroupName']
-                self.ui.explain(tr('Check Taints under Amazon EKS → Compute → {0}. If the node group has a NoSchedule or NoExecute taint, go back and load a scheduling file with the matching toleration.', name))
-                self.ui.show(aws_command(self.state['home']['region'], 'eks', 'describe-nodegroup',
-                                         '--cluster-name', self.state['eks']['name'], '--nodegroup-name', name,
-                                         '--query', 'nodegroup.taints', '--output', 'json'))
-                self.ui.confirm(tr('I checked the node group and confirmed Kafka needs no additional tolerations.'))
-            tolerations=[{'key':x['key'],'value':x.get('value',''),'operator':'Equal','effect':EKS_TAINT_EFFECTS[x['effect']]} for x in group.get('taints',[])]
-            self.state['schedule']=scheduling(json.dumps({'affinity':{'nodeAffinity':{'requiredDuringSchedulingIgnoredDuringExecution':{'nodeSelectorTerms':[{'matchExpressions':[{'key':'eks.amazonaws.com/nodegroup','operator':'In','values':[group['nodegroupName']]}]}]}}},'tolerations':tolerations}))
-        if not self.manual_enabled('eks') and self.state.get('automq-eks_evidence'):
-            self.check_managed_kafka_placement(self.state['automq-eks_evidence'])
+            group = self.state['nodegroup']
+            name = group['nodegroupName']
+            if self.manual_enabled('eks') and 'taints' not in group and group.get('status') != 'ACTIVE':
+                group = self.read_nodegroup_for_scheduling(name)
+            taints = group.get('taints', [])
+            if not valid_managed_nodegroup_taints(taints):
+                raise SetupError(tr('Node group {0} results contain invalid taints. Run the read-only node group command again.', name))
+            tolerations = [{'key': taint['key'], 'value': taint.get('value', ''), 'operator': 'Equal',
+                            'effect': EKS_TAINT_EFFECTS[taint['effect']]} for taint in taints]
+            placement = {'key': 'eks.amazonaws.com/nodegroup', 'operator': 'In', 'values': [name]}
+            normalized = scheduling(json.dumps(pod_scheduling([placement], tolerations)))
+            self.ui.explain(tr('Kafka Pods will use managed node group {0}.', name))
 
-    def custom_eks_schedule(self, *, nodepool=None):
-        from eks import check_scheduling_selection, invalid_evidence_section, scheduling, scheduling_snapshot_message
-
-        _, raw = self.file(tr('Scheduling file path'))
-        normalized = scheduling(raw, nodepool=nodepool, instance_type=self.state.get('instance_type'))
         spec = json.loads(normalized)
-        evidence = self.state.get('automq-eks_evidence')
         allowed = check_scheduling_selection(spec, self.state, evidence)
-        if self.manual_enabled('eks') and evidence is None:
-            mode = self.option(tr('Check the file against EKS nodes'), [
-                ('config', tr('Continue with the local configuration check')),
-                ('import', tr('Import an existing EKS results file')),
-            ])
-            if mode == 'import':
-                from eks import evidence_collection_requirements, evidence_handoff
-
-                cluster = self.state['eks']
-                path = section_directory(self.directory, 'diagnostics') / 'collect-automq-eks-evidence.sh'
-                self.ui.explain(tr('Enter the path to a current automq-eks-evidence.json from EKS checks for Kafka. If someone ran that check for you, ask them for this file.'))
-                if path.is_file():
-                    self.ui.explain(tr('To collect new results, run the command below in another terminal.'))
-                    self.ui.explain(evidence_collection_requirements(cluster['name']))
-                    self.ui.show(shlex.join(['bash', str(path)]))
-                    self.ui.explain(evidence_handoff(path.name, 'automq-eks-evidence.json'))
-                _, snapshot = self.file(tr('EKS check results file path'))
-                try:
-                    evidence = json.loads(snapshot)
-                except ValueError:
-                    evidence = None
-                if (not isinstance(evidence, dict)
-                        or evidence.get('clusterArn') != self.state['eks']['arn']
-                        or invalid_evidence_section(evidence)):
-                    raise SetupError(tr('The scheduling check needs a valid EKS results file from {0}. Run the read-only collector for that cluster and import the new JSON.',
-                                        self.state['eks']['name']))
-                allowed = check_scheduling_selection(spec, self.state, evidence)
         self.ui.explain(scheduling_snapshot_message(spec, allowed, self.state, evidence))
         self.state['schedule'] = normalized
+        if self.state['capacity_mode'] == 'managed' and not self.manual_enabled('eks') and evidence:
+            self.check_managed_kafka_placement(evidence)
+
+    def scheduling_taint_source(self):
+        self.ui.explain(tr('The wizard needs the selected nodes’ taints, which are restrictions that can prevent Kafka from running on those nodes.'))
+        return self.option(tr('How will you check node taints?'), [
+            ('results', tr('Use the administrator’s check results')),
+            ('none', tr('Verify that the nodes have no taints')),
+        ])
+
+    def read_nodegroup_for_scheduling(self, name):
+        cluster = self.state['eks']
+        command = aws_command(self.state['home']['region'], 'eks', 'describe-nodegroup',
+                              '--cluster-name', cluster['name'], '--nodegroup-name', name)
+        if self.scheduling_taint_source() == 'results':
+            filename = 'automq-nodegroup.json'
+            self.ui.show_verification(VerificationCommand(
+                f'{command} --output json > {filename}',
+                tr('Run this command using an AWS identity with eks:DescribeNodegroup in the target account. Bring back {0} and enter its path. The wizard reads the taints configured on node group {1}.',
+                   filename, name),
+            ))
+            _, raw = self.file(tr('Node group results file path'))
+            try:
+                group = json.loads(raw)['nodegroup']
+            except (TypeError, ValueError, KeyError):
+                group = None
+            arn_prefix = cluster['arn'].replace(':cluster/', ':nodegroup/', 1) + f'/{name}/'
+            if (not isinstance(group, dict) or group.get('nodegroupName') != name
+                    or not str(group.get('nodegroupArn', '')).startswith(arn_prefix)):
+                raise SetupError(tr('The results file must describe node group {0} in EKS cluster {1}. Run the command again and select the returned file.',
+                                    name, cluster['name']))
+            return group
+        self.manual_fields(tr('Scheduling checks for managed node group {0}', name), (), (), [VerificationCommand(
+            command + ' --query nodegroup.taints --output json',
+            tr('The result must be empty. If it lists any taints, return and use the administrator’s check results.'),
+        )])
+        return {'nodegroupName': name, 'taints': []}
+
+    def import_eks_scheduling_evidence(self):
+        from eks import evidence_collection_requirements, evidence_command, evidence_handoff, invalid_evidence_section
+
+        cluster = self.state['eks']
+        diagnostics = section_directory(self.directory, 'diagnostics')
+        path = diagnostics / 'collect-automq-eks-evidence.sh'
+        if not path.is_file():
+            path = evidence_command(diagnostics, self.state, cluster, 'automq-eks')
+        self.ui.explain(evidence_collection_requirements(cluster['name']))
+        self.ui.show_verification(VerificationCommand(
+            shlex.join(['bash', str(path)]), evidence_handoff(path.name, 'automq-eks-evidence.json'),
+        ))
+        _, raw = self.file(tr('EKS check results file path'))
+        try:
+            evidence = json.loads(raw)
+        except ValueError:
+            evidence = None
+        if (not isinstance(evidence, dict) or evidence.get('clusterArn') != cluster['arn']
+                or invalid_evidence_section(evidence)):
+            raise SetupError(tr('The scheduling check needs a valid EKS results file from {0}. Run the read-only collector for that cluster and import the new JSON.',
+                                cluster['name']))
+        return evidence
 
     def lb_subnets(self):
         compute_subnets = self.state['subnets']
@@ -2544,7 +2764,8 @@ class AWSWizard(Wizard):
                              lambda: self.manual_eks_checks(cluster, purpose, console))
 
     def discover_eks_evidence(self, cluster, purpose, console):
-        from eks import check_evidence, component_commands, evidence_command, invalid_evidence_section, run_evidence_check
+        from eks import (check_evidence, component_commands, eks_component_options, evidence_command, evidence_collection_requirements,
+                         invalid_evidence_section, node_is_ready, nodepool_read_command, run_evidence_check)
         path = evidence_command(section_directory(self.directory, 'diagnostics'), self.state, cluster, purpose)
         output = path.with_name(f'{purpose}-evidence.json')
         options = [
@@ -2574,7 +2795,7 @@ class AWSWizard(Wizard):
                     current = options[1]
                     continue
                 try:
-                    with operation(self.ui.show, tr('Collecting read-only EKS results from {0}', cluster['name'])):
+                    with operation(self.ui.show, tr('Collecting read-only EKS results from {0}', cluster['name']), stage='eks.collect_evidence'):
                         raw = run_evidence_check(path, output, env=self._eks_access_env)
                 except SetupError as error:
                     self.ui.show_error(tr('EKS check failed for {0}', cluster['name']), error, recovery=(
@@ -2616,8 +2837,8 @@ class AWSWizard(Wizard):
                                    cluster['name'], invalid, output.name))
                 continue
             try:
-                with operation(self.ui.show, tr('Checking EKS component evidence')):
-                    result = check_evidence(data, cluster, self.state['wal'], console)
+                with operation(self.ui.show, tr('Checking EKS component evidence'), stage='eks.component_checks'):
+                    result = check_evidence(data, cluster, self.state['wal'], console, **eks_component_options(self.state))
             except SetupError as error:
                 self.ui.show_error(tr('EKS check failed for {0}', cluster['name']), error, recovery=(
                     tr('Give the failed check to the administrator of EKS cluster {0}. After they fix it, collect fresh EKS results.', cluster['name']),
@@ -2642,10 +2863,8 @@ class AWSWizard(Wizard):
                     current = options[0]
                     continue
             break
-        self.state[purpose+'_evidence'] = data
         component_commands(self.directory, self.state, cluster, data, purpose, console)
         if not console and self.state.get('capacity_mode') == 'karpenter':
-            from eks import karpenter_instance_types
             pools = data.get('nodepools', {}).get('items', [])
             if not pools:
                 capacity_step = tr('Kafka node subnets') if self.state.get('subnet_capacity_mode') else tr('EKS capacity for Kafka')
@@ -2654,27 +2873,51 @@ class AWSWizard(Wizard):
             pool = self.ui.choose(tr('Karpenter NodePool'), lambda: pools, lambda x: x['metadata']['name'],
                                   lambda x: x['metadata']['name'], refresh=False)
             name = pool['metadata']['name']
-            plans = self.compute_options(self.offered_instance_types())
-            node_counts = {item['type']: count for item, count in plans}
-            candidates, unchecked = karpenter_instance_types(pool, data, self.state, [item for item, _ in plans],
-                                                            node_counts=node_counts)
-            allowed = {candidate['type'] for candidate in candidates}
-            plans = [(item, count) for item, count in plans if item['type'] in allowed]
-            if not plans:
-                raise SetupError(tr('No supported instance type matches NodePool {0} and the current capacity plan. Select another NodePool or adjust its requirements.', name)
-                                 + ' ' + self.instance_catalog_hint())
+            plans, unchecked, capacity_types = self.karpenter_compute_options(pool, data)
             chosen, count = self.select_compute(tr('Instance types matching the checked NodePool requirements'), plans)
             self.ui.explain(tr('Kafka node instance type for NodePool {0}: {1}', name, chosen['type']))
             self.ui.explain(tr('Selected Kafka capacity: {0} nodes × {1}', count, chosen['type']))
+            if capacity_types:
+                labels = {'on-demand': tr('On-Demand'), 'spot': tr('Spot'), 'reserved': tr('Capacity reservation')}
+                self.ui.explain(tr('EC2 capacity types allowed by {0} · {1}', name,
+                                   ', '.join(labels[capacity] for capacity in capacity_types)))
+            zones = sorted({subnet['AvailabilityZone'] for subnet in self.state['subnets']})
+            nodes = data['nodes']['items']
+            if all('labels' in node['metadata'] for node in nodes):
+                ready = Counter()
+                for node in nodes:
+                    labels = node['metadata']['labels']
+                    if (labels.get('karpenter.sh/nodepool') == name
+                            and labels.get('node.kubernetes.io/instance-type') == chosen['type'] and node_is_ready(node)):
+                        ready[labels.get('topology.kubernetes.io/zone')] += 1
+                self.ui.explain(tr('Ready {0} nodes in {1} · {2}', chosen['type'], name,
+                                   ', '.join(f'{zone} {ready[zone]}' for zone in zones)))
             if unchecked:
-                self.ui.explain(tr('Verify these additional NodePool requirements: {0}', ', '.join(unchecked)))
-            self.ui.confirm(tr('Verify that Karpenter can provision enough Kafka capacity with the selected instance type and subnets.'))
+                self.ui.explain(tr('The wizard could not evaluate these requirements for {0} · {1}', name, ', '.join(unchecked)))
+                self.ui.explain(tr('Run this read-only command from a machine with EKS access. Ask the EKS administrator to check that the values under spec.template allow Kafka to run on the selected instance type in the selected availability zones.'))
+                self.ui.show(nodepool_read_command(self.state['home']['region'], cluster, name))
             self.state.update(karpenter_nodepool=name, instance_type=chosen['type'], instance_spec=chosen, node_count=count)
-        self.ui.explain(tr('Ready nodes in the results file: {0} · Storage drivers found: {1}',
+        self.ui.explain(tr('Ready nodes across the EKS cluster · {0}. Storage drivers found · {1}.',
                            result['readyNodes'], ', '.join(result['drivers'])))
+        if mode != 'local':
+            try:
+                collected_at = datetime.fromisoformat(data.get('collectedAt', ''))
+                collected_at = collected_at.astimezone(timezone.utc) if collected_at.tzinfo else None
+            except (ValueError, TypeError, OverflowError):
+                collected_at = None
+            if collected_at:
+                self.ui.explain(tr('Imported EKS results collected at {0}. Recheck if the cluster configuration has changed.',
+                                   collected_at.strftime('%Y-%m-%d %H:%M:%S UTC')))
+            else:
+                self.ui.explain(tr('The imported file has no valid collection time. Run the command again for current results and import the new file.'))
+                self.ui.explain(evidence_collection_requirements(cluster['name']))
+                self.ui.show(shlex.join(['bash', str(path.resolve())]))
         if not console:
-            self.ui.explain(tr('Console needs TCP 443 to the EKS API, TCP 9090 for Pod metrics, and TCP 9102 to the brokers. Kafka clients need access to their selected ports. The load balancer must be able to route to Pod IPs in the VPC.'))
-        self.ui.confirm(tr('Verify that the results are current, the selected EKS has enough capacity, and Pod networking, storage driver permissions and network access are ready.'))
+            if self.state.get('console_mode') == 'software':
+                self.ui.explain(tr('Test Kafka from the client network after deployment.'))
+            else:
+                self.ui.explain(tr('Console needs TCP 443 to the EKS API, TCP 9090 for Pod metrics, and TCP 9102 to the brokers. Kafka clients need access to their selected ports. The load balancer must be able to route to Pod IPs in the VPC.'))
+        self.state[purpose+'_evidence'] = data
         return result
 
     def managed_kafka_placement(self, state=None):
@@ -2713,21 +2956,18 @@ class AWSWizard(Wizard):
         return True
 
     def manual_eks_checks(self, cluster, purpose, console):
-        from eks import evidence_collection_requirements, evidence_command, evidence_handoff
+        from eks import eks_component_options, eks_components, evidence_collection_requirements, evidence_command, evidence_handoff
         from deployment_preparation import nodes_per_zone
 
         checks = []
-        driver_names = ['ebs.csi.aws.com']
-        deployment_names = ['ebs-csi-controller']
+        options = eks_component_options(self.state)
+        components = eks_components(self.state['wal'], console, **options)
         if console:
             checks.append(tr('Ask the EKS administrator to confirm that a Console Pod can provision and mount an EBS volume with the selected storage driver.'))
         else:
-            if self.state['wal'] == 'FSWAL':
-                driver_names.append('efs.csi.aws.com')
-                deployment_names.append('efs-csi-controller')
-            deployment_names.append('aws-load-balancer-controller')
             checks.extend([
-                tr('Confirm network access separately. Console needs TCP 443 to the EKS API, TCP 9090 for Pod metrics and TCP 9102 to brokers. Kafka clients need their selected ports, and the load balancer needs a route to Pod IPs.'),
+                tr('Confirm the deployment machine can access the Kubernetes API and Kafka clients can reach the selected listener.')
+                if options else tr('Confirm network access separately. Console needs TCP 443 to the EKS API, TCP 9090 for Pod metrics and TCP 9102 to brokers. Kafka clients need their selected ports, and the load balancer needs a route to Pod IPs.'),
             ])
             if self.state.get('capacity_mode') == 'karpenter' and not self.state.get('karpenter_nodepool'):
                 self.manual_eks_capacity('karpenter')
@@ -2753,10 +2993,11 @@ class AWSWizard(Wizard):
         self.manual_fields(label, (), checks, [VerificationCommand(
             shlex.join(['bash', path.name]),
             tr('Open {0} and match clusterArn to the selected cluster. In nodes.items, look for a worker with Ready set to True in status.conditions. In daemonsets.items, aws-node needs status.numberReady of at least 1 and at least status.desiredNumberScheduled. In drivers.items, look for {1}. In deployments.items, status.availableReplicas must be at least 1 for each of {2}.',
-               result_file, ', '.join(driver_names), ', '.join(deployment_names)),
+               result_file, ', '.join(components.drivers), ', '.join(components.deployments)),
         )])
         self.state.pop(purpose + '_evidence', None)
-        return {'userConfirmed': True}
+        confirmed = not self.state.get('manual_confirmations', {}).get(label, {}).get('pending', False)
+        return {'userConfirmed': confirmed}
 
     def eks_prerequisites(self):
         self.state['eks_checks']=self.collect_evidence(self.state['eks'],'automq-eks')
@@ -2820,7 +3061,7 @@ class AWSWizard(Wizard):
                     *manual_checks,
                 ], [VerificationCommand(command, manual_checks[0])])
                 return
-            with operation(self.ui.show, tr('Checking Console node capacity')):
+            with operation(self.ui.show, tr('Checking Console node capacity'), stage='eks.console_node_capacity'):
                 check_console_capacity(self.aws.region, cluster, subnets)
 
         self.state['console_eks_subnets'] = self.subnets(tr('Console EKS workload subnets'), require_nat=True,
@@ -3191,6 +3432,16 @@ class AWSWizard(Wizard):
         from core import export, export_preparation, identity_prerequisite_notes, new_api_credentials, request_body
         from console import generate_console
         from eks_console import generate_eks_console
+
+        catalog = self.instance_catalog()
+        selected = [item for item in catalog if item['type'] == self.state['instance_type']]
+        if selected and not self.instance_types_for_wal(selected):
+            raise SetupError(
+                tr('The saved Kafka instance type {0} cannot be used with {1}.',
+                   self.state['instance_type'], self.selected_wal_label()),
+                recovery=(self.instance_catalog_hint(catalog),
+                          tr('Go back to the Kafka instance type or EKS compute step and choose compatible resources.')),
+            )
         body=request_body(self.state)
         safe=json.loads(json.dumps(body))
         security=safe['features']['security']
@@ -3207,6 +3458,11 @@ class AWSWizard(Wizard):
         spec = body['spec']
         self.ui.section(tr('Deployment summary'))
         self.ui.explain(tr('Kafka cluster: {0} · AutoMQ {1}', body['name'], body['version']))
+        from model import CONSOLE_DATA_PLANE_VERSIONS, console_image_tag
+
+        image_tag = console_image_tag(self.state['home'])
+        if image_tag not in CONSOLE_DATA_PLANE_VERSIONS:
+            self.ui.explain(tr('The wizard has no version match for this Console image. The plan uses AutoMQ {0}, the legacy default. Check that your Console supports this version before deploying.', body['version']))
         self.ui.explain(tr('AWS account: {0} · Region: {1} · VPC: {2}', spec['scope'], spec['region'], spec['vpc']))
         zones = ', '.join(network['zone'] for network in spec['networks'])
         self.ui.explain(tr('Kafka nodes: {0} × {1} · Availability zones: {2}',
@@ -3294,6 +3550,12 @@ class AWSWizard(Wizard):
         self.configuration_exported()
         self.ui.show(tr('Deployment files saved to {0}', bundle_root(self.directory)))
         self.ui.show(tr('Deployment file guide: {0}', index))
+        if bindings:
+            from eks import SERVICE_ACCOUNT_YAML
+
+            for purpose in bindings:
+                self.ui.show(tr('Service account configuration: {0}',
+                                 self.directory / 'deployment-preparation' / purpose / SERVICE_ACCOUNT_YAML))
         iam_guide = bundle_root(self.directory) / 'iam' / 'README.md'
         if iam_guide.is_file():
             self.ui.show(tr('IAM review by deployment phase: {0}', iam_guide))

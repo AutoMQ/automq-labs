@@ -16,6 +16,7 @@ PREPARE_CONSOLE_GROUP = 'prepare-console-security-group.sh'
 CONSOLE_KNOWN_HOSTS = '.console-known-hosts'
 CONSOLE_HTTPS_FILES = ('install-console-https.sh', 'console-https.conf', 'console-https-chain.pem', 'console-https-key.pem')
 PUBLIC_EC2_MODES = ('public-ssh', 'public-https', 'public-http')
+CONSOLE_EC2_INSTANCE_TYPE = 't3.large'
 
 
 def console_launch_query(public=False):
@@ -278,7 +279,7 @@ def generate_console(directory, state):
         spec.append({'ResourceType': resource, 'Tags': [{'Key': 'Name', 'Value': name}] + tags(state['name'], purpose)})
     write_private(directory / 'console-devices.json', devices)
     write_private(directory / 'console-tags.json', spec)
-    cmd = aws_command(region, 'ec2', 'run-instances', '--image-id', config['ami']['ImageId'], '--instance-type', 't3.large',
+    cmd = aws_command(region, 'ec2', 'run-instances', '--image-id', config['ami']['ImageId'], '--instance-type', CONSOLE_EC2_INSTANCE_TYPE,
         '--subnet-id', state['subnet']['SubnetId'], '--security-group-ids', *groups,
         '--iam-instance-profile', 'Arn=' + state['console_role_profile']['Arn'],
         '--key-name', config['key_name'], '--associate-public-ip-address' if public else '--no-associate-public-ip-address',
