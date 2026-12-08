@@ -1,9 +1,8 @@
 #!/usr/bin/env python3
 """Remove the cluster and new Console recorded by one setup bundle."""
 import argparse
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from datetime import datetime, timezone
-import fcntl
 from http.client import HTTPException
 import json
 import os
@@ -17,10 +16,12 @@ import urllib.request
 from urllib.parse import urlsplit
 
 from cmp_sign import CREATE_PATH, console_origin, creation_instance_id, public_http_console_origin, service_credentials, signature
+from deployment_operation import DeploymentBusy, operation_lock
 
 
 # This file is also exported as a standalone cleanup entry point.
 MARKER = '.bundle-v1'
+CLEANUP_ENTRY = 'cleanup-entry.json'
 
 
 def records_directory(path):
@@ -47,6 +48,15 @@ class CleanupError(Exception):
     pass
 
 
+@contextmanager
+def deployment_operation_lock(directory):
+    try:
+        with operation_lock(records_directory(directory)):
+            yield
+    except DeploymentBusy as error:
+        raise CleanupError(str(error)) from error
+
+
 class CMPRequestError(CleanupError):
     def __init__(self, message, retryable=False):
         super().__init__(message)
@@ -63,6 +73,14 @@ def document(path):
 def require(condition, message):
     if not condition:
         raise CleanupError(message)
+
+
+def kube_delete_request(path, uid, *, propagation_policy=None):
+    require(isinstance(uid, str) and bool(uid), 'Kubernetes deletion requires the reviewed resource UID.')
+    options = {'apiVersion': 'v1', 'kind': 'DeleteOptions', 'preconditions': {'uid': uid}}
+    if propagation_policy:
+        options['propagationPolicy'] = propagation_policy
+    return ['delete', '--raw=' + path, '-f', '-'], json.dumps(options)
 
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -140,6 +158,9 @@ def run_command(command, *, missing=None, timeout=45, parse_json=True, env=None,
     if result.returncode:
         code = re.search(r'\(([A-Za-z0-9._-]+)\) when calling', result.stderr)
         if missing and code and code[1] == missing:
+            return None
+        if (missing == 'NotFound' and command[0] == 'kubectl'
+                and 'Error from server (NotFound):' in result.stderr):
             return None
         detail = f' · AWS error code {code[1]}' if code else ''
         tool = command[0]
@@ -542,17 +563,35 @@ def run_cleanup(args, *, finish=None, **options):
     if not args.apply:
         cleanup(args, **options)
         return
-    fd = os.open(records_directory(args.bundle) / '.cleanup.lock', os.O_CREAT | os.O_WRONLY, 0o600)
-    with os.fdopen(fd, 'w') as lock:
-        try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            raise CleanupError('Cleanup is already running for this bundle.') from None
+    with deployment_operation_lock(args.bundle):
         try:
             return cleanup(args, **options)
         finally:
             if finish:
                 finish()
+
+
+def run_exported_cleanup(entry, args):
+    launch = document(entry)
+    executable = os.environ.get('AUTOMQ_SETUP_EXECUTABLE')
+    source = os.environ.get('AUTOMQ_SETUP_SOURCE')
+    command = [executable] if executable else ['python3', source] if source else launch['command']
+    require(isinstance(command, list) and command and all(isinstance(value, str) and value for value in command),
+            'Restore cleanup-entry.json from the original deployment.')
+    flags = ['--lang', launch['language'], '--cleanup-from', str(args.bundle), '--cleanup-timeout', str(args.timeout)]
+    if not args.apply:
+        flags.append('--preview')
+    if args.cluster_only:
+        flags.append('--cluster-only')
+    for flag, value in (('--receipt', args.receipt), ('--console-url', args.console_url),
+                        ('--legacy-console-launch', args.console_launch)):
+        if value is not None:
+            flags.extend((flag, str(value)))
+    try:
+        return subprocess.call([*command, *flags])
+    except FileNotFoundError:
+        raise CleanupError('Run with AutoMQ setup installed. Set AUTOMQ_SETUP_EXECUTABLE to the setup executable '
+                           'or AUTOMQ_SETUP_SOURCE to the path of setup.py, then run the same cleanup command.') from None
 
 
 def main():
@@ -567,6 +606,9 @@ def main():
     args = parser.parse_args()
     os.umask(0o077)
     try:
+        entry = Path(__file__).resolve().with_name(CLEANUP_ENTRY)
+        if entry.is_file():
+            return run_exported_cleanup(entry, args)
         run_cleanup(args, emit=lambda message: print(message, flush=True))
     except KeyboardInterrupt:
         print('Cleanup interrupted. A deletion already submitted may still be in progress. Keep the original deployment '

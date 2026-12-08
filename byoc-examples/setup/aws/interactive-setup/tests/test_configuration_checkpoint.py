@@ -7,7 +7,7 @@ import tempfile
 import unittest
 from unittest.mock import Mock, patch
 
-from configuration_checkpoint import FILENAME, locked
+from configuration_checkpoint import ConfigurationCheckpoint, FILENAME, locked
 from core import Back, SetupError, request_body, write_private
 from flows import AWSWizard
 from i18n import current_language, use_language
@@ -28,6 +28,38 @@ class ConfigurationRecovery(unittest.TestCase):
         wizard = Wizard(self.directory, UI(show=self.lines.append), resume=resume)
         wizard.nodes = ['first', 'second', 'last']
         return wizard
+
+    def test_inserted_step_restarts_at_the_change_and_keeps_prior_inputs(self):
+        before = self.wizard()
+        before.snapshots = [{'confirmed': True}, {'confirmed': True, 'later': 'old choice'}]
+        checkpoint = ConfigurationCheckpoint(self.directory)
+        checkpoint.save(before, {}, 2)
+        record = json.loads(checkpoint.path.read_text())
+        for version in (1, 2):
+            with self.subTest(version=version):
+                write_private(checkpoint.path, {**record, 'version': version})
+                after = self.wizard(resume=True)
+                after.nodes.insert(1, 'inserted')
+                _, index = checkpoint.restore(after)
+                self.assertEqual(index, 1)
+                self.assertEqual(after.nodes[index], 'inserted')
+                self.assertEqual(after.snapshots, [{'confirmed': True}])
+                self.assertEqual(after.state, {'confirmed': True})
+
+    def test_step_with_new_checks_is_reopened_even_if_its_name_did_not_change(self):
+        before = self.wizard()
+        before.snapshots = [{'confirmed': True}, {'confirmed': True, 'storage_checked': True}]
+        checkpoint = ConfigurationCheckpoint(self.directory)
+        checkpoint.save(before, {}, 2)
+        with patch('configuration_checkpoint.STEP_REVISIONS', {'second': 1}):
+            after = self.wizard(resume=True)
+            _, index = checkpoint.restore(after)
+            self.assertEqual(index, 1)
+            self.assertEqual(after.state, {'confirmed': True})
+            checkpoint.save(after, {}, index)
+            _, index = checkpoint.restore(self.wizard(resume=True))
+            self.assertEqual(index, 1)
+        self.assertEqual(sum('The configuration steps changed.' in line for line in self.lines), 1)
 
     def test_interrupted_field_reopens_and_accepted_values_stay_private(self):
         first = self.wizard()

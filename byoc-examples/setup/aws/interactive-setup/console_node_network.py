@@ -1,4 +1,4 @@
-"""Resolve security groups actually shared by eligible EKS Console nodes."""
+"""Resolve security groups actually shared by eligible EKS nodes."""
 import re
 
 from core import SetupError
@@ -66,19 +66,44 @@ def console_node_security_groups(region, cluster, subnets, read, *, nodes=None):
                 raise ValueError
             if not ready_schedulable_node(node) or missing_tolerations(taints, ()):
                 continue
-            provider = spec.get('providerID')
-            match = _PROVIDER_ID.fullmatch(provider) if isinstance(provider, str) else None
-            if not match or match[1] != zone:
-                raise SetupError(tr('EKS node {0} has no usable EC2 provider ID. Collect fresh EKS results with node provider IDs, then retry.',
-                                    node['metadata'].get('name', '-')))
-            if match[2] in expected:
+            identifier = node_instance_id(node, zone)
+            if identifier in expected:
                 raise ValueError
-            expected[match[2]] = zone
+            expected[identifier] = zone
         except (AttributeError, KeyError, TypeError, ValueError):
             raise _incomplete() from None
     if not expected:
         raise SetupError(tr('No Ready node in the selected Console availability zones can accept the Console Pod. Choose zones with eligible nodes or ask the EKS administrator to prepare them.'))
 
+    common = shared_instance_security_group_ids(vpc, expected, read, incomplete=_incomplete)
+    if not common:
+        raise SetupError(tr('The selected Console nodes have no security group in common. Ask the EKS administrator to provide a shared node security group, or select a different set of Console availability zones.'))
+
+    response = read('ec2', 'describe-security-groups', '--group-ids', *sorted(common))
+    try:
+        groups = response['SecurityGroups']
+        if (not isinstance(groups, list) or len(groups) != len(common)
+                or {group['GroupId'] for group in groups} != common
+                or any(group['VpcId'] != vpc or not isinstance(group['GroupName'], str)
+                       or not group['GroupName'] for group in groups)):
+            raise ValueError
+    except (KeyError, TypeError, ValueError):
+        raise SetupError(tr('The Console EFS source security groups could not be verified in VPC {0}. Refresh the AWS resources and retry.', vpc)) from None
+    return sorted(groups, key=lambda group: (group['GroupName'], group['GroupId']))
+
+
+
+def node_instance_id(node, zone):
+    provider = node.get('spec', {}).get('providerID')
+    match = _PROVIDER_ID.fullmatch(provider) if isinstance(provider, str) else None
+    if not match or match[1] != zone:
+        raise SetupError(tr('EKS node {0} has no usable EC2 provider ID. Collect fresh EKS results with node provider IDs, then retry.',
+                            node['metadata'].get('name', '-')))
+    return match[2]
+
+
+def shared_instance_security_group_ids(vpc, expected, read, *, incomplete):
+    """Intersect the AWS groups attached to the given running instances and verify their VPC and zones."""
     instances = {}
     identifiers = sorted(expected)
     for offset in range(0, len(identifiers), 100):
@@ -97,9 +122,9 @@ def console_node_security_groups(region, cluster, subnets, read, *, nodes=None):
                         raise ValueError
                     instances[identifier] = instance
         except (KeyError, TypeError, ValueError):
-            raise _incomplete() from None
+            raise incomplete() from None
     if set(instances) != set(expected):
-        raise _incomplete()
+        raise incomplete()
 
     common = None
     for identifier, instance in instances.items():
@@ -117,18 +142,5 @@ def console_node_security_groups(region, cluster, subnets, read, *, nodes=None):
             attached = {group['GroupId'] for group in groups}
             common = attached if common is None else common & attached
         except (KeyError, TypeError, ValueError):
-            raise _incomplete() from None
-    if not common:
-        raise SetupError(tr('The selected Console nodes have no security group in common. Ask the EKS administrator to provide a shared node security group, or select a different set of Console availability zones.'))
-
-    response = read('ec2', 'describe-security-groups', '--group-ids', *sorted(common))
-    try:
-        groups = response['SecurityGroups']
-        if (not isinstance(groups, list) or len(groups) != len(common)
-                or {group['GroupId'] for group in groups} != common
-                or any(group['VpcId'] != vpc or not isinstance(group['GroupName'], str)
-                       or not group['GroupName'] for group in groups)):
-            raise ValueError
-    except (KeyError, TypeError, ValueError):
-        raise SetupError(tr('The Console EFS source security groups could not be verified in VPC {0}. Refresh the AWS resources and retry.', vpc)) from None
-    return sorted(groups, key=lambda group: (group['GroupName'], group['GroupId']))
+            raise incomplete() from None
+    return common or set()

@@ -461,7 +461,7 @@ def connect_eks_console(ui, directory, review, session, *, repair_allowed):
             proposal = propose_endpoint_access(plan, cluster['name'])
             if proposal:
                 with operation(ui.show, tr('Adding {0} to the EKS public access list for {1}. Existing entries stay in place.',
-                                           proposal.cidr, proposal.cluster_name)):
+                                           proposal.cidr, proposal.cluster_name), stage='eks.allow_source_ip'):
                     apply_endpoint_access(plan, proposal)
         except PreparationError as repair_error:
             notice = endpoint_recovery_error(repair_error)
@@ -538,7 +538,7 @@ def check_console_access(ui, directory, review, mode, origin, cluster_id, sessio
     while True:
         try:
             if mode in LOCAL_MODES and local_address is None:
-                with operation(ui.show, tr('Opening the local Console connection')):
+                with operation(ui.show, tr('Opening the local Console connection'), stage='console.connect'):
                     if mode == 'public-ssh':
                         from console import public_console_tunnel
                         local_address = session.enter_context(
@@ -548,14 +548,14 @@ def check_console_access(ui, directory, review, mode, origin, cluster_id, sessio
                         repair_allowed = False
                         local_address = connect_eks_console(ui, directory, review, session, repair_allowed=allow_attempt)
             address = local_address if mode in LOCAL_MODES else origin
-            with operation(ui.show, tr('Checking the Console login page and its assets')):
+            with operation(ui.show, tr('Checking the Console login page and its assets'), stage='console.login_page'):
                 verify_console_page(address, direct=mode == 'public-http')
             if acceptance is not None:
                 acceptance.page_ready = True
             list_error = None
             if auto_check and cluster_id:
                 try:
-                    with operation(ui.show, tr('Checking the Kafka cluster in the Console instance list')):
+                    with operation(ui.show, tr('Checking the Kafka cluster in the Console instance list'), stage='console.kafka_listing'):
                         verify_console_instance(directory, address, review['name'], cluster_id, direct=mode == 'public-http')
                 except ConsoleProbeError as error:
                     list_error = str(error)
@@ -660,7 +660,8 @@ def check_console_access(ui, directory, review, mode, origin, cluster_id, sessio
             if diagnostics is not None:
                 diagnostics.extend((cause, action))
                 return 1
-            ui.show_error(tr('The Console browser check stopped before saving a result.'), SetupError(cause), recovery=(action,))
+            ui.show_error(tr('The Console browser check stopped before saving a result.'),
+                          SetupError(cause), recovery=(action,), expand=interactive)
             show_access_help(ui, directory, review, mode)
             if not interactive:
                 return 1

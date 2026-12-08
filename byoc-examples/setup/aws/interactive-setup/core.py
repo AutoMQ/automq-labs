@@ -23,10 +23,11 @@ TEMPLATES = Path(__file__).resolve().parent / 'templates'
 HOME_IMAGE_PATTERN = r'automq\.azurecr\.io/automq/automq-byoc-console:[A-Za-z0-9_.-]+'
 
 class SetupError(Exception):
-    def __init__(self, message, *, details=(), impact=None, recovery=()):
+    def __init__(self, message, *, details=(), impact=None, recovery=(), diagnostic_code=None):
         super().__init__('\n\n'.join(part for part in (message, impact, '\n'.join(recovery)) if part))
         self.message = message
         self.details = details
+        self.diagnostic_code = diagnostic_code
         self.impact = impact
         self.recovery = recovery
 
@@ -717,7 +718,10 @@ def new_api_credentials():
 
 
 def create_command(directory, state):
+    from cleanup import CLEANUP_ENTRY
+    from deployment_files import wizard_command
     from deployment_layout import section_directory
+    from i18n import current_language
 
     cluster = section_directory(directory, 'cluster')
     credentials_directory = section_directory(directory, 'credentials')
@@ -728,6 +732,8 @@ def create_command(directory, state):
     if cluster == directory:
         write_private(directory / 'cmp-sign.py', signer)
     write_private(directory / 'cleanup.py', (Path(__file__).parent / 'cleanup.py').read_text())
+    write_private(directory / 'deployment_operation.py', (Path(__file__).parent / 'deployment_operation.py').read_text())
+    write_private(directory / CLEANUP_ENTRY, {'command': wizard_command(), 'language': current_language()})
     write_private(directory / 'cleanup.sh', '#!/usr/bin/env bash\nset -euo pipefail\numask 077\ncd -- "$(dirname -- "$0")"\nexec python3 cleanup.py "$@"\n')
     signer_path = 'cmp-sign.py' if cluster == directory else '../records/cmp_sign.py'
     credentials_path = 'cmp-credentials.json' if cluster == directory else '../credentials/cmp-credentials.json'
@@ -745,7 +751,12 @@ def export(directory, state):
     from deployment_layout import bundle_root, section_directory
     from saved_summary import extra_summary_settings
     cluster, console = policies(state)
-    write_private(section_directory(directory, 'cluster') / 'cluster-request.json', request_body(state))
+    request = request_body(state)
+    write_private(section_directory(directory, 'cluster') / 'cluster-request.json', request)
+    if request['spec'].get('scheduleSpec'):
+        from eks import kafka_scheduling_artifact
+
+        kafka_scheduling_artifact(state, schedule_spec=request['spec']['scheduleSpec']).write(directory)
     console_kubeconfig = {}
     if state.get('console_eks'):
         from eks import kubeconfig_name
@@ -816,7 +827,7 @@ def export_preparation(directory, state, *, reviewed_policies=None, policy_prefi
     from permission_groups import policy_parts
     from deployment_preparation import (ADMIN_POLICY, PLAN_FILE, PLAN_VERSION, RESULT_FILE, dns_check_command,
                                         private_dns_target, receipt_for, scheduling_inputs)
-    from eks import binding_commands
+    from eks import SERVICE_ACCOUNT_YAML, binding_commands, service_account_yaml
     from policy_review import role_review
     from resources import script
 
@@ -864,6 +875,8 @@ def export_preparation(directory, state, *, reviewed_policies=None, policy_prefi
         if binding:
             cluster, namespace, service_account, method = binding
             path = binding_commands(bundle, state, cluster, namespace, service_account, method, role, purpose)
+            manifest = service_account_yaml(namespace, service_account, arn if method == 'irsa' else None)
+            write_private(bundle / purpose / SERVICE_ACCOUNT_YAML, manifest + '\n')
             row['binding'] = {'cluster': {'name': cluster['name'], 'arn': cluster['arn']}, 'script': path.name,
                               'target': f'{cluster["name"]} · {namespace}/{service_account}', 'method': method,
                               'namespace': namespace, 'serviceAccount': service_account}
@@ -897,6 +910,8 @@ def export_preparation(directory, state, *, reviewed_policies=None, policy_prefi
     write_private(bundle / PLAN_FILE, plan)
     write_private(bundle / 'deployment_preparation.py',
                   (Path(__file__).parent / 'deployment_preparation.py').read_text())
+    write_private(bundle / 'deployment_operation.py',
+                  (Path(__file__).parent / 'deployment_operation.py').read_text())
     command = script(bundle, 'prepare-deployment.sh', [
         '# Review README.md and the role policy files before running this command.',
         '# The runner verifies the policy files and checks the AWS account first.',

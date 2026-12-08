@@ -91,11 +91,11 @@ OPTIONAL = {
 
 def _reads(platform, console_mode, features):
     # The default private DNS route needs to list and verify zones in the chosen VPC.
-    feature_groups = {'dns', *features}
+    feature_groups = set(features) if console_mode == 'software' else {'dns', *features}
     if 'bucket' in feature_groups:
         feature_groups.remove('bucket')
         feature_groups.add('buckets')
-    if platform not in ('IAAS', 'K8S') or console_mode not in ('new', 'existing'):
+    if platform not in ('IAAS', 'K8S') or console_mode not in ('new', 'existing', 'software'):
         raise ValueError('Select a supported platform and Console mode before preparing discovery permissions.')
     if feature_groups - OPTIONAL.keys():
         raise ValueError('Select supported optional discovery groups.')
@@ -103,7 +103,8 @@ def _reads(platform, console_mode, features):
         feature_groups.discard('acm')
     platform_reads = (EKS + (NEW_EKS_CONSOLE if console_mode == 'new' else ()) if platform == 'K8S'
                       else EC2 + (NEW_EC2_CONSOLE if console_mode == 'new' else ()))
-    return (*NETWORK, *IAM, *platform_reads,
+    iam_reads = IAM[:2] if console_mode == 'software' else IAM
+    return (*NETWORK, *iam_reads, *platform_reads,
             *(read for feature, reads in OPTIONAL.items() if feature in feature_groups for read in reads))
 
 
@@ -195,7 +196,7 @@ def run_discovery_preflight(aws, account, platform, console_mode, *, features=()
     except SetupError as error:
         result['identity_error'] = error.message
         return result
-    if identity['Account'] != account:
+    if account is not None and identity['Account'] != account:
         result['identity_error'] = tr('The AWS CLI is using account {0}, but this deployment targets account {1}.',
                                       identity['Account'], account)
         return result

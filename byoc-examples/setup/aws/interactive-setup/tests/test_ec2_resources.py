@@ -71,7 +71,7 @@ class ResourceInventory:
             'describe-subnets': {'Subnets': self.subnets},
             'describe-vpc-attribute': {'EnableDnsSupport': {'Value': True}, 'EnableDnsHostnames': {'Value': True}},
             'describe-availability-zones': {'AvailabilityZones': [{'ZoneName': REGION + az} for az in 'abc']},
-            'describe-instance-type-offerings': {'InstanceTypeOfferings': [{'InstanceType': 'r6i.large'}]},
+            'describe-instance-type-offerings': {'InstanceTypeOfferings': [{'InstanceType': 'm7g.xlarge'}]},
             'describe-images': {'Images': [
                 {'ImageId': 'ami-test', 'RootDeviceName': '/dev/xvda', 'Architecture': 'x86_64', 'State': 'available'}
             ]},
@@ -217,7 +217,7 @@ class EC2ResourceStories(unittest.TestCase):
                 group = inventory.group('console', [22, 8080])
                 group['IpPermissionsEgress'] = [{'IpProtocol': '-1', 'IpRanges': [{'CidrIp': '0.0.0.0/0'}]}]
                 inventory.groups.append(group)
-                answers = iter(['existing', '1', 'yes'] if select_existing else ['create'])
+                answers = iter(['existing', '1'] if select_existing else [''])
                 output = []
                 ui = UI(read=lambda _: next(answers), show=output.append)
                 wizard = AWSWizard(Path(tmp) / 'out', ui)
@@ -227,13 +227,27 @@ class EC2ResourceStories(unittest.TestCase):
                 wizard.console_sg()
 
                 text = '\n'.join(output)
-                self.assertIn('由向导在安装时创建 Console 安全组', text)
+                self.assertIn('由向导在安装时创建 Console 专用安全组（推荐）', text)
                 if select_existing:
                     self.assertIn('c. 由向导创建 Console 安全组', text)
+                    self.assertIn('安全组 sg-console 已通过 Console 规则检查', text)
                     self.assertEqual(wizard.state['console_security_group']['GroupId'], 'sg-console')
                 else:
                     self.assertTrue(wizard.state['console_security_group']['CreateAtInstall'])
                 self.assertNotIn('c. 准备 Console 安全组', text)
+
+    def test_switching_wal_to_console_managed_security_group_clears_previous_group(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            output = []
+            answers = iter(['', 'yes'])
+            wizard = AWSWizard(Path(tmp) / 'out', UI(read=lambda _: next(answers), show=output.append))
+            wizard.state.update(vpc=VPC, configuration_mode='manual',
+                                filesystem={'fileSystemType': 'EFS_PROVISIONED', 'securityGroups': ['sg-previous']})
+
+            wizard.fs_sg()
+
+            self.assertNotIn('securityGroups', wizard.state['filesystem'])
+            self.assertIn('Let AutoMQ Console create the security group at deployment (recommended)', '\n'.join(output))
 
     def run_scenario(self, new=False, managed=False, public_console=False):
         inventory = ResourceInventory(new)
@@ -241,12 +255,12 @@ class EC2ResourceStories(unittest.TestCase):
             inventory.public_subnet = 'subnet-b'
             inventory.endpoint_routes.append('rtb-public')
         choose = {
-            ('Choose AutoMQ Console', 'Which Console will manage your cluster?'): ['new' if new else 'existing'],
+            ('Choose a deployment method', 'How do you want to deploy AutoMQ?'): ['new' if new else 'existing'],
             ('Choose VPC', 'Select VPC'): [VPC['VpcId']],
             ('Kafka cluster availability zones', 'How many availability zones should the Kafka cluster run in?'): ['3'],
             ('Kafka node subnets', 'Kafka node subnets'): ['r', '1,2,3'] if new else ['1,2,3'],
             ('Kafka write-ahead log (WAL)', 'WAL storage'): ['FSWAL'],
-            ('Kafka node instance type', 'Instance type available in every selected AZ'): ['r6i.large'],
+            ('Kafka node instance type', 'Instance type available in every selected AZ'): ['m7g.xlarge'],
             ('Kafka DNS mode', 'DNS mode'): ['public' if managed else 'private'],
             ('Kafka DNS resources', 'How should Kafka get a private hosted zone?'): ['create' if new else 'reuse'],
             ('Kafka DNS resources', 'Select private hosted zone'): ['ZPREPARED'] if new else ['ZEXISTING'],
@@ -261,6 +275,7 @@ class EC2ResourceStories(unittest.TestCase):
             ('WAL file system security group', 'Security groups'): ['c', '2'] if new else ['2'],
             ('Console subnet', 'Console subnet'): [] if new else ['1'],
             ('Console subnet', 'Where should the EC2 Console run?'): ['reuse'] if new else [],
+            ('Console security group', 'How will you prepare the Console security group?'): ['existing'],
             ('Console security group', 'Select Console security group'): ['c', 'sg-console'],
             ('Console SSH key pair', 'Select SSH key pair (private key stays with you)'): ['existing-key'],
             ('Console SSH key pair', 'How will you provide the Console SSH key?'): ['existing'],

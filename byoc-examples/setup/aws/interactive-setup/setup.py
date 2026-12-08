@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Interactive AWS AutoMQ setup. Discover resources, prepare a private hosted zone, and generate deployment commands."""
+"""Interactive AWS AutoMQ setup. Deploy Kafka with Console or directly to EKS with Helm."""
 import argparse
 import codecs
 from contextlib import contextmanager, nullcontext
@@ -26,7 +26,7 @@ from core import (AWS, AWSReadError, AWSWriteError, Back, HOME_IMAGE_PATTERN, Ma
                   zone_execution_policy)
 
 
-from console import generate_console
+from console import CONSOLE_EC2_INSTANCE_TYPE, generate_console
 from home import HOME_ORIGIN, read_subscription
 from endpoints import (
     egress_impact, inspect_endpoints, inspect_required_network, interface_endpoint_use, s3_command, unrestricted_s3_policy,
@@ -36,6 +36,7 @@ from deployment_layout import bundle_root, section_directory
 from manual_verification import VerificationCommand
 from option_details import option_guide
 from progress import ReportingAWS, operation
+import wizard_diagnostics as diagnostics
 
 
 PASTE_START = '\x1b[200~'
@@ -345,6 +346,16 @@ class UI:
     def manual_action(self):
         return tr('m. Enter resource details manually') if self.manual_available else None
 
+    def show_verification(self, check, *, script=None, number=None):
+        if script is not None:
+            self.show(shlex.join(['bash', str(script)]))
+        self.explain(check.expected if number is None else f'{number}. {check.expected}')
+        if script is None:
+            self.show(check.command)
+
+    def show_planned_file(self, path):
+        self.explain(tr('The wizard will save this file at {0} when it generates the deployment files.', path.resolve()))
+
     def set_step_info(self, summary, references):
         self.step_views = {'summary': [
             tr('Current deployment summary'), tr('Review the deployment settings you have confirmed so far.'), '', *summary,
@@ -437,6 +448,7 @@ class UI:
             self.section(f'{markers[kind]} {title}')
 
     def show_error(self, title, error, *, recovery=(), expand=True, raw_input=False, field_input=False):
+        diagnostics.record_error(error)
         if hasattr(self.show, 'error_card'):
             from huh_ui import HuhForms
             reasons = error.message.splitlines() or ['']
@@ -617,17 +629,47 @@ class UI:
                               else tr('Enter yes to confirm, or b to go back. Enter alone does not confirm.'))
                     value = self.prompt(prompt, actions=(*controls, *shortcuts))
             except Back:
+                diagnostics.record_event('confirmation', outcome='declined')
                 raise RetryNode() from None
             if value == 'yes':
+                diagnostics.record_event('confirmation', outcome='accepted')
                 return
             if value == 'e' and edit_label:
+                diagnostics.record_event('confirmation', outcome='edit')
                 return 'edit'
             if value == 'b':
+                diagnostics.record_event('confirmation', outcome='declined')
                 raise RetryNode()
             if value == 'd' and details:
                 details()
                 continue
             self.show(tr('Explicit confirmation is required; Enter does not confirm.'))
+
+    def confirm_dialog(self, title, message, *, accept, decline):
+        if self.forms:
+            try:
+                accepted = self.forms.confirm(title, note=message, affirmative=accept, negative=decline)
+            except Back:
+                accepted = False
+            diagnostics.record_event('confirmation', outcome='accepted' if accepted else 'declined')
+            return accepted
+
+        lines = (message, '', f'b. {decline}', f'yes. {accept}')
+        if hasattr(self.show, 'step_view'):
+            self.show.step_view(title, lines)
+        else:
+            self.section(title)
+            for line in lines:
+                self.show(line)
+        while True:
+            try:
+                if self.prompt(tr('Enter yes to continue or b to return to the choices.'), remember=False).lower() == 'yes':
+                    diagnostics.record_event('confirmation', outcome='accepted')
+                    return True
+            except Back:
+                diagnostics.record_event('confirmation', outcome='declined')
+                return False
+            self.explain(tr('Explicit confirmation is required; Enter does not confirm.'))
 
     def secret(self, title):
         if self.forms:
@@ -757,9 +799,9 @@ class UI:
                     tr('Return to the resource step and review a freshly generated command before running it.')))
                 return False
             if target:
-                with operation(self.show, tr('Checking the AWS account for local execution')):
+                with operation(self.show, tr('Checking the AWS account for local execution'), stage='aws.preparation_account'):
                     verify_preparation_account(target)
-            with operation(self.show, tr('Running the preparation script')):
+            with operation(self.show, tr('Running the preparation script'), stage='deploy.operator_preparation_script'):
                 stdout = run(['bash', str(path.resolve())], timeout=None)
         except (PreparationError, OSError, ValueError, KeyError, TypeError) as error:
             category = aws_check_category(error) if isinstance(error, PreparationError) else None
@@ -802,8 +844,10 @@ class UI:
             if choice == 'b':
                 raise Back()
             if choice == 'm' and self.manual_available:
+                diagnostics.record_event('navigation', action='manual_entry')
                 raise ManualEntry()
             if choice == 'r':
+                diagnostics.record_event('navigation', action='retry_check')
                 return
             if choice == 'd' and error.details:
                 self.notice_heading(tr('Check details'), 'details')
@@ -813,7 +857,7 @@ class UI:
 
     def choose(self, text, fetch, label, identity, current=None, prepare=None, refresh=True, *,
                empty_text=None, check_details=(), create=None, prepare_label=None, no_match=None, default_first=False,
-               shortcuts=(), allow_manual_entry=True, refresh_label=None, primary=None):
+               shortcuts=(), allow_manual_entry=True, refresh_label=None, primary=None, announce_selection=True):
         """Put rows matched by primary above actions and inventory. An empty empty_text hides the empty state."""
         page = 0
         preferred = identity(current) if current is not None else None
@@ -883,10 +927,12 @@ class UI:
                 if choice == 'b' and self.forms:
                     raise Back()
                 if choice == 'm' and manual:
+                    diagnostics.record_event('navigation', action='manual_entry')
                     raise ManualEntry()
                 if any(choice == line.partition('. ')[0] for line in shortcuts):
                     return choice, None
                 if choice == 'r' and refresh:
+                    diagnostics.record_event('navigation', action='refresh_choices')
                     page = 0
                     break
                 if choice == 'n':
@@ -917,9 +963,11 @@ class UI:
                     if found is None and str(choice).isdigit() and 1 <= int(choice) <= len(rows):
                         found = rows[int(choice) - 1]
                     if found is not None:
+                        diagnostics.record_choice(rows, found, current)
                         if refresh:
                             self.remember_input('resource', text, identity(found))
-                        self.show(tr('\nSelected: {0}', label(found)))
+                        if announce_selection:
+                            self.show(tr('\nSelected: {0}', label(found)))
                         return found
                     self.explain(no_match or tr('No option matches that input. Enter a number shown in this list or the full resource ID or name.'))
 
@@ -987,7 +1035,7 @@ class Wizard:
         titles = {
             'configuration_mode': 'Choose how to provide AWS resources',
             'discovery_account': 'Target AWS account',
-            'discovery_preflight': 'Verify read-only AWS access',
+            'discovery_preflight': 'Choose how the wizard uses AWS permissions',
         }
         self.NODE_TITLES = {**self.NODE_TITLES, **titles}
         first = ['configuration_mode', 'console_choice', 'home', 'deployment', 'discovery_account',
@@ -1008,7 +1056,7 @@ class Wizard:
     def configuration_mode(self):
         options = [
             ('automatic', tr('Discover and check AWS resources using this machine')),
-            ('manual', tr('Enter AWS resources manually without AWS or Kubernetes access')),
+            ('manual', tr('Plan manually and export (no cloud permissions required)')),
         ]
         self.ui.explain(tr('Automatic discovery uses your current AWS CLI identity to list resources and check their settings. The wizard provides a read-only IAM policy and checks access before discovery.'))
         self.ui.explain(tr('Manual entry only checks input formats. You verify the resources using AWS Console or the supplied commands and confirm the results. You can export the deployment files without AWS credentials, AWS CLI or kubectl.'))
@@ -1019,38 +1067,20 @@ class Wizard:
         self.state.pop('manual_groups', None)
 
     def discovery_account(self):
-        if self.state['configuration_mode'] == 'manual':
-            self.manual_discovery_account()
-            return
-
-        from discovery_permissions import read_discovery_identity
-
-        region = self.state['home']['region']
-        while True:
-            try:
-                with operation(self.ui.show, tr('Reading the AWS CLI identity')):
-                    identity = read_discovery_identity(self.aws)
-            except SetupError as error:
-                self.ui.show_error(tr('Could not identify the target AWS account'), error)
-                options = [('retry', tr('Check the current AWS CLI identity again')),
-                           ('manual', tr('Switch to manual entry'))]
-                action, _ = self.ui.choose(tr('How do you want to continue?'), lambda: options,
-                                           lambda row: row[1], lambda row: row[0], options[0], refresh=False)
-                if action == 'manual':
-                    self.switch_to_manual_configuration()
-                    return
-                continue
-            self.state['account'] = identity['Account']
-            self.ui.explain(tr('AWS account: {0} · Region: {1}', identity['Account'], region))
-            self.ui.explain(tr('Caller ARN: {0}', identity['Arn']))
-            self.ui.explain(tr('The wizard will discover resources in this account. To switch accounts, restart with the correct AWS CLI profile and the same output directory, then return to this step.'))
-            return
+        self.manual_discovery_account()
 
     def manual_discovery_account(self):
         from manual_resource_values import pattern
 
-        self.ui.explain(tr('Enter the AWS account where Console and Kafka will run. The Region comes from the installation command: {0}.',
-                           self.state['home']['region']))
+        region = self.state['home']['region']
+        if self.state.get('console_mode') == 'software':
+            self.ui.explain(tr('Enter the AWS account where Kafka will run. You selected Region {0}.', region))
+        elif self.state.get('console_mode') == 'existing':
+            self.ui.explain(tr('Enter the AWS account where Kafka will run. The existing Console environment uses '
+                               'Region {0}.', region))
+        else:
+            self.ui.explain(tr('Enter the AWS account where Console and Kafka will run. The Region comes from the installation command: {0}.',
+                               region))
         source = (tr('In the AWS console, open the account menu in the upper-right corner. Copy the 12-digit Account ID for the account that will host this deployment.'),
                   tr('With AWS CLI, the command prints the ID of the account you are signed in to.'))
         lookup = aws_command(self.state['home']['region'], 'sts', 'get-caller-identity',
@@ -1071,16 +1101,25 @@ class Wizard:
         if self.state['configuration_mode'] == 'manual':
             return
         region = self.state['home']['region']
-        account = self.state['account']
         platform = self.state['deploy_type']
         console_mode = self.state['console_mode']
         policy_path = section_directory(self.directory, 'diagnostics') / 'discovery-read-policy.json'
         features = set(self.state.get('discovery_features', ()))
-        policy = discovery_policy(region, platform, console_mode, account=account, features=features)
-        write_private(policy_path, policy)
-        self.ui.explain(tr('The wizard uses the current AWS CLI identity and a small set of read-only permissions to list resources and check the settings you select or enter.'))
-        self.ui.explain(tr('AutoMQ Console (control plane) and Kafka (data plane) need their own runtime permissions. The wizard shows each component’s permissions during deployment review.'))
-        self.ui.explain(tr('If you ask this machine to create resources, the wizard shows the changes and the permissions the executing identity needs before you confirm.'))
+        self.ui.explain(tr('You can plan without AWS or Kubernetes permissions. Enter and verify resource details '
+                           'manually to export deployment files and IAM policies for an operator with access.'))
+        self.ui.explain(tr('For automatic lookup and validation, the wizard uses the read permissions your AWS CLI '
+                           'identity already has. If a check needs more access, request that permission or enter '
+                           'and verify the value yourself.'))
+        self.ui.explain(tr('If the wizard deploys from this machine, the executing identity needs permission for '
+                           'the deployment. The wizard asks you to confirm before making changes.'))
+        if console_mode == 'software':
+            self.ui.explain(tr('For Helm deployment on EKS, review the operator’s Kubernetes permissions and '
+                               'the Kafka Pod IAM policy. The wizard exports both.'))
+        elif console_mode == 'existing':
+            self.ui.explain(tr('The existing Console needs permission to create and manage the new Kafka '
+                               'cluster. Review the required Console and Kafka IAM policies before deploying.'))
+        else:
+            self.ui.explain(tr('AutoMQ Console (control plane) and Kafka (data plane) need their own runtime permissions. The wizard shows each component’s permissions during deployment review.'))
 
         def choose(title, options):
             return self.ui.choose(title, lambda: options,
@@ -1088,7 +1127,13 @@ class Wizard:
 
         menu_title = tr('How do you want to continue configuring AWS resources?')
         use_current = ('current', tr('Continue with current permissions and enter values manually if needed'))
-        view_policy = ('policy', tr('View the full read-only policy'))
+        manual_entry = ('manual', tr('Plan manually and export (no cloud permissions required)'))
+        view_policy = ('policy', tr('View and export the read-only IAM policy'))
+
+        def save_policy(account):
+            policy = discovery_policy(region, platform, console_mode, account=account, features=features)
+            write_private(policy_path, policy)
+            return policy
 
         def choose_with_policy(options):
             condition_text = {
@@ -1100,9 +1145,17 @@ class Wizard:
                 action = choose(menu_title, options)
                 if action != 'policy':
                     return action
+                if not self.state.get('account'):
+                    try:
+                        self.manual_discovery_account()
+                    except Back:
+                        continue
+                account = self.state['account']
+                policy = save_policy(account)
                 self.ui.section(tr('AWS read-only policy for the wizard'))
                 self.ui.explain(tr('AWS account: {0} · Region: {1}', account, region))
-                self.ui.explain(tr('To request these permissions, send the complete JSON file to your AWS administrator. Ask them to grant it to the AWS CLI user or role running the wizard.'))
+                self.ui.explain(tr('Share this JSON with your AWS administrator. Request the read permissions '
+                                   'needed for the checks you want the wizard to run.'))
                 self.ui.show(str(policy_path))
                 self.ui.explain(tr('An asterisk covers all matching resources. Where a permission has a condition, that condition also applies.'))
                 for title, purpose, grants in discovery_policy_groups(policy, platform, console_mode, features=features):
@@ -1127,12 +1180,20 @@ class Wizard:
                     self.ui.section(tr('Complete read-only policy JSON'))
                     self.ui.show(policy_path.read_text().rstrip())
 
-        action = choose_with_policy([('prepare', tr('Check the current identity’s read-only permissions')),
-                                     view_policy, use_current])
+        action = choose_with_policy([('prepare', tr('Let the wizard check permissions (recommended)')),
+                                     use_current, manual_entry, view_policy])
         while True:
-            with operation(self.ui.show, tr('Checking the wizard’s read-only AWS access')):
-                result = run_discovery_preflight(self.aws, account, platform, console_mode, features=features)
+            if action == 'manual':
+                self.switch_to_manual_configuration()
+                return
+            with operation(self.ui.show, tr('Checking the wizard’s read-only AWS access'), stage='aws.permissions_preflight'):
+                result = run_discovery_preflight(self.aws, self.state.get('account'), platform, console_mode,
+                                                 features=features)
             identity_error = result['identity_error']
+            diagnostics.record_event(
+                'permissions_checked', identity_verified=not bool(identity_error),
+                failed=sum(row['status'] == 'failed' for row in result['checks']),
+            )
             if identity_error:
                 self.ui.show_error(
                     tr('Could not verify the AWS identity for discovery'),
@@ -1141,10 +1202,14 @@ class Wizard:
                     )),
                 )
                 if choose_with_policy([('retry', tr('Check the current AWS CLI identity again')),
-                                       view_policy, ('manual', tr('Switch to manual entry'))]) == 'manual':
-                    self.switch_to_manual_configuration()
-                    return
+                                       view_policy, manual_entry]) == 'manual':
+                    action = 'manual'
                 continue
+            identity = result['identity']
+            self.state['account'] = identity['Account']
+            self.ui.explain(tr('AWS account: {0} · Region: {1}', identity['Account'], region))
+            self.ui.explain(tr('Caller ARN: {0}', identity['Arn']))
+            save_policy(identity['Account'])
             failed = [check for check in result['checks'] if check['status'] == 'failed']
             if not failed or action == 'current':
                 break
@@ -1157,7 +1222,8 @@ class Wizard:
                 if check.get('command'):
                     self.ui.show(check['command'])
             action = choose_with_policy([view_policy,
-                                         ('retry', tr('Check the current AWS CLI identity and access again')), use_current])
+                                         ('retry', tr('Check the current AWS CLI identity and access again')),
+                                         use_current, manual_entry])
             if action == 'current':
                 break
         self.state.pop('manual_groups', None)
@@ -1166,7 +1232,7 @@ class Wizard:
         else:
             self.ui.explain(tr('Read-only checks passed. Checks that need a selected resource or Kubernetes access run at the relevant step.'))
 
-    def resource(self, group, discover, manual):
+    def resource(self, group, discover, manual, *, read_errors=(AWSReadError,), failure=None):
         if self.manual_enabled(group):
             return manual()
         if not self.manual_supported:
@@ -1177,8 +1243,8 @@ class Wizard:
             while True:
                 try:
                     return discover()
-                except AWSReadError as error:
-                    self.ui.retry_after_error(tr('Could not discover AWS resources for this step'), error)
+                except read_errors as error:
+                    self.ui.retry_after_error(failure or tr('Could not discover AWS resources for this step'), error)
         except ManualEntry:
             self.ui.manual_available = previous
             groups = self.state.setdefault('manual_groups', [])
@@ -1214,7 +1280,7 @@ class Wizard:
             except (ValueError, SetupError) as error:
                 rejected = error if isinstance(error, SetupError) else SetupError(
                     tr('The value does not have the required format.'))
-                recovery = source or (tr('Correct the value and enter it again.'),)
+                recovery = source or (() if rejected.recovery else (tr('Correct the value and enter it again.'),))
                 if lookup:
                     recovery = (*recovery, lookup)
                 self.ui.show_error(tr('Could not accept {0}', title), rejected, recovery=recovery, field_input=True)
@@ -1273,26 +1339,46 @@ class Wizard:
                     self.ui.explain(tr('Copy the commands into another terminal and run them with read access to the resource. You can also check the settings in the relevant console.'))
                 for index, (check, path) in enumerate(zip(verification, scripts), 1):
                     self.ui.show('')
-                    if path:
-                        self.ui.show(shlex.join(['bash', str(path)]))
-                    self.ui.explain(f'{index}. {check.expected}')
-                    if not path:
-                        self.ui.show(check.command)
+                    self.ui.show_verification(check, script=path, number=index)
             self.ui.show('')
             if fields:
                 self.ui.explain(tr('If a check fails, choose Edit values to use another resource, or ask the resource owner to fix the setting and check again.'))
             else:
                 self.ui.explain(tr('If a check fails, ask the resource owner to fix the setting and check again before confirming.'))
-            try:
-                self.ui.confirm(tr('Confirm only after the selected resources pass these checks.'),
-                                accept=tr('I verified the values and confirm they meet the requirements'),
-                                decline=tr('Edit values') if fields else tr('Go back'))
-            except RetryNode:
-                if not fields:
-                    raise Back() from None
-                continue
+            pending = False
+            if self.state.get('console_mode') == 'software':
+                options = [
+                    ('later', tr('Keep these values and have the checks run before deployment')),
+                    ('verified', tr('I ran the checks and verified these values')),
+                    ('edit', tr('Edit values') if fields else tr('Go back')),
+                ]
+                choice, _ = self.ui.choose(tr('How should these resource checks be recorded?'), lambda: options,
+                                           lambda row: row[1], lambda row: row[0], options[0], refresh=False)
+                if choice == 'edit':
+                    if not fields:
+                        raise Back()
+                    continue
+                pending = choice == 'later'
+            else:
+                try:
+                    self.ui.confirm(tr('Confirm only after the selected resources pass these checks.'),
+                                    accept=tr('I verified the values and confirm they meet the requirements'),
+                                    decline=tr('Edit values') if fields else tr('Go back'))
+                except RetryNode:
+                    if not fields:
+                        raise Back() from None
+                    continue
             records[label] = {'label': label, 'entered': previous, 'requirements': requirements,
                               'commands': verification, 'owner_account': account}
+            if pending:
+                records[label]['pending'] = True
+            from manual_verification import manual_verification_paths
+
+            checklist, script = manual_verification_paths(self.directory, self.state)
+            self.ui.explain(tr('When you generate the deployment files, the wizard will save these checks and their expected results in {0}.',
+                               checklist.resolve()))
+            if verification and (not account or account == self.state['account']):
+                self.ui.explain(tr('The read-only verification commands will also be available in {0}.', script.resolve()))
             self.ui.remember_input('manual', label, previous)
             return values
 
@@ -1354,6 +1440,7 @@ class Wizard:
                 region = self.state.get('home', {}).get('region')
                 self.ui.preparation_target = {'account': account, 'region': region} if account and region else None
                 self.ui.set_step_info(summary_lines(confirmed), reference_lines(node, self.state))
+                diagnostics.begin_step(node, len(visible_nodes), self.state)
                 self.ui.heading(tr('Step {0} | {1}', len(visible_nodes), tr(title)), step=True)
                 purpose = self.NODE_PURPOSES.get(node)
                 if purpose:
@@ -1374,12 +1461,14 @@ class Wizard:
                 self.snapshots.append(deepcopy(self.state))
                 if self.ui.step_inputs is not None:
                     self.input_drafts[input_scope] = self.ui.step_inputs
+                diagnostics.complete_step(self.state)
                 index += 1
             except Back as back:
                 if index == 0 and self.checkpoint:
                     from final_deployment import resume_command
                     self.ui.explain(tr('Configuration paused. To return to this step, run:'))
                     self.ui.show(resume_command(self.directory))
+                    diagnostics.pause()
                     return self.state
                 if back.target is not None:
                     index = self.nodes.index(back.target, 0, index)
@@ -1387,6 +1476,7 @@ class Wizard:
                     index = max(0, index - 1)
                     while index > 0 and not self.enabled_step(self.nodes[index]):
                         index -= 1
+                diagnostics.record_event('navigation', action='back', target_step=self.nodes[index])
                 # Keep the target node's prior selection, discard every later result.
                 self.state = deepcopy(self.snapshots[index] if index < len(self.snapshots) else initial_state)
                 self.snapshots = self.snapshots[:index + 1]
@@ -1400,6 +1490,7 @@ class Wizard:
                     self.aws = None
                 self.ui.show(tr('Previous inputs are available as defaults when you return to a step. Confirmations for later steps are cleared.'))
             except RetryNode:
+                diagnostics.record_event('navigation', action='retry_step')
                 self.ui.show(tr('Returned to the current node; confirmation was not retained.'))
             except (EOFError, KeyboardInterrupt):
                 if self.checkpoint:
@@ -1417,6 +1508,8 @@ class Wizard:
         return self.state
 
     def enabled_step(self, node):
+        if node == 'discovery_account' and self.state.get('configuration_mode') == 'automatic':
+            return False
         if node == 'discovery_preflight' and self.state.get('configuration_mode') == 'manual':
             return False
         return self.node_enabled(node)
@@ -1443,6 +1536,8 @@ class Wizard:
         self.ui.show(HOME_ORIGIN)
         if self.state.get('console_mode') == 'existing':
             self.ui.explain(tr('Open the environment for your existing Console. In Environment Details, copy the full Docker command under Installation Script.'))
+            self.ui.explain(tr('The wizard reads the deployment settings from this command. It submits the Kafka '
+                               'creation request through your existing Console.'))
         else:
             self.ui.explain(tr('For a new environment, select Create Environment. Choose AWS and your target region, then copy the full Docker command from the setup page.'))
             self.ui.explain(tr('If you already registered the environment, copy the command under Installation Script in Environment Details.'))
@@ -1481,7 +1576,7 @@ class Wizard:
         if self.state.get('configuration_mode') == 'manual':
             self.ui.explain(tr('Check that the environment has an active subscription or trial before deploying.'))
             return
-        with operation(self.ui.show, tr('Checking the subscription or trial for this environment')):
+        with operation(self.ui.show, tr('Checking the subscription or trial for this environment'), stage='console.subscription'):
             self.state['subscription'] = self.home_reader(self.state['home'])
         self.ui.show(tr('AutoMQ Cloud confirmed an available subscription or trial for this environment.'))
 
@@ -1664,7 +1759,7 @@ class Wizard:
             lambda x: f'{name_of(x)} | {x["SubnetId"]} | {x["CidrBlock"]} | {x["AvailabilityZone"]} | free IPs: {x["AvailableIpAddressCount"]}',
             lambda x: x['SubnetId'], self.state.get('subnet'))
         self.state['subnet'] = subnet
-        with operation(self.ui.show, tr('Checking: selected subnet and VPC DNS')):
+        with operation(self.ui.show, tr('Checking: selected subnet and VPC DNS'), stage='network.subnet_dns'):
             self.state['network'] = validate_network(self.aws, vpc, subnet)
         self.ui.section(tr('Subnet checks'))
         self.ui.show(tr('PASS: VPC DNS enabled; subnet belongs to this VPC; {0} IPs available.', subnet["AvailableIpAddressCount"]))
@@ -1725,7 +1820,7 @@ class Wizard:
             if settling_checks and result is not None and (
                     result['s3MissingRouteTables'] or any(issue.get('pendingS3Route') for issue in assessment['blockers'])):
                 settling_checks -= 1
-                with operation(self.ui.show, tr('Waiting for AWS to update S3 routing')):
+                with operation(self.ui.show, tr('Waiting for AWS to update S3 routing'), stage='network.s3_route_update'):
                     time.sleep(2)
                 continue
             settling_checks = 0
@@ -2136,11 +2231,9 @@ class Wizard:
             lambda: self.aws.read('ec2', 'describe-security-groups', '--filters', f'Name=vpc-id,Values={self.state["vpc"]["VpcId"]}')['SecurityGroups'],
             lambda x: f'{x["GroupName"]} | {x["GroupId"]}', lambda x: x['GroupId'], self.state.get('console_security_group'),
             prepare=prepare_sg, prepare_label=tr('c. Have the wizard create a Console security group'))
-        with operation(self.ui.show, tr('Checking: Console security group rules')):
+        with operation(self.ui.show, tr('Checking: Console security group rules'), stage='network.console_security_group'):
             validate_console_sg(sg, self.state['vpc']['VpcId'], cidr)
-        self.ui.section(tr('Selected Console security group rules'))
-        self.ui.show(json.dumps({'ingress': sg['IpPermissions'], 'egress': sg['IpPermissionsEgress']}, indent=2))
-        self.ui.confirm(tr('Verify that your management network can reach the Console instance over SSH and that the instance has outbound HTTPS access. Open the web interface on TCP 8080 or through an SSH tunnel.'))
+        self.ui.explain(tr('Security group {0} passed the Console rule checks. After installation, open Console from the management network on TCP 8080 or through an SSH tunnel.', sg['GroupId']))
         self.state['console_security_group'] = sg
 
     def console_key(self, key=None):
@@ -2161,9 +2254,10 @@ class Wizard:
 
     def verify_console_instance_type(self, subnet):
         offerings = self.aws.read('ec2', 'describe-instance-type-offerings', '--location-type', 'availability-zone', '--filters',
-            f'Name=location,Values={subnet["AvailabilityZone"]}', 'Name=instance-type,Values=t3.large')['InstanceTypeOfferings']
+            f'Name=location,Values={subnet["AvailabilityZone"]}', f'Name=instance-type,Values={CONSOLE_EC2_INSTANCE_TYPE}')['InstanceTypeOfferings']
         if not offerings:
-            raise SetupError(tr('AWS does not list t3.large in {0}, the availability zone of the selected Console subnet. Return to Console subnet selection and choose a subnet in an availability zone that offers t3.large.', subnet['AvailabilityZone']))
+            raise SetupError(tr('AWS does not list {0} in {1}, the availability zone of the selected Console subnet. Return to Console subnet selection and choose a subnet in an availability zone that offers {0}.',
+                                CONSOLE_EC2_INSTANCE_TYPE, subnet['AvailabilityZone']))
 
     def console_password(self):
         self.ui.show(tr('Set the initial admin password for the new Console.'))
@@ -2188,7 +2282,7 @@ class Wizard:
         # Re-read only the selected Role; list attributes are not a validation result.
         role = self.aws.read('iam', 'get-role', '--role-name', role['RoleName'])['Role']
         if not existing_console:
-            with operation(self.ui.show, tr('Checking: Role trust and instance profile')):
+            with operation(self.ui.show, tr('Checking: Role trust and instance profile'), stage='iam.role_and_instance_profile'):
                 self.state[key + '_profile'] = validate_role(self.aws, role, self.ui.show)
         self.state[key] = role
 
@@ -2241,7 +2335,7 @@ def print_quick_start(language):
         (tr('Preview uninstall'), ['--cleanup-from', directory, '--preview']),
         (tr('Show all options'), ['--help']),
     )
-    print(tr('AutoMQ BYOC setup on AWS'))
+    print(tr('AutoMQ setup on AWS'))
     print()
     print(tr('Start setup with a new output folder. To resume or manage a deployment, use its original output folder.'))
     for label, flags in examples:
@@ -2270,6 +2364,8 @@ def main(argv=None):
         mode.add_argument('--cleanup-from', type=Path, help=tr('Uninstall the Kafka cluster and its dedicated Console from a saved deployment folder'))
         mode.add_argument('--open-console-from', type=Path, help=tr('Check and open Console in a browser from a saved deployment folder'))
         options.add_argument('--preview', action='store_true', help=tr('Show the uninstall targets without deleting resources'))
+        options.add_argument('--cleanup-timeout', type=int, default=900, help=argparse.SUPPRESS)
+        options.add_argument('--legacy-console-launch', type=Path, help=argparse.SUPPRESS)
         options.add_argument('--cluster-only', action='store_true', help=tr('Delete only the Kafka cluster and keep Console'))
         options.add_argument('--include-created-resources', action='store_true',
                              help=tr('Remove eligible dedicated resources during full uninstall (enabled by default)'))
@@ -2295,24 +2391,46 @@ def main(argv=None):
 
 
 def run_setup(args):
+    with diagnostics.diagnostic_session() as report:
+        status = run_setup_workflow(args, report)
+        report.finish(status)
+        return status
+
+
+def run_setup_workflow(args, report):
     try:
         from configuration_checkpoint import deployment_started, exists as has_checkpoint
         from deployment_layout import records_directory
         from flows import AWSWizard
         from huh_ui import HuhForms
         from model import load_instance_configs
+        from software_deployment import PLAN as SOFTWARE_PLAN
         configs = load_instance_configs(args.instance_configs) if args.instance_configs else {}
         ui = UI(forms=HuhForms.for_terminal(args.ui))
         if args.open_console_from:
+            report.start(bundle_root(records_directory(args.open_console_from)).resolve(), 'open_console')
             from console_access import open_console
             return open_console(ui, args.open_console_from, args.console_url,
                                 repair_eks_access=getattr(args, 'repair_eks_access', False))
         if args.cleanup_from:
+            directory = records_directory(args.cleanup_from)
+            report.start(bundle_root(directory).resolve(), 'uninstall_preview' if args.preview else 'uninstall')
+            if (directory / SOFTWARE_PLAN).is_file():
+                from software_deployment import uninstall_software
+                return uninstall_software(ui, directory, preview=args.preview)
             from deployment_cleanup import uninstall_deployment
             return uninstall_deployment(ui, args.cleanup_from, preview=args.preview,
                                         cluster_only=args.cluster_only, console_url=args.console_url, receipt=args.receipt,
-                                        include_created_resources=args.include_created_resources)
+                                        include_created_resources=args.include_created_resources,
+                                        timeout=getattr(args, 'cleanup_timeout', 900),
+                                        console_launch=getattr(args, 'legacy_console_launch', None))
         directory = records_directory(args.deploy_from or args.output)
+        if (directory / SOFTWARE_PLAN).is_file():
+            if not args.deploy_from or getattr(args, 'execute_reviewed_deployment', False):
+                raise SetupError(tr('Use --deploy-from with the original deployment folder.'))
+            report.start(bundle_root(directory).resolve(), 'continue_helm_deployment')
+            from software_deployment import deploy_software
+            return deploy_software(ui, directory)
         resume = has_checkpoint(directory)
         if resume and deployment_started(directory):
             if not args.deploy_from:
@@ -2326,6 +2444,7 @@ def run_setup(args):
             if (not (directory / 'review.json').exists()
                     and not (directory / 'deployment-preparation' / 'preparation-plan.json').exists()):
                 raise SetupError(tr('This folder contains neither a configuration checkpoint nor a prepared deployment. Earlier wizard versions did not save unfinished configurations. Start with --output and a new folder, or pass the prepared deployment folder to --deploy-from.'))
+            report.start(bundle_root(directory).resolve(), 'continue_console_deployment')
             if execute_reviewed:
                 return 0 if finish_deployment(ui, directory, start_local=True) else 1
             finish_deployment(ui, directory)
@@ -2340,13 +2459,16 @@ def run_setup(args):
             raise SetupError(tr('The requested output path already exists. Use --output with a new path for a fresh run, or use --deploy-from with the original folder to continue a prepared deployment.')) from None
         except PermissionError:
             raise SetupError(tr('The wizard could not create the output folder. Choose a new --output path under a directory where your terminal user can create files.')) from None
+        report.start(bundle_root(wizard.directory), 'resume_configuration' if resume else 'configure')
         wizard.state['instance_configs'] = configs
         wizard.enable_configuration_modes()
         wizard.run(persist=True, resume=resume, supplied_configs=configs if args.instance_configs else None)
+        return getattr(wizard, 'software_exit', 0)
     except (EOFError, KeyboardInterrupt):
         print(tr('\nSetup stopped.'), file=sys.stderr)
         return 130
     except (SetupError, OSError) as e:
+        diagnostics.record_error(e)
         print(str(e), file=sys.stderr)
         return 1
     return 0

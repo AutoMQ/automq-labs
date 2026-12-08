@@ -56,19 +56,37 @@ def wait_for(read, message):
         time.sleep(5)
 
 
+def encrypted_regional_file_system(fs, account):
+    return (fs.get('OwnerId') == account and fs.get('Encrypted')
+            and not fs.get('AvailabilityZoneName') and not fs.get('AvailabilityZoneId'))
+
+
+def meets_provisioned_throughput(fs, throughput):
+    return (fs.get('ThroughputMode') == 'provisioned'
+            and fs.get('ProvisionedThroughputInMibps', 0) >= throughput)
+
+
+def access_point_is_usable(point):
+    path = point.get('RootDirectory', {}).get('Path', '')
+    identity = point.get('PosixUser', {})
+    return path.startswith('/') and path != '/' and identity.get('Uid') == UID and identity.get('Gid') == UID
+
+
 def same_fs(plan, read, identifier, *, pending=False, token=None):
     rows = read('efs', 'describe-file-systems', '--file-system-id', identifier)['FileSystems']
-    require(len(rows) == 1, 'The Console EFS file system could not be verified.')
+    require(len(rows) == 1, 'The selected EFS file system could not be verified.')
     fs = rows[0]
-    require(fs['FileSystemId'] == identifier and fs['OwnerId'] == plan['account'] and fs.get('Encrypted')
-            and not fs.get('AvailabilityZoneName') and not fs.get('AvailabilityZoneId'),
-            'Console requires an encrypted Regional EFS file system in the reviewed AWS account.')
+    require(fs['FileSystemId'] == identifier and encrypted_regional_file_system(fs, plan['account']),
+            'Use an encrypted Regional EFS file system in the reviewed AWS account.')
     if token:
         require(fs.get('CreationToken') == token and tagged(fs, plan),
                 'The EFS file system does not match the reviewed Console deployment.')
     if pending and fs['LifeCycleState'] == 'creating':
         return None
-    require(fs['LifeCycleState'] == 'available', 'The Console EFS file system is unavailable.')
+    require(fs['LifeCycleState'] == 'available', 'The selected EFS file system is unavailable.')
+    if plan.get('purpose') == 'kafka-wal-efs':
+        require(meets_provisioned_throughput(fs, plan['throughput']),
+                'Kafka EFS WAL needs at least {0} MiB/s of provisioned throughput.', plan['throughput'])
     return fs
 
 
@@ -77,17 +95,13 @@ def same_access_point(read, identifier, fs, *, pending=False, owned_path=None, p
     require(len(rows) == 1 and rows[0]['FileSystemId'] == fs,
             'The selected EFS Access Point belongs to a different file system.')
     ap = rows[0]
-    root = ap.get('RootDirectory', {})
-    identity = ap.get('PosixUser', {})
-    path = root.get('Path', '')
-    require(ap['AccessPointId'] == identifier and path.startswith('/') and path != '/'
-            and identity.get('Uid') == UID and identity.get('Gid') == UID,
-            'Use a Console-dedicated EFS Access Point with a non-root directory and POSIX UID/GID 1000.')
+    require(ap['AccessPointId'] == identifier and access_point_is_usable(ap),
+            'Use a dedicated EFS Access Point with a non-root directory and POSIX UID/GID 1000.')
     if owned_path:
-        require(path == owned_path and tagged(ap, plan), 'The Console EFS Access Point ownership changed.')
+        require(ap['RootDirectory']['Path'] == owned_path and tagged(ap, plan), 'The Console EFS Access Point ownership changed.')
     if pending and ap['LifeCycleState'] == 'creating':
         return None
-    require(ap['LifeCycleState'] == 'available', 'The Console EFS Access Point is unavailable.')
+    require(ap['LifeCycleState'] == 'available', 'The selected EFS Access Point is unavailable.')
     return ap
 
 
@@ -98,7 +112,7 @@ def targets(read, fs):
 def check_targets(plan, rows, *, group=None, read=None, pending=False):
     needed = {subnet['zone']: subnet['id'] for subnet in plan['subnets']}
     require(all(row.get('VpcId') == plan['vpc'] for row in rows),
-            'The Console EFS mount targets must belong to the deployment VPC.')
+            'The EFS mount targets must belong to the deployment VPC.')
     by_zone = {row['AvailabilityZoneName']: row for row in rows}
     if group:
         for zone, row in by_zone.items():
@@ -110,7 +124,7 @@ def check_targets(plan, rows, *, group=None, read=None, pending=False):
     if pending and any(zone not in by_zone or by_zone[zone]['LifeCycleState'] == 'creating' for zone in needed):
         return None
     missing = [zone for zone in needed if zone not in by_zone or by_zone[zone]['LifeCycleState'] != 'available']
-    require(not missing, 'EFS needs an available mount target in each Console zone. Missing: {0}', ', '.join(missing))
+    require(not missing, 'EFS needs an available mount target in each selected availability zone. Missing: {0}', ', '.join(missing))
     return rows
 
 
@@ -121,14 +135,25 @@ def check_existing(plan, read):
 
 
 def tags(plan):
+    purpose = plan.get('purpose', 'console-efs')
     return [{'Key': key, 'Value': value} for key, value in {
-        'Name': f'automq-setup-{plan["name"]}-console-efs',
-        'automq-origin': 'setup-command', 'automq-deployment': plan['name'], 'automq-purpose': 'console-efs',
+        'Name': f'automq-setup-{plan["name"]}-{purpose}',
+        'automq-origin': 'setup-command', 'automq-deployment': plan['name'], 'automq-purpose': purpose,
     }.items()]
 
 
 def tagged(resource, plan):
     return all(tag in resource.get('Tags', []) for tag in tags(plan))
+
+
+def resource_token(plan, digest):
+    prefix = 'automq-kafka-wal' if plan.get('purpose') == 'kafka-wal-efs' else 'automq-console'
+    return f'{prefix}-{digest[:32]}'
+
+
+def access_point_path(plan):
+    prefix = '/automq-kafka-wal/' if plan.get('purpose') == 'kafka-wal-efs' else '/automq-console/'
+    return prefix + plan['name']
 
 
 def cli(region):
@@ -151,7 +176,7 @@ def cli(region):
 def ensure_group(plan, call, source):
     name = tags(plan)[0]['Value']
     call('ec2', 'create-security-group', '--group-name', name, '--vpc-id', plan['vpc'],
-         '--description', 'Dedicated Console EFS mount target security group',
+         '--description', 'Dedicated AutoMQ EFS mount target security group',
          '--tag-specifications', json.dumps([{'ResourceType': 'security-group', 'Tags': tags(plan)}]),
          acceptable=('InvalidGroup.Duplicate',))
     rows = call('ec2', 'describe-security-groups', '--filters', f'Name=vpc-id,Values={plan["vpc"]}',
@@ -171,9 +196,12 @@ def create(plan, call, digest, source):
     groups = call('ec2', 'describe-security-groups', '--group-ids', source)['SecurityGroups']
     require(len(groups) == 1 and groups[0]['VpcId'] == plan['vpc'], 'The Console client security group is outside its VPC.')
     group = ensure_group(plan, call, source)
-    token = f'automq-console-{digest[:32]}'
+    purpose = plan.get('purpose', 'console-efs')
+    token = resource_token(plan, digest)
+    throughput = ('--throughput-mode', 'provisioned', '--provisioned-throughput-in-mibps',
+                  str(plan['throughput'])) if purpose == 'kafka-wal-efs' else ()
     fs = call('efs', 'create-file-system', '--creation-token', token, '--encrypted', '--performance-mode',
-              'generalPurpose', '--tags', json.dumps(tags(plan)), acceptable=('FileSystemAlreadyExists',))
+              'generalPurpose', *throughput, '--tags', json.dumps(tags(plan)), acceptable=('FileSystemAlreadyExists',))
     if not fs:
         rows = call('efs', 'describe-file-systems', '--creation-token', token)['FileSystems']
         require(len(rows) == 1, 'Could not identify the Console EFS file system for this deployment.')
@@ -191,7 +219,7 @@ def create(plan, call, digest, source):
                  '--security-groups', group, acceptable=('MountTargetConflict',))
     wait_for(lambda: check_targets(plan, targets(call, identifier), group=group, read=call, pending=True),
              'The Console EFS mount targets are still being prepared. Rerun the same installation to resume.')
-    path = '/automq-console/' + plan['name']
+    path = access_point_path(plan)
     point = call('efs', 'create-access-point', '--file-system-id', identifier, '--client-token', token,
                  '--posix-user', f'Uid={UID},Gid={UID}', '--root-directory',
                  json.dumps({'Path': path, 'CreationInfo': {'OwnerUid': UID, 'OwnerGid': UID, 'Permissions': '0700'}}),

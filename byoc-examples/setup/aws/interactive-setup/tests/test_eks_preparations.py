@@ -252,7 +252,7 @@ elif 'jsonpath={.metadata.annotations.eks\\\\.amazonaws\\\\.com/role-arn}' in ar
         messages = []
         answers = iter([
             target['arn'].replace('us-east-1', 'us-west-2'), target['arn'], 'yes',
-            'karpenter', 'kafka-workers', 'm7g.xlarge', 'yes', 'yes', 'default', 'yes', 'yes', 'reuse', 'yes',
+            'karpenter', 'kafka-workers', 'm7g.xlarge', 'yes', 'yes', 'none', 'yes', 'continue', 'yes', 'reuse', 'yes',
             'irsa', issuer, 'yes', 'new', 'later', 'pod', 'new', 'verified',
         ])
         wizard = AWSWizard(self.root / 'manual eks', UI(lambda _: next(answers), messages.append))
@@ -430,19 +430,20 @@ elif 'jsonpath={.metadata.annotations.eks\\\\.amazonaws\\\\.com/role-arn}' in ar
         for purpose, console in [('automq-eks', False), ('console-eks', True)]:
             with self.subTest(purpose=purpose), patch.dict(os.environ, self.env):
                 messages = []
-                answers = iter(['', 'yes'])
+                answers = iter([''])
                 wizard = AWSWizard(self.root / purpose, UI(lambda _: next(answers), messages.append))
                 wizard.state.update(fixture(), wal='EBSWAL')
                 result = wizard.collect_evidence(cluster(), purpose, console=console)
                 self.assertEqual(result['readyNodes'], 1)
                 self.assertNotIn('EKS check results file path', '\n'.join(messages))
                 self.assertTrue((wizard.directory / f'{purpose}-evidence.json').is_file())
+                self.assertIn('collectedAt', wizard.state[f'{purpose}_evidence'])
 
     def test_local_timeout_offers_handoff_and_import_instead_of_loading_previous_results(self):
         messages = []
         imported = self.root / 'from-admin.json'
         imported.write_text(json.dumps(evidence()))
-        answers = iter(['1', '2', 'r', str(imported), 'yes'])
+        answers = iter(['1', '2', 'r', str(imported)])
         wizard = AWSWizard(self.root / 'bundle', UI(lambda _: next(answers), messages.append))
         wizard.state.update(fixture(), wal='FSWAL')
         current = wizard.directory / 'automq-eks-evidence.json'
@@ -454,13 +455,15 @@ elif 'jsonpath={.metadata.annotations.eks\\\\.amazonaws\\\\.com/role-arn}' in ar
         self.assertIn('This machine could not connect to the Kubernetes API for EKS cluster test-eks', output)
         self.assertIn('This check did not produce a new results file.', output)
         self.assertIn('r. Import the results file', output)
+        self.assertIn('The imported file has no valid collection time.', output)
+        self.assertIn('bash ' + str(wizard.directory / 'collect-automq-eks-evidence.sh'), output)
         self.assertNotIn('get --raw=/version', output)
 
     def test_local_timeout_can_show_read_only_version_check_before_import(self):
         messages = []
         imported = self.root / 'from-admin.json'
         imported.write_text(json.dumps(evidence()))
-        answers = iter(['1', '4', '3', str(imported), 'yes'])
+        answers = iter(['1', '4', '3', str(imported)])
         wizard = AWSWizard(self.root / 'bundle', UI(lambda _: next(answers), messages.append))
         wizard.state.update(fixture(), wal='FSWAL')
         with patch.dict(os.environ, {**self.env, 'SETUP_TEST_KUBECTL_ERROR': 'context deadline exceeded: EOF'}):
@@ -494,7 +497,7 @@ elif 'jsonpath={.metadata.annotations.eks\\\\.amazonaws\\\\.com/role-arn}' in ar
         nodepool = {'metadata': {'name': 'pool'}, 'spec': {'template': {'spec': {'requirements': None}}}}
         malformed_pool.write_text(json.dumps(dict(evidence(), nodepools={'items': [nodepool]})))
         valid.write_text(json.dumps(evidence()))
-        answers = iter(['3', str(malformed), '3', str(malformed_pool), '3', str(valid), 'yes'])
+        answers = iter(['3', str(malformed), '3', str(malformed_pool), '3', str(valid)])
         wizard = AWSWizard(self.root / 'bundle', UI(lambda _: next(answers), messages.append))
         wizard.state.update(fixture(), wal='FSWAL')
         result = wizard.collect_evidence(cluster(), 'automq-eks')

@@ -30,7 +30,9 @@ class ManualJourneyUI(UI):
         self.selections = {
             'How should the wizard get your AWS resources?': 'manual',
             'Choose the deployment platform for Kafka and Console': platform,
-            'Which Console will manage your cluster?': console_mode,
+            'Choose the deployment platform for Kafka': platform,
+            'How do you want to deploy AutoMQ?': console_mode,
+            'How will you check node taints?': 'none',
         }
 
     def choose(self, title, fetch, label, identity, current=None, *args, **kwargs):
@@ -61,6 +63,10 @@ class ManualJourneyUI(UI):
             'Amazon Linux 2023 x86_64 AMI ID for Console': 'ami-0123456789abcdef0',
             'EKS cluster ARN': f'arn:aws:eks:{REGION}:{ACCOUNT}:cluster/fixture-eks',
             'Managed node group': 'fixture-node-group',
+            'Existing Kafka S3 data bucket': 'fixture-kafka-data',
+            'Existing Kafka S3 ops bucket': 'fixture-kafka-operations',
+            'Storage class for Kafka metadata': 'fixture-metadata-gp3',
+            'Existing Kafka workload IAM role ARN': f'arn:aws:iam::{ACCOUNT}:role/kafka-fixture',
             'Kafka node instance type': 'm7g.xlarge',
             'Console HTTPS address, for example https://console.example.com': 'https://console.example.internal',
             'EC2 instance profile ARN': f'arn:aws:iam::{ACCOUNT}:instance-profile/fixture',
@@ -149,6 +155,9 @@ class ConfigurationModeTests(unittest.TestCase):
                 self.assertIn(f'--query {field} --output json', row.command)
                 self.assertIn(f'{field} returns true', row.expected)
             readme, script = export_manual_verification(wizard.directory, wizard.state)
+            messages = '\n'.join(ui.messages)
+            self.assertIn(str(readme.resolve()), messages)
+            self.assertIn(str(script.resolve()), messages)
             for index, check in enumerate(rows, 1):
                 command, expected = check.command, check.expected
                 with self.subTest(index=index):
@@ -241,7 +250,8 @@ exit 254
                 folder = Path(temp) / 'output'
                 wizard = AWSWizard(folder, ui=ui, aws_factory=unexpected, home_reader=unexpected)
                 wizard.enable_configuration_modes()
-                with patch('setup.read_home_command', return_value=home), \
+                with patch.dict(os.environ, {'PATH': str(Path(temp) / 'empty-path')}, clear=True), \
+                     patch('setup.read_home_command', return_value=home), \
                      patch('final_deployment.finish_deployment', side_effect=unexpected), \
                      patch('subprocess.run', side_effect=unexpected):
                     with patch.object(wizard, 'review', side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
@@ -255,11 +265,16 @@ exit 254
                     self.assertFalse((folder / '.configuration-resume.private.json').exists())
                 self.assertEqual(state['configuration_mode'], 'manual')
                 self.assertEqual(state['deploy_type'], platform)
+                summary = '\n'.join(ui.messages)
+                if console_mode == 'existing':
+                    self.assertIn('The wizard submits the Kafka creation request through the existing Console OpenAPI.', summary)
+                else:
+                    self.assertIn('Choose EC2 for both, or run both on the same EKS cluster.', summary)
                 self.assertTrue(ui.manual_confirmations)
                 self.assertTrue(all(query.expected.strip()
                                     for item in state['manual_confirmations'].values()
                                     for query in item['commands']))
-                self.assertNotIn('Verify read-only AWS access', '\n'.join(ui.messages))
+                self.assertNotIn('Choose how the wizard uses AWS permissions', '\n'.join(ui.messages))
                 review = json.loads((folder / 'review.json').read_text())
                 self.assertEqual(review['manualVerification']['status'], 'operator-attested')
                 self.assertIn('VPC', review['manualVerification']['resources'])
@@ -280,79 +295,196 @@ exit 254
                     self.assertEqual(plan['roles'][1]['create'], console_mode == 'new')
                     self.assertEqual('instanceProfile' in plan['roles'][1], console_mode == 'new')
 
-    def test_automatic_account_uses_current_sts_identity_without_prompting(self):
+    def test_manual_direct_eks_exports_without_aws_credentials_or_tools(self):
+        for wal in ('s3', 'efs', 'fsx'):
+            with self.subTest(wal=wal), TemporaryDirectory() as temp:
+                self.check_offline_direct_export(temp, wal)
+
+    def check_offline_direct_export(self, temp, wal):
+        folder = Path(temp) / 'output'
+        class Journey(ManualJourneyUI):
+            def prompt(self, title, current=None, **kwargs):
+                for index, zone in enumerate('abc', 1):
+                    inputs = {f'Subnet {index} ID': 'subnet-' + str(index).zfill(17),
+                              f'Subnet {index} availability zone name': REGION + zone,
+                              f'Subnet {index} availability zone ID': f'use1-az{index}',
+                              f'Subnet {index} IPv4 CIDR': f'10.20.{index}.0/24',
+                              f'Subnet {index} available IPv4 address count': '200'}
+                    if title in inputs:
+                        return inputs[title]
+                if title == 'Kafka FSx for NetApp ONTAP volume claim':
+                    return 'kafka-fsx-wal'
+                if title == 'Kafka node security group for EFS':
+                    return 'sg-0123456789abcdef0'
+                if title == 'Peak Kafka write rate in MiB/s':
+                    return '5'
+                return super().prompt(title, current, **kwargs)
+
+        ui = Journey('K8S', 'software')
+        ui.selections['Kafka WAL storage'] = wal
+        ui.selections['How should Kafka’s metadata disk be configured?'] = 'manual'
+        if wal != 's3':
+            ui.selections['How many availability zones should the Kafka cluster run in?'] = '3'
+        if wal == 'fsx':
+            ui.selections['Kafka client security'] = 'SASL_SSL'
+        wizard = AWSWizard(folder, ui=ui, aws_factory=unexpected, home_reader=unexpected, organized=True)
+        wizard.enable_configuration_modes()
+
+        with patch.dict(os.environ, {'PATH': str(Path(temp) / 'empty-path')}, clear=True), \
+             patch.object(ui, 'confirm_dialog', return_value=True), \
+             patch('subprocess.run', side_effect=unexpected), \
+             patch('socket.create_connection', side_effect=unexpected):
+            state = wizard.run(persist=True)
+
+        self.assertEqual(state['configuration_mode'], 'manual')
+        self.assertEqual(state['account'], ACCOUNT)
+        self.assertEqual(wizard.software_exit, 0)
+        self.assertTrue((folder / 'helm' / 'values.json').is_file())
+        self.assertTrue((folder / 'iam' / 'cluster-permissions.json').is_file())
+        self.assertTrue((folder / 'iam' / 'cluster-trust-policy.json').is_file())
+        self.assertTrue((folder / 'EKS-RBAC.md').is_file())
+        plan = json.loads((folder / 'state' / 'records' / 'software-plan.json').read_text())
+        self.assertEqual(plan['wal'], wal)
+        self.assertTrue(plan['createRole'])
+        self.assertTrue(plan['manualChecksPending'])
+        self.assertTrue((folder / 'iam' / 'prepare-kafka-identity.sh').is_file())
+        self.assertTrue((folder / 'kafka-client-security.md').is_file() if wal == 'fsx'
+                        else not (folder / 'kafka-client-security.md').exists())
+        self.assertIn('Pending verification', (folder / 'manual-verification' / 'README.md').read_text())
+        manual_checks = (folder / 'manual-verification' / 'verify-manual-resources.sh').read_text()
+        self.assertIn('get storageclass fixture-metadata-gp3', manual_checks)
+        self.assertIn('--deploy-from', (folder / 'README.md').read_text())
+        summary = '\n'.join(ui.messages)
+        self.assertIn('Kafka Pods run on worker nodes in the selected EKS cluster.', summary)
+        self.assertNotIn('Console deploys Kafka Pods', summary)
+        self.assertNotIn('Checking the wizard’s read-only AWS access', summary)
+
+    def test_automatic_account_is_read_once_after_the_permissions_choice(self):
         with TemporaryDirectory() as temp:
             messages = []
-            wizard = AWSWizard(Path(temp) / 'output', ui=UI(read=unexpected, show=messages.append))
             identity = {'Account': ACCOUNT, 'Arn': f'arn:aws:sts::{ACCOUNT}:assumed-role/guide/session'}
-            wizard.state.update(configuration_mode='automatic', home={'region': REGION})
-            wizard.aws = Mock(region=REGION)
-            wizard.aws.read.return_value = identity
-            wizard.discovery_account()
+            aws = Mock(region=REGION)
+            aws.read.side_effect = lambda service, operation, *args: identity if service == 'sts' else {}
+
+            def answer(_):
+                aws.read.assert_not_called()
+                return 'current'
+
+            wizard = AWSWizard(Path(temp) / 'output', ui=UI(read=answer, show=messages.append))
+            wizard.enable_configuration_modes()
+            wizard.state.update(configuration_mode='automatic', home={'region': REGION},
+                                deploy_type='K8S', console_mode='software')
+            wizard.aws = aws
+            self.assertFalse(wizard.enabled_step('discovery_account'))
+            self.assertTrue(wizard.enabled_step('discovery_preflight'))
+            wizard.discovery_preflight()
             self.assertEqual(wizard.state['account'], ACCOUNT)
-            wizard.aws.read.assert_called_once_with('sts', 'get-caller-identity')
+            calls = [request.args for request in aws.read.call_args_list]
+            self.assertEqual(calls[0], ('sts', 'get-caller-identity'))
+            self.assertEqual(calls.count(('sts', 'get-caller-identity')), 1)
             self.assertIn(identity['Arn'], '\n'.join(messages))
             self.assertNotIn('12-digit AWS account ID', '\n'.join(messages))
 
     def test_automatic_account_read_failure_can_retry_or_switch_to_offline(self):
         for action in ('retry', 'manual'):
             with self.subTest(action=action), TemporaryDirectory() as temp:
-                answers = iter([action, ACCOUNT] if action == 'manual' else [action])
+                answers = iter(['current', action, ACCOUNT] if action == 'manual' else ['current', action])
                 messages = []
                 wizard = AWSWizard(Path(temp) / 'output', ui=UI(read=lambda _: next(answers), show=messages.append))
-                wizard.state.update(configuration_mode='automatic', home={'region': REGION})
+                wizard.state.update(configuration_mode='automatic', home={'region': REGION},
+                                    deploy_type='K8S', console_mode='software')
                 aws = Mock(region=REGION)
                 wizard.aws = aws
-                aws.read.side_effect = [
+                identities = iter([
                     AWSReadError('sts', 'get-caller-identity', 'ExpiredToken'),
                     {'Account': ACCOUNT, 'Arn': f'arn:aws:iam::{ACCOUNT}:role/guide'},
-                ]
-                wizard.discovery_account()
+                ])
+
+                def read(service, operation, *args):
+                    if service != 'sts':
+                        return {}
+                    response = next(identities)
+                    if isinstance(response, Exception):
+                        raise response
+                    return response
+
+                aws.read.side_effect = read
+                wizard.discovery_preflight()
                 self.assertEqual(wizard.state['account'], ACCOUNT)
                 self.assertEqual(wizard.state['configuration_mode'], 'manual' if action == 'manual' else 'automatic')
-                self.assertEqual(aws.read.call_count, 1 if action == 'manual' else 2)
-                self.assertIn('Could not identify the target AWS account', '\n'.join(messages))
+                calls = [request.args for request in aws.read.call_args_list]
+                self.assertEqual(calls.count(('sts', 'get-caller-identity')), 1 if action == 'manual' else 2)
+                self.assertIn('Could not verify the AWS identity for discovery', '\n'.join(messages))
                 self.assertEqual('12-digit AWS account ID' in '\n'.join(messages), action == 'manual')
 
     def test_preflight_uses_current_access_and_defers_manual_entry_until_needed(self):
+        cases = (
+            ('IAAS', 'new', 'AutoMQ Console (control plane) and Kafka (data plane)'),
+            ('K8S', 'new', 'AutoMQ Console (control plane) and Kafka (data plane)'),
+            ('IAAS', 'existing', 'The existing Console needs permission to create and manage the new Kafka cluster.'),
+            ('K8S', 'existing', 'The existing Console needs permission to create and manage the new Kafka cluster.'),
+            ('K8S', 'software', 'For Helm deployment on EKS, review the operator’s Kubernetes permissions'),
+        )
+        for platform, console_mode, expected_scope in cases:
+            with self.subTest(platform=platform, console_mode=console_mode), TemporaryDirectory() as temp:
+                answers = iter(['current'])
+                messages = []
+                ui = UI(read=lambda _: next(answers), show=messages.append)
+                wizard = AWSWizard(Path(temp) / 'output', ui=ui, aws_factory=lambda region: type('AWS', (), {'region': region})())
+                wizard.state.update(configuration_mode='automatic', account=ACCOUNT, home={'region': REGION},
+                                    deploy_type=platform, console_mode=console_mode)
+                wizard.configure_aws()
+                failed = {
+                    'identity': {'Account': ACCOUNT, 'Arn': f'arn:aws:iam::{ACCOUNT}:role/guide'},
+                    'identity_error': None, 'failed_groups': ['network'],
+                    'checks': [{'group': 'network', 'status': 'failed', 'action': 'ec2:DescribeVpcs'}],
+                }
+                with patch('discovery_permissions.run_discovery_preflight', return_value=failed) as probe:
+                    wizard.discovery_preflight()
+                self.assertNotIn('manual_groups', wizard.state)
+                self.assertEqual(wizard.resource('network', lambda: 'discovered', unexpected), 'discovered')
+                self.assertEqual(wizard.resource('eks', lambda: 'discovered', unexpected), 'discovered')
+                text = '\n'.join(messages)
+                self.assertIn('Let the wizard check permissions (recommended)', text)
+                self.assertIn('Continue with current permissions and enter values manually if needed', text)
+                self.assertIn(expected_scope, text)
+                self.assertNotIn('Choose optional discovery permissions', text)
+                probe.assert_called_once()
+                self.assertTrue((wizard.directory / 'discovery-read-policy.json').is_file())
+
+    def test_preflight_can_switch_to_manual_planning_before_any_aws_checks(self):
         with TemporaryDirectory() as temp:
-            answers = iter(['current'])
+            answers = iter(['manual', ACCOUNT])
             messages = []
-            ui = UI(read=lambda _: next(answers), show=messages.append)
-            wizard = AWSWizard(Path(temp) / 'output', ui=ui, aws_factory=lambda region: type('AWS', (), {'region': region})())
-            wizard.state.update(configuration_mode='automatic', account=ACCOUNT, home={'region': REGION},
-                                deploy_type='K8S', console_mode='new')
-            wizard.configure_aws()
-            failed = {
-                'identity': {'Account': ACCOUNT, 'Arn': f'arn:aws:iam::{ACCOUNT}:role/guide'},
-                'identity_error': None, 'failed_groups': ['network'],
-                'checks': [{'group': 'network', 'status': 'failed', 'action': 'ec2:DescribeVpcs'}],
-            }
-            with patch('discovery_permissions.run_discovery_preflight', return_value=failed) as probe:
+            wizard = AWSWizard(Path(temp) / 'output', ui=UI(read=lambda _: next(answers), show=messages.append))
+            wizard.state.update(configuration_mode='automatic', home={'region': REGION},
+                                deploy_type='K8S', console_mode='software')
+            aws = Mock(region=REGION)
+            wizard.aws = aws
+            with patch('discovery_permissions.run_discovery_preflight', side_effect=unexpected):
                 wizard.discovery_preflight()
-            self.assertNotIn('manual_groups', wizard.state)
-            self.assertEqual(wizard.resource('network', lambda: 'discovered', unexpected), 'discovered')
-            self.assertEqual(wizard.resource('eks', lambda: 'discovered', unexpected), 'discovered')
-            text = '\n'.join(messages)
-            self.assertIn('Check the current identity’s read-only permissions', text)
-            self.assertIn('Continue with current permissions and enter values manually if needed', text)
-            self.assertIn('AutoMQ Console (control plane) and Kafka (data plane)', text)
-            self.assertNotIn('Choose optional discovery permissions', text)
-            probe.assert_called_once()
-            self.assertTrue((wizard.directory / 'discovery-read-policy.json').is_file())
+            aws.read.assert_not_called()
+            self.assertTrue(wizard.manual_enabled('network'))
+            self.assertEqual(wizard.state['account'], ACCOUNT)
+            self.assertEqual(wizard.state['home']['region'], REGION)
+            output = '\n'.join(messages)
+            self.assertIn('You can plan without AWS or Kubernetes permissions.', output)
+            self.assertIn('Plan manually and export (no cloud permissions required)', output)
+            self.assertIn('Enter the AWS account where Kafka will run.', output)
 
     def test_preflight_can_review_the_full_policy_before_any_aws_checks(self):
         with TemporaryDirectory() as temp:
             messages = []
-            answers = iter(['policy', 'json', 'back', 'current'])
+            answers = iter(['policy', ACCOUNT, 'json', 'back', 'current'])
+            identity = {'Account': ACCOUNT, 'Arn': f'arn:aws:iam::{ACCOUNT}:role/guide'}
             with patch('discovery_permissions.run_discovery_preflight',
-                       return_value={'identity_error': None, 'checks': []}) as probe:
+                       return_value={'identity': identity, 'identity_error': None, 'checks': []}) as probe:
                 def answer(_):
                     probe.assert_not_called()
                     return next(answers)
 
                 wizard = AWSWizard(Path(temp) / 'output', ui=UI(read=answer, show=messages.append))
-                wizard.state.update(configuration_mode='automatic', account=ACCOUNT, home={'region': REGION},
+                wizard.state.update(configuration_mode='automatic', home={'region': REGION},
                                     deploy_type='IAAS', console_mode='new')
                 wizard.aws = Mock(region=REGION)
                 wizard.discovery_preflight()
@@ -377,7 +509,8 @@ exit 254
             wizard.state.update(configuration_mode='automatic', account=ACCOUNT, home={'region': REGION},
                                 deploy_type='K8S', console_mode='new')
             wizard.aws = Mock(region=REGION)
-            passed = {'identity': {'Account': ACCOUNT}, 'identity_error': None, 'checks': []}
+            passed = {'identity': {'Account': ACCOUNT, 'Arn': f'arn:aws:iam::{ACCOUNT}:role/guide'},
+                      'identity_error': None, 'checks': []}
             denied = {**passed, 'checks': [{'status': 'failed', 'action': 'ec2:DescribeVpcs'}]}
             with patch('discovery_permissions.run_discovery_preflight', side_effect=[denied, passed]) as probe:
                 wizard.discovery_preflight()

@@ -4,7 +4,7 @@ import shlex
 from typing import NamedTuple
 
 from core import aws_command, write_private
-from deployment_layout import section_directory
+from deployment_layout import bundle_root, section_directory
 from i18n import tr
 
 
@@ -31,19 +31,27 @@ def network_runtime_checks(state):
         tr('After the workload roles and buckets are ready, verify S3 access from the workload networks, including the endpoint and bucket policies.'),
     ]
     if state.get('deploy_type') == 'K8S':
-        checks.append(tr('After deploying Console, verify it can reach the Kubernetes API and that the workload Pods can pull images and obtain AWS credentials.'))
+        checks.append(tr('Verify that Kafka Pods can pull images and obtain AWS credentials.') if state.get('console_mode') == 'software'
+                      else tr('After deploying Console, verify it can reach the Kubernetes API and that the workload Pods can pull images and obtain AWS credentials.'))
     return checks
 
 
+def manual_verification_paths(directory, state):
+    parent = bundle_root(directory) if state.get('console_mode') == 'software' else directory
+    bundle = parent / 'manual-verification'
+    return bundle / 'README.md', bundle / 'verify-manual-resources.sh'
+
+
 def export_manual_verification(directory, state):
-    bundle = directory / 'manual-verification'
-    checklist = bundle / 'README.md'
-    script = bundle / 'verify-manual-resources.sh'
+    checklist, script = manual_verification_paths(directory, state)
     region = state['home']['region']
+    pending = any(record.get('pending') for record in state['manual_confirmations'].values())
+    status = (tr('Checks marked pending still need to be run by someone with access before deploying.')
+              if pending else tr('The records below were confirmed by the person configuring the wizard. Review each requirement against the AWS Console or the query output before deploying.'))
     notes = [
         '# ' + tr('Manual resource verification'), '',
         tr('Target AWS account {0} · Region {1}', state['account'], region), '',
-        tr('The records below were confirmed by the person configuring the wizard. Review each requirement against the AWS Console or the query output before deploying.'), '',
+        status, '',
         tr('From this directory, run bash verify-manual-resources.sh with an authorized AWS CLI profile. For EKS checks, use a machine that can reach the Kubernetes API and has kubectl, Python 3 and read access.'),
         tr('Compare each result with the condition printed next to the command. The script reports command failures. Use the expected result to decide whether an AWS response is acceptable.'),
         '',
@@ -63,7 +71,10 @@ def export_manual_verification(directory, state):
     executed = set()
     for record in state['manual_confirmations'].values():
         label = record['label']
-        notes.extend(('## ' + label, '', *('- ' + item for item in record['requirements']), ''))
+        notes.extend(('## ' + label, ''))
+        if record.get('pending'):
+            notes.extend((tr('Pending verification'), ''))
+        notes.extend((*('- ' + item for item in record['requirements']), ''))
         if not record['commands']:
             continue
         owner = record.get('owner_account')
@@ -77,15 +88,15 @@ def export_manual_verification(directory, state):
                 check = VerificationCommand(check, tr('Compare the output with the listed requirements for this resource.'))
             command, expected = check.command, check.expected
             notes.extend((f'{index}. {expected}', '', '   ```bash', '   ' + command, '   ```', ''))
+            source = check.generated_script(directory)
+            if source:
+                write_private(checklist.parent / source.name, source.read_text())
             if not include:
                 continue
             lines.append('printf "\\n%s\\n" ' + shlex.quote(tr('Expected result · {0}', expected)))
             if command in executed:
                 lines.append('printf "%s\\n" ' + shlex.quote(tr('Use the output from the earlier run of this command.')))
                 continue
-            source = check.generated_script(directory)
-            if source:
-                write_private(bundle / source.name, source.read_text())
             if check.expected_output:
                 lines.extend((
                     'if output=$(' + command + '); then',

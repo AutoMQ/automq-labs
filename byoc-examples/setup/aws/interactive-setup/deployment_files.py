@@ -9,6 +9,8 @@ import sys
 
 from core import write_private
 from deployment_layout import bundle_root, section_directory
+from eks import KAFKA_SCHEDULING_YAML
+from eks_rbac_review import FILENAME as EKS_RBAC_FILE, render_eks_rbac
 from i18n import current_language, tr
 from permission_groups import PHASES
 from policy_review import lifecycle_review
@@ -176,10 +178,22 @@ def terraform_commands(directory):
     return [shlex.join(['terraform', f'-chdir={directory / "terraform"}', step]) for step in ('init', 'plan', 'apply')]
 
 
+def export_eks_rbac_review(directory):
+    inputs = (directory / 'deployment-preparation/preparation-plan.json',
+              directory / 'review.json', section_directory(directory, 'cluster') / 'cluster-request.json')
+    if all(path.is_file() for path in inputs):
+        review = render_eks_rbac(*(json.loads(path.read_text()) for path in inputs))
+        if review is not None:
+            write_private(bundle_root(directory) / EKS_RBAC_FILE, review)
+            return f'[{tr("Review EKS Kubernetes RBAC")}]({EKS_RBAC_FILE})'
+    return None
+
+
 def write_deployment_files(directory, *, resume, open_console=None, cleanup=None, signed=None):
     directory = Path(directory).resolve()
+    rbac_link = export_eks_rbac_review(directory)
     if bundle_root(directory) != directory:
-        return write_bundle_readme(directory, resume, open_console, cleanup, signed)
+        return write_bundle_readme(directory, resume, open_console, cleanup, signed, rbac_link)
     files = [
         ('deployment-preparation/README.md', tr('Review the AWS permissions and prepare the deployment.')),
         ('deployment-preparation/console-role/README.md', tr('Review the control plane IAM policies and share the linked JSON with your AWS administrator.')),
@@ -195,6 +209,7 @@ def write_deployment_files(directory, *, resume, open_console=None, cleanup=None
         ('prepare-console-ec2.sh', tr('Run with Bash to prepare the EC2 instance for Console.')),
         ('install-console-eks.sh', tr('Run with Bash to install Console with Helm in the selected EKS cluster.')),
         ('cluster-request.json', tr('Review the Kafka settings sent to Console OpenAPI.')),
+        (KAFKA_SCHEDULING_YAML, tr('Review the placement rules included in the Kafka creation request.')),
         ('generate-curl.sh', tr('Run with Bash and a reachable Console URL and a new output directory to generate the signed Kafka creation command.')),
         ('manual-verification/README.md', tr('Check the AWS and Kubernetes settings entered manually.')),
         ('deployment-preparation/preparation-result.json', tr('Keep this permission preparation receipt to resume deployment.')),
@@ -210,6 +225,8 @@ def write_deployment_files(directory, *, resume, open_console=None, cleanup=None
              tr('Use this command on a machine with access to the target and the required permissions. The wizard resumes from the files in this directory.'),
              '', '```sh', resume, '```', '',
              tr('If you move the deployment, run the wizard installed on that machine with --deploy-from and the new absolute path to the output directory.'), '']
+    if rbac_link:
+        lines += [rbac_link, '']
     if (directory / 'terraform/main.tf.json').is_file():
         guide = directory / 'terraform/README.md'
         lines += ['## ' + tr('Deploy with Terraform'), '',
@@ -233,7 +250,7 @@ def write_deployment_files(directory, *, resume, open_console=None, cleanup=None
     return path
 
 
-def write_bundle_readme(directory, resume, open_console, cleanup, signed):
+def write_bundle_readme(directory, resume, open_console, cleanup, signed, rbac_link):
     from final_deployment import cleanup_command
 
     root = bundle_root(directory)
@@ -254,7 +271,13 @@ def write_bundle_readme(directory, resume, open_console, cleanup, signed):
             lines.append(f'- **{title}** · ' + ' · '.join(links))
         lines += ['', tr('When a role has numbered permissions files, attach every numbered policy to that role.'), '']
     lines += [
-              f'[{tr("IAM administrator handoff")}](state/records/deployment-preparation/README.md)', '',
+              f'[{tr("IAM administrator handoff")}](state/records/deployment-preparation/README.md)', '']
+    if rbac_link:
+        lines += [rbac_link, '']
+    if (root / KAFKA_SCHEDULING_YAML).is_file():
+        lines += [f'[{tr("Kafka scheduling YAML")}]({KAFKA_SCHEDULING_YAML}) · '
+                  + tr('Review the placement rules included in the Kafka creation request.'), '']
+    lines += [
               '## ' + tr('Deploy'), '',
               '- [AWS CLI](aws-cli/README.md) · ' + tr('Run the full deployment or execute the individual steps.'),
               '- [Terraform](terraform/README.md) · ' + tr('Run Terraform init, plan and apply using the commands in the Terraform guide.'),

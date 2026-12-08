@@ -19,6 +19,13 @@ def read_aws_list(aws, service, operation, field, *args, required=None, item_typ
     return rows
 
 
+def s3_bucket_choices(aws, *, excluded=(), region=None):
+    rows = read_aws_list(aws, 's3api', 'list-buckets', 'Buckets', required={'Name': str})
+    choices = [row for row in rows if row['Name'] not in excluded
+               and (region is None or not row.get('BucketRegion') or row['BucketRegion'] == region)]
+    return sorted(choices, key=lambda row: (not bool(row.get('BucketRegion')), row['Name'])) if region else choices
+
+
 def script(directory, name, lines, *, failure=None):
     path = directory / name
     program = ['#!/usr/bin/env bash', 'set -euo pipefail', 'umask 077', 'cd -- "$(dirname -- "$0")"']
@@ -29,21 +36,32 @@ def script(directory, name, lines, *, failure=None):
     return path
 
 
-def bucket_command(directory, state):
+def bucket_command(directory, state, *, name=None, purpose='data-bucket', record_ready=False):
     region = state['home']['region']
-    name = f'automq-setup-{state["name"]}-{state["account"]}-{region}'
+    name = name or f'automq-setup-{state["name"]}-{state["account"]}-{region}'
     args = ['--bucket', name]
     if region != 'us-east-1': args += ['--create-bucket-configuration', f'LocationConstraint={region}']
     # CreateBucket can succeed against a pre-existing bucket in us-east-1.
     # Check its absence before recording ownership for a later uninstall.
     receipt = {'bucket': name, 'account': state['account'], 'region': region, 'deployment': state['name']}
-    saved = 'data-bucket-creation.json'
+    saved = f'{purpose}-creation.json'
+    ready = f'{purpose}-ready.json'
     probe = aws_command(region, 's3api', 'head-bucket', '--bucket', name)
     verify_account = aws_command(region, 'sts', 'get-caller-identity', '--query', 'Account', '--output', 'text')
-    return script(directory, 'prepare-data-bucket.sh', [
+    check_receipt = f'[ "$(cat {saved})" = {shlex.quote(json.dumps(receipt))} ] || {{ echo "The saved S3 bucket receipt changed." >&2; exit 1; }}'
+    return script(directory, f'prepare-{purpose}.sh', [
+        'export AWS_CLI_ERROR_FORMAT=legacy AWS_CLI_AUTO_PROMPT=off',
         f'[ "$({verify_account})" = {shlex.quote(state["account"])} ] || {{ echo "Use the reviewed AWS account." >&2; exit 1; }}',
+        *([
+            f'if [ -s {ready} ]; then',
+            '  ' + check_receipt,
+            f'  cmp -s {saved} {ready} || {{ echo "The saved S3 bucket completion record changed." >&2; exit 1; }}',
+            f'  {probe} --expected-bucket-owner {shlex.quote(state["account"])}',
+            '  exit 0',
+            'fi',
+        ] if record_ready else []),
         f'if [ -s {saved} ]; then',
-        f'  [ "$(cat {saved})" = {shlex.quote(json.dumps(receipt))} ] || {{ echo "The saved S3 bucket receipt changed." >&2; exit 1; }}',
+        '  ' + check_receipt,
         'else',
         f'  if message=$({probe} 2>&1); then echo "The S3 bucket already exists. Select it as an existing bucket." >&2; exit 1; fi',
         '  case "$message" in *"(404)"*|*"(NoSuchBucket)"*|*"(NotFound)"*) ;; *) printf "%s\\n" "$message" >&2; exit 1 ;; esac',
@@ -52,11 +70,12 @@ def bucket_command(directory, state):
         f'  mv {saved}.tmp {saved}',
         'fi',
         aws_command(region,'s3api','put-bucket-tagging','--bucket',name,'--expected-bucket-owner',state['account'],
-                    '--tagging',json.dumps({'TagSet':tags(state['name'],'data-bucket')})),
+                    '--tagging',json.dumps({'TagSet':tags(state['name'],purpose)})),
         aws_command(region,'s3api','put-public-access-block','--bucket',name,'--expected-bucket-owner',state['account'],
                     '--public-access-block-configuration','BlockPublicAcls=true,IgnorePublicAcls=true,BlockPublicPolicy=true,RestrictPublicBuckets=true'),
         aws_command(region,'s3api','put-bucket-encryption','--bucket',name,'--expected-bucket-owner',state['account'],
-                    '--server-side-encryption-configuration',json.dumps({'Rules':[{'ApplyServerSideEncryptionByDefault':{'SSEAlgorithm':'AES256'}}]}))],
+                    '--server-side-encryption-configuration',json.dumps({'Rules':[{'ApplyServerSideEncryptionByDefault':{'SSEAlgorithm':'AES256'}}]})),
+        *([f'cp {saved} {ready}.tmp', f'mv {ready}.tmp {ready}'] if record_ready else [])],
         failure=tr('Could not finish preparing S3 bucket {0} in {1}. A bucket may already exist. Ask its owner to check its Region, tags, public access block and encryption before retrying. After the bucket is ready, refresh the data bucket list in the wizard.', name, region))
 
 

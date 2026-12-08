@@ -162,7 +162,7 @@ class CleanupEKS:
         )
         self._save(proposal=asdict(proposal), phase='adding', update_id=None)
         try:
-            with operation(self.ui.show, tr('Applying temporary EKS public access')):
+            with operation(self.ui.show, tr('Applying temporary EKS public access'), stage='eks.temporary_cleanup_access'):
                 added = apply_endpoint_access(self.plan, proposal, call=self.call,
                                               on_submitted=lambda update: self._save(update_id=update))
         except PreparationError as error:

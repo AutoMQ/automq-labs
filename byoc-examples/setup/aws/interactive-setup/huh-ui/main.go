@@ -25,28 +25,29 @@ type option struct {
 }
 
 type request struct {
-	Kind         string              `json:"kind"`
-	Title        string              `json:"title"`
-	Description  string              `json:"description"`
-	Note         string              `json:"note"`
-	KeyHelp      []string            `json:"keyHelp"`
-	KeyHelpTitle string              `json:"keyHelpTitle"`
-	StepKeyCount int                 `json:"stepKeyCount"`
-	NoMatches    string              `json:"noMatches"`
-	Placeholder  string              `json:"placeholder"`
-	Options      []option            `json:"options"`
-	Value        string              `json:"value"`
-	Values       []string            `json:"values"`
-	Actions      []string            `json:"actions"`
-	Count        int                 `json:"count"`
-	Validation   string              `json:"validation"`
-	Receipt      string              `json:"receipt"`
-	Affirmative  string              `json:"affirmative"`
-	Negative     string              `json:"negative"`
-	Views        map[string][]string `json:"views"`
-	ViewHint     string              `json:"viewHint"`
-	OptionGuide  *optionGuide        `json:"optionGuide"`
-	ErrorCard    *errorCard          `json:"errorCard"`
+	Kind          string              `json:"kind"`
+	Title         string              `json:"title"`
+	Description   string              `json:"description"`
+	Note          string              `json:"note"`
+	KeyHelp       []string            `json:"keyHelp"`
+	KeyHelpTitle  string              `json:"keyHelpTitle"`
+	StepKeyCount  int                 `json:"stepKeyCount"`
+	NoMatches     string              `json:"noMatches"`
+	Placeholder   string              `json:"placeholder"`
+	Options       []option            `json:"options"`
+	Value         string              `json:"value"`
+	Values        []string            `json:"values"`
+	Actions       []string            `json:"actions"`
+	Count         int                 `json:"count"`
+	Validation    string              `json:"validation"`
+	Receipt       string              `json:"receipt"`
+	Affirmative   string              `json:"affirmative"`
+	Negative      string              `json:"negative"`
+	Views         map[string][]string `json:"views"`
+	ViewHint      string              `json:"viewHint"`
+	OptionGuide   *optionGuide        `json:"optionGuide"`
+	ErrorCard     *errorCard          `json:"errorCard"`
+	ConfirmDialog bool                `json:"confirmDialog"`
 }
 
 type errorSection struct {
@@ -83,16 +84,26 @@ type stepLayout struct {
 	currentView func() (string, bool)
 	footer      func() string
 	errorView   func(int) string
+	frame       func(string) string
+	formWidth   func(int) int
+}
+
+func (l stepLayout) GroupWidth(f *huh.Form, group *huh.Group, width int) int {
+	return l.Layout.GroupWidth(f, group, l.formWidth(width))
 }
 
 func (l stepLayout) View(form *huh.Form) string {
 	if content, open := l.currentView(); open {
 		return content
 	}
-	view := "\n" + strings.TrimRight(l.Layout.View(form), "\n")
+	view := strings.TrimRight(l.Layout.View(form), "\n")
 	if footer := l.footer(); footer != "" {
 		view += "\n\n" + footer
 	}
+	if l.frame != nil {
+		view = l.frame(view)
+	}
+	view = "\n" + view
 	if card := l.errorView(lipgloss.Height(view)); card != "" {
 		return "\n" + card + "\n" + view
 	}
@@ -209,6 +220,12 @@ func readForm(req request, input io.Reader, output io.Writer) (reply, error) {
 	offset := 0
 	pageSize := 1
 	width, height := 80, 24
+	formWidth := func(width int) int {
+		if req.ConfirmDialog && width >= 44 {
+			return min(width, 88) - 4
+		}
+		return width
+	}
 	errorFocus, expandedSection := -1, -1
 	errorOffset, errorPageSize := 0, 1
 	var errorStops []int
@@ -394,7 +411,7 @@ func readForm(req request, input io.Reader, output io.Writer) (reply, error) {
 	form := huh.NewForm(huh.NewGroup(field)).
 		WithProgramOptions(tea.WithFilter(filter)).
 		WithInput(input).WithOutput(output).WithShowHelp(false).
-		WithLayout(stepLayout{Layout: huh.LayoutDefault, currentView: func() (string, bool) {
+		WithLayout(stepLayout{Layout: huh.LayoutDefault, formWidth: formWidth, currentView: func() (string, bool) {
 			// Bubble Tea renders one last view when an action leaves the form.
 			if result.Action != "" && req.ErrorCard != nil {
 				return "", true
@@ -417,7 +434,7 @@ func readForm(req request, input io.Reader, output io.Writer) (reply, error) {
 				}
 			}
 			if len(req.KeyHelp) > 0 {
-				lines = append(lines, shortcutFooter(req.KeyHelpTitle, req.KeyHelp, req.StepKeyCount, width))
+				lines = append(lines, shortcutFooter(req.KeyHelpTitle, req.KeyHelp, req.StepKeyCount, formWidth(width)))
 			}
 			return strings.Join(lines, "\n\n")
 		}, errorView: func(formHeight int) string {
@@ -427,6 +444,13 @@ func readForm(req request, input io.Reader, output io.Writer) (reply, error) {
 			var card string
 			card, errorOffset, errorPageSize = renderErrorCard(req.ErrorCard, errorFocus, expandedSection, width, height-formHeight, errorOffset)
 			return card
+		}, frame: func(body string) string {
+			if !req.ConfirmDialog || width < 44 {
+				return body
+			}
+			return lipgloss.NewStyle().Border(lipgloss.RoundedBorder()).
+				BorderForeground(lipgloss.Color("3")).Padding(1, 1).
+				Width(min(width, 88)).Render(body)
 		}}).
 		WithTheme(huh.ThemeFunc(wizardTheme))
 	err := form.Run()

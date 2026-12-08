@@ -17,11 +17,28 @@ FSX_TIERS = ((384, 150), (768, 300), (1536, 600))
 FSX_MAX_FILE_SYSTEMS = 16
 MAX_NODE_COUNT = 100
 TARGET_UTILIZATION = 0.8
+CONSOLE_DATA_PLANE_VERSIONS = {'8.4.13-aws': '5.5.9'}
+LEGACY_DATA_PLANE_VERSION = '5.5.6'
+DIRECT_HELM_DEFAULT_VERSION = '5.5.16'
+DIRECT_HELM_MINIMUM_VERSION = (5, 5, 15)
+
+
+def supports_direct_helm_version(version):
+    parts = version.split('.') if isinstance(version, str) else []
+    if len(parts) != 3 or not all(part.isascii() and part.isdecimal() for part in parts):
+        return False
+    try:
+        return tuple(map(int, parts)) >= DIRECT_HELM_MINIMUM_VERSION
+    except ValueError:
+        return False
 
 
 def cluster_version(home):
-    image_tag = home.get('image', '').rpartition(':')[2]
-    return '5.5.9' if image_tag == '8.4.13-aws' else '5.5.6'
+    return CONSOLE_DATA_PLANE_VERSIONS.get(console_image_tag(home), LEGACY_DATA_PLANE_VERSION)
+
+
+def console_image_tag(home):
+    return home.get('image', '').rsplit('/', 1)[-1].partition(':')[2]
 
 
 def load_instance_configs(path):

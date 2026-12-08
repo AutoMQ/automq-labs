@@ -14,6 +14,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from cleanup import (CMP, CleanupError, EC2Console, EKSConsole, cleanup, is_reviewed_public_http_console,
                      require_no_other_clusters, run_cleanup)
 from cleanup_owned_resources import OwnedResources
+from final_deployment import deployment_lock
 
 
 INSTANCE = 'i-0123456789abcdef0'
@@ -123,6 +124,16 @@ class CleanupTests(unittest.TestCase):
         self.assertFalse(self.checkpoint.exists())
         self.assertNotIn(('DELETE', '/api/v1/instances/' + CLUSTER), self.deployment.events)
         self.assertNotIn(('ec2', 'terminate-instances'), self.deployment.events)
+
+    def test_apply_uses_the_deployment_lock_and_preview_remains_read_only(self):
+        with deployment_lock(self.bundle), patch('cleanup.cleanup') as execute:
+            self.args.apply = True
+            with self.assertRaisesRegex(CleanupError, 'already running'):
+                run_cleanup(self.args)
+            execute.assert_not_called()
+            self.args.apply = False
+            run_cleanup(self.args)
+            execute.assert_called_once_with(self.args)
 
     def test_proxy_bypass_matches_only_the_reviewed_public_http_console(self):
         review = json.loads((self.bundle / 'review.json').read_text())

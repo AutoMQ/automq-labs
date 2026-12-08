@@ -8,6 +8,8 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
+import yaml
+
 from core import SetupError, export, export_preparation, policies
 from deployment_files import export_aws_cli, export_terraform, policy_exports, verify_exported_policies, write_deployment_files
 from deployment_layout import create_bundle, records_directory
@@ -16,10 +18,62 @@ from final_deployment import cleanup_command, finish_deployment, resume_command
 from i18n import use_language
 from permission_groups import policy_parts
 from setup import main
+from test_complete import cluster
 from test_setup import fixture
 
 
 class DeploymentFilesTests(unittest.TestCase):
+    def test_eks_export_lists_rbac_by_identity_and_scope(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / 'deployment'
+            records = create_bundle(root)
+            state = fixture()
+            target = cluster()
+            state.update(deploy_type='K8S', eks=target, namespace='kafka-test', service_account='kafka-runtime',
+                         console_mode='new', console_deploy='K8S', console_eks=target,
+                         console_namespace='console-test', wal='S3WAL', karpenter_nodepool='kafka-workers',
+                         lb_subnets=[state['subnet']], console_efs={'source': 'existing'},
+                         console_web_access={'mode': 'ingress'})
+            from eks import scheduling
+
+            state['schedule'] = scheduling('{}', nodepool='kafka-workers')
+            state['workload_bindings'] = {
+                'cluster-role': (target, 'kafka-test', 'kafka-runtime', 'pod'),
+                'console-role': (target, 'console-test', 'automq-console', 'irsa'),
+            }
+            for key in ('cluster_role', 'console_role'):
+                state[key]['AssumeRolePolicyDocument'] = {'Version': '2012-10-17', 'Statement': []}
+            with use_language('zh-CN'):
+                export(records, state)
+                export_preparation(records, state)
+                guide = write_deployment_files(records, resume=resume_command(records))
+            report = (root / 'EKS-RBAC.md').read_text()
+            request = json.loads((root / 'state' / 'cluster' / 'cluster-request.json').read_text())
+            self.assertEqual(yaml.safe_load((root / 'kafka-scheduling.yaml').read_text()),
+                             json.loads(request['spec']['scheduleSpec']))
+            self.assertIn('(kafka-scheduling.yaml)', guide.read_text())
+            self.assertIn('[审阅 EKS Kubernetes RBAC](EKS-RBAC.md)', guide.read_text())
+            self.assertIn('AmazonEKSClusterAdminPolicy', report)
+            self.assertIn('`type=cluster`', report)
+            self.assertIn('命名空间 `kube-system`', report)
+            self.assertIn('命名空间 `console-test` | `ingresses.networking.k8s.io` | `create`', report)
+            self.assertIn('`serviceaccounts` · `automq-console` | `patch`', report)
+            self.assertNotIn('`serviceaccounts` · `kafka-runtime` | `patch`', report)
+            self.assertIn('`nodepools.karpenter.sh`', report)
+            self.assertIn('`kafka-test/kafka-runtime`', report)
+            self.assertIn('命名空间 `kafka-test` | `jobs.batch` | `get, create, delete`', report)
+            self.assertIn('命名空间 `console-test` | `pods/portforward` | `create`', report)
+            self.assertIn('命名空间 `kafka-test` | `Role` · `<release>-automq-role` | '
+                          '`RoleBinding` · `<release>-automq-role-binding`', report)
+            self.assertIn('集群级 | `ClusterRole` · `<release>-automq-cluster-role` | '
+                          '`ClusterRoleBinding` · `<release>-automq-cluster-role-binding`', report)
+            self.assertIn('| `core` | `persistentvolumeclaims` | `get, list, watch, create, update, delete` | '
+                          '所有安装 | 读取 Pod 引用的 PVC，定位它绑定的 PV。', report)
+            self.assertIn('| `apps` | `statefulsets/scale` | `get, patch, update` | '
+                          '`global.autoscaling.enabled` 为 true 时 |', report)
+            self.assertIn('| `storage.k8s.io` | `volumeattachments` | `get, list, delete` | 所有安装 |', report)
+            self.assertNotIn('storageclasses.storage.k8s.io', report)
+
     def test_organized_export_moves_with_public_entry_points_and_reviewed_policies(self):
         with tempfile.TemporaryDirectory() as tmp:
             parent = Path(tmp).resolve()
@@ -78,6 +132,14 @@ class DeploymentFilesTests(unittest.TestCase):
             self.assertTrue((records / 'cleanup.py').is_file())
             self.assertIn(str(moved), shlex.split(cleanup_command(records)))
             subprocess.run(['bash', str(records / 'cleanup.sh'), '--help'], capture_output=True, check=True)
+            for options, expected in (([], '--preview'), (['--apply', '--cluster-only'], '--cluster-only')):
+                result = subprocess.run(['bash', str(records / 'cleanup.sh'), *options], cwd=parent,
+                                        capture_output=True, text=True, check=True,
+                                        env={**os.environ, 'AUTOMQ_SETUP_EXECUTABLE': str(executable)})
+                flags = result.stdout.splitlines()
+                self.assertEqual(flags[2:4], ['--cleanup-from', str(records)])
+                self.assertIn(expected, flags)
+                self.assertEqual('--preview' in flags, not options)
             (moved / policy_names[0]).write_text('{}')
             with self.assertRaisesRegex(SetupError, 'Restore the reviewed IAM file'):
                 verify_exported_policies(records)

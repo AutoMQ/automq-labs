@@ -45,6 +45,17 @@ def role_review(label, role, access=None):
                      '[trust-policy.json](trust-policy.json)')]
     if not role['create']:
         lines += ['', tr('This deployment reuses an existing role. Include its existing policies and permissions boundary in your review.')]
+    if binding := role.get('binding'):
+        from eks import SERVICE_ACCOUNT_YAML
+
+        lines += [
+            '', '## ' + tr('Kubernetes service account'), '',
+            tr('Target EKS cluster: {0}', f"`{binding['cluster']['arn']}`"), '',
+            tr('The preparation script creates this service account if needed and configures its IAM role binding.'), '',
+            tr('ServiceAccount manifest: {0}', f'[{SERVICE_ACCOUNT_YAML}]({SERVICE_ACCOUNT_YAML})'),
+        ]
+        if binding['method'] == 'pod':
+            lines += ['', tr('EKS Pod Identity associates the IAM role with this service account in EKS.')]
     if access:
         lines += [
             '',

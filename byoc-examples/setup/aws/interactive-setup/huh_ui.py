@@ -133,8 +133,8 @@ class HuhForms:
             result = self._run('input', title, keys, placeholder=placeholder, value=initial)
         return result['value']
 
-    def confirm(self, title):
+    def confirm(self, title, *, note='', affirmative=None, negative=None):
         keys = (('←/→', tr('Move')), ('Enter', tr('Submit')), ('Esc', tr('Back')))
-        result = self._run('confirm', title, keys,
-                           affirmative=tr('Confirm and continue'), negative=tr('Back'))
+        result = self._run('confirm', title, keys, note=note, confirmDialog=bool(note),
+                           affirmative=affirmative or tr('Confirm and continue'), negative=negative or tr('Back'))
         return result['confirmed']

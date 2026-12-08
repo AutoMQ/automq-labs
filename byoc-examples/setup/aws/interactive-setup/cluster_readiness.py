@@ -15,6 +15,8 @@ from cleanup import CMP, CMPRequestError
 from cmp_sign import CREATE_PATH, service_credentials
 from i18n import tr
 from deployment_preparation import PreparationError
+from core import SetupError
+from eks import KafkaJobCleanupError
 from eks_kafka_probe import check_from_eks, saved_kafka_eks_target
 from progress import operation
 
@@ -179,21 +181,28 @@ def verify_endpoints(ui, directory, cluster, endpoints, *, automatic_eks_check=F
             and ((directory / 'automq-eks-evidence.json').is_file() or saved_kafka_eks_target(directory))):
         check_from_cluster = automatic_eks_check
         if not check_from_cluster:
-            ui.explain(tr('This machine could not verify the listener. You can run a separate Kafka client in EKS to test the private address. The test starts one temporary Job, reads the Kafka cluster ID, and expires automatically.'))
+            ui.explain(tr('This machine could not verify the listener. The wizard can read the Kafka cluster ID from a temporary Job in EKS and removes the Job after the check.'))
             choices = [('check', tr('Test the private address from EKS')),
                        ('save', tr('Save the addresses for testing from my application network'))]
             action = ui.choose(tr('Where will you verify Kafka connectivity?'), lambda: choices,
                                lambda row: row[1], lambda row: row[0], choices[0], refresh=False)
             check_from_cluster = action[0] == 'check'
         if check_from_cluster:
+            job_cleanup_error = None
             try:
-                with operation(ui.show, tr('Verifying the Kafka endpoint from EKS')):
+                with operation(ui.show, tr('Verifying the Kafka endpoint from EKS'), stage='deploy.kafka_eks_probe'):
                     plain['verifiedFromEks'] = check_from_eks(directory, cluster, plain)
-            except (PreparationError, subprocess.SubprocessError, OSError, ValueError, KeyError):
+            except KafkaJobCleanupError as error:
+                job_cleanup_error = error
+                plain['verifiedFromEks'] = False
+            except (PreparationError, SetupError, subprocess.SubprocessError, OSError, ValueError, KeyError):
                 plain['verifiedFromEks'] = False
             if plain['verifiedFromEks']:
                 plain['verified'] = True
                 notes.append(tr('The Kafka client in EKS verified this Kafka cluster. Applications need network access to the advertised endpoints.'))
+            elif job_cleanup_error:
+                notes.extend((job_cleanup_error.message, *job_cleanup_error.recovery))
+                ui.explain(job_cleanup_error.message)
             else:
                 notes.append(tr('The EKS test could not confirm the Kafka cluster ID. Ask the EKS operator to verify access to the Kafka namespace, permission to create Jobs and read their logs, and whether the test Pod can start. After that, check DNS and connectivity to the Kafka address from the Pod network.'))
     destination = directory / 'kafka-connection.json'

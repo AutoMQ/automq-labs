@@ -24,7 +24,9 @@ class LanguageTests(unittest.TestCase):
     def test_option_detail_copy_is_translated(self):
         messages = catalog('zh-CN')
         for guides in (CONFIG_GUIDES, DEPLOY_GUIDES, CONSOLE_ACCESS):
-            for intro, choices in guides.values():
+            for title, (intro, choices) in guides.items():
+                for key, detail in choices.items():
+                    self.assertEqual(len(detail), 2, (title, key))
                 for message in (intro, *(line for detail in choices.values() for line in detail)):
                     if message:
                         self.assertIn(message, messages)

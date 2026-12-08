@@ -62,8 +62,15 @@ def dns_name(value):
 
 def bucket_name(value):
     value = value.strip()
+    if not value:
+        raise SetupError(tr('The S3 bucket name is required.'),
+                         recovery=(tr('Copy the name from the Amazon S3 bucket list and paste it here.'),))
+    if value.startswith(('s3://', 'arn:', 'https://', 'http://')):
+        raise SetupError(tr('This field needs the bucket name.'),
+                         recovery=(tr('Paste only the bucket name, such as kafka-data-example.'),))
     if not re.fullmatch(r'[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]', value) or '..' in value:
-        raise SetupError(tr('Enter an S3 bucket name such as kafka-data-example, using lowercase letters, numbers, periods or hyphens.'))
+        raise SetupError(tr('The S3 bucket name does not match the required format.'),
+                         recovery=(tr('Copy the bucket name from Amazon S3. It has 3–63 characters, uses lowercase letters, numbers, periods or hyphens, starts and ends with a letter or number, and contains no consecutive periods.'),))
     return value
 
 

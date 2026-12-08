@@ -1,0 +1,50 @@
+name: AWS setup checks
+
+on:
+  pull_request:
+    paths:
+      - 'byoc-examples/setup/aws/interactive-setup/**'
+      - '.github/workflows/aws-setup-check.yml'
+  push:
+    paths:
+      - 'byoc-examples/setup/aws/interactive-setup/**'
+      - '.github/workflows/aws-setup-check.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  offline:
+    strategy:
+      matrix:
+        include:
+          - os: ubuntu-latest
+            python: '3.9'
+          - os: macos-14
+            python: '3.13'
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        working-directory: byoc-examples/setup/aws/interactive-setup
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: byoc-examples/setup/aws/interactive-setup/huh-ui/go.mod
+          cache-dependency-path: byoc-examples/setup/aws/interactive-setup/huh-ui/go.sum
+      - uses: azure/setup-helm@v4
+        with:
+          version: v3.19.0
+      - name: Build and test terminal forms
+        run: |
+          cd huh-ui
+          go test ./...
+          go build -o automq-setup-huh .
+      - name: Run offline deployment and recovery tests
+        run: |
+          python -m pip install -r requirements.txt
+          python -m unittest discover -s tests

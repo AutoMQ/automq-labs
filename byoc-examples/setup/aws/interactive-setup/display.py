@@ -17,9 +17,6 @@ except ImportError:
     raise SystemExit(tr('Install the dependencies listed in the interactive setup requirements.txt.')) from None
 
 
-OVERVIEW_URL = 'https://docs.automq.com/automq-cloud/overview/what-is-automq-cloud'
-
-
 class ErrorInput:
     """Keep the error panel and the current input in one live terminal region."""
 
@@ -141,54 +138,17 @@ class Display:
 
     def introduction(self):
         self.console.print()
-        self.console.print(Text(tr('AutoMQ BYOC setup on AWS'), style='bold blue'))
-        self.console.print(Text(tr('The wizard generates IAM policies and deployment files for your selected AWS environment and AutoMQ configuration.')))
+        self.console.print(Text(tr('AutoMQ setup on AWS'), style='bold blue'))
         self.console.print()
-        self.console.print(Text(tr('Configuration · Generate IAM policies and deployment files'), style='bold'))
+        self.console.print(Text(tr('Choose a deployment method'), style='bold'))
         for line in (
-            tr('Control plane IAM policies. The AWS permissions AutoMQ Console needs to create and manage Kafka clusters.'),
-            tr('Data plane IAM policies. The AWS permissions Kafka needs to read and write S3 data and access the selected AWS services.'),
-            tr('Two deployment formats. The AWS CLI version provides scripts. The Terraform version provides Terraform configuration and commands. Use either version for this deployment.'),
+            tr('Use AutoMQ Console on EC2 or EKS to manage Kafka. This is recommended if your team wants a managed experience with less day-to-day operational work.'),
+            tr('Deploy Kafka directly to EKS with Helm, without Console. This is for teams that need extensive control over deployment and can manage operations and governance themselves.'),
         ):
             self.console.print(Text('• ' + line))
-        self.console.print(Text(tr('Share either set of IAM policy JSON files with your AWS administrator to request access. The wizard uses separate read-only permissions from this machine’s AWS identity to list and check resources.')))
         self.console.print()
         self.console.print(Text(tr('Deployment · Run locally or hand off'), style='bold'))
-        self.console.print(Text(tr('Use the generated files to prepare AWS permissions, install AutoMQ Console if needed, and submit the Kafka creation request through AutoMQ Console OpenAPI.')))
-        for line in (
-            tr('Run locally. If this machine can reach the target and has the required permissions, the wizard can prepare IAM roles and deploy AutoMQ. You can also continue with roles already prepared for this deployment.'),
-            tr('Hand off. Give the deployment files and commands to a colleague with the required permissions, or run them from a machine with the required access.'),
-        ):
-            self.console.print(Text('• ' + line))
-        self.console.print()
-        self.console.print(Text.assemble(
-            ('AutoMQ Cloud', 'bold'), '\n',
-            ('  │  ', 'blue'), tr('Create an environment and get Console installation settings'), '\n',
-            ('  ▼', 'blue'),
-        ))
-        account = Text.assemble(
-            (tr('AutoMQ Console (control plane)'), 'bold'), '  ·  ', tr('EC2 or the same EKS cluster as Kafka'), '\n',
-            ('  │  ', 'blue'), tr('Creates and manages Kafka clusters'), '\n',
-            ('  ▼\n', 'blue'),
-            (tr('Kafka cluster (data plane)'), 'bold'), '  ·  ', tr('EC2 or EKS'), '\n',
-            ('  ├─ ', 'blue'), ('Data Bucket', 'bold'), '  ·  ', tr('S3 bucket for Kafka data and metadata'), '\n',
-            ('  └─ ', 'blue'), ('Ops Bucket', 'bold'), '  ·  ', tr('S3 bucket for metrics and logs'),
-        )
-        self.console.print(Panel(
-            account, title=Text(tr('Your AWS account'), style='bold'), title_align='left',
-            box=box.ROUNDED if self.interactive else box.ASCII, border_style='blue',
-            width=min(self.console.width, 64),
-        ))
-        self.console.print(Text.assemble(
-            (tr('Kafka clients'), 'bold'), ('  ── ', 'blue'), tr('Read and write messages'),
-            (' ──▶  ', 'blue'), (tr('Kafka cluster'), 'bold'),
-        ))
-        self.console.print()
-        self.console.print(Text(tr(
-            'If this is your first AutoMQ deployment, read {0} to learn what each component does and what you and AutoMQ manage.',
-            'What is AutoMQ BYOC?',
-        )))
-        self(OVERVIEW_URL)
+        self.console.print(Text(tr('Review the deployment files and IAM policies before deploying. Run from this machine if it has the required access, or give the files to your administrator.')))
         self.console.print()
 
     def prose(self, value):

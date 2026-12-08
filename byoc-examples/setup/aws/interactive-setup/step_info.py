@@ -19,12 +19,20 @@ FSX = ('Amazon FSx for NetApp ONTAP', AWS_DOCS + 'fsx/latest/ONTAPGuide/what-is-
 EKS_ENDPOINT = ('EKS Kubernetes API endpoint access', AWS_DOCS + 'eks/latest/userguide/cluster-endpoint.html')
 POD_ID = ('Amazon EKS Pod Identity', AWS_DOCS + 'eks/latest/userguide/pod-identities.html')
 IRSA = ('IAM roles for Kubernetes service accounts', AWS_DOCS + 'eks/latest/userguide/iam-roles-for-service-accounts.html')
+CREATE_SERVICE_ACCOUNT = ('Create a Kubernetes service account',
+                          'https://kubernetes.io/docs/reference/kubectl/generated/kubectl_create/kubectl_create_serviceaccount/')
 PROFILE = ('IAM roles for Amazon EC2', AWS_DOCS + 'AWSEC2/latest/UserGuide/iam-roles-for-amazon-ec2.html')
 PROMETHEUS = ('AutoMQ monitoring with Prometheus', AUTOMQ_DOCS + 'monitoring-alert/monitoring-alert-via-prometheus')
 SUBNETS = ('Find and configure VPC subnets', AWS_DOCS + 'vpc/latest/userguide/configure-subnets.html')
 SECURITY_GROUPS = ('VPC security groups', AWS_DOCS + 'vpc/latest/userguide/vpc-security-groups.html')
 
+DATA_PLANE_RELEASES = (
+    'AutoMQ data plane release notes',
+    AUTOMQ_DOCS + 'release-notes#historical-versions-of-data-plane-cluster',
+)
+
 STEP_REFERENCES = {
+    'software_target': (DATA_PLANE_RELEASES,),
     'configuration_mode': (INSTALL,),
     'discovery_account': (('Find the AWS account ID', AWS_DOCS + 'accounts/latest/reference/manage-acct-identifiers.html'),),
     'discovery_preflight': (('IAM policy elements', AWS_DOCS + 'IAM/latest/UserGuide/reference_policies_elements.html'),
@@ -43,8 +51,8 @@ STEP_REFERENCES = {
     'console_eks': (INSTALL, EKS), 'console_eks_subnets': (EKS, SUBNETS), 'eks_target': (EKS, EKS_ENDPOINT),
     'eks_capacity': (EKS, ('EKS managed node groups', AWS_DOCS + 'eks/latest/userguide/managed-node-groups.html')),
     'eks_schedule': (EKS,), 'lb_subnets': (EKS, SUBNETS), 'eks_prerequisites': (EKS,),
-    'workload_namespace': (EKS,), 'workload_serviceaccount': (POD_ID, IRSA),
-    'cluster_binding': (POD_ID, IRSA), 'console_binding': (POD_ID, IRSA),
+    'workload_namespace': (EKS,), 'workload_serviceaccount': (POD_ID, IRSA, CREATE_SERVICE_ACCOUNT),
+    'cluster_binding': (POD_ID, IRSA), 'console_binding': (POD_ID, IRSA), 'software_identity': (POD_ID, IRSA),
     'service_access': (NETWORK, ('AWS public API and PrivateLink paths', AWS_DOCS + 'vpc/latest/privatelink/privatelink-access-aws-services.html'),
                        ('S3 gateway endpoints', AWS_DOCS + 'vpc/latest/privatelink/gateway-endpoints.html')),
     'dns_mode': (NETWORK,), 'dns': (NETWORK,), 'transport': (SECURITY,),

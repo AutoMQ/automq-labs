@@ -32,7 +32,17 @@ class ConsoleEFSNodeGroupFlowTests(unittest.TestCase):
             selected = self.wizard.discover_console_efs_node_group({})
         self.assertEqual(selected, GROUP['GroupId'])
         self.assertEqual(discover.call_count, 2)
-        self.assertIn('eks-workers | ' + GROUP['GroupId'], '\n'.join(self.output))
+        self.assertIn('eks-workers | ' + GROUP['GroupId'] + ' (recommended)', '\n'.join(self.output))
+
+    def test_multiple_matches_do_not_recommend_the_cluster_security_group(self):
+        cluster_group = dict(GROUP, GroupId='sg-0123456789abcdef1', GroupName='eks-cluster')
+        self.wizard.state['console_eks']['resourcesVpcConfig']['clusterSecurityGroupId'] = cluster_group['GroupId']
+        self.wizard.ui.read = Mock(return_value='1')
+        with patch('console_node_network.console_node_security_groups', return_value=[GROUP, cluster_group]):
+            self.assertEqual(self.wizard.discover_console_efs_node_group({}), GROUP['GroupId'])
+        output = '\n'.join(self.output)
+        self.assertIn('Choose the group dedicated to your Console nodes', output)
+        self.assertNotIn('(recommended)', output)
 
     def test_recheck_blocks_a_group_that_no_longer_covers_nodes(self):
         self.wizard.ui.read = Mock(return_value='1')

@@ -1,7 +1,6 @@
 """Run or hand off the final installation and Kafka submission for a prepared plan."""
 from deployment_layout import bundle_root, records_directory, section_directory
 from contextlib import contextmanager, nullcontext
-import fcntl
 import hashlib
 import ipaddress
 import json
@@ -24,6 +23,7 @@ from cmp_sign import METADATA_PATH, console_origin, console_requirements, creati
 from console import (CONSOLE_HTTPS_FILES, CONSOLE_SSH_KEY, PREPARE_CONSOLE_GROUP, PREPARE_SSH_KEY, PUBLIC_EC2_MODES,
                      ec2_install_entry, public_console_tunnel)
 from core import Back, RetryNode, SetupError, aws_command, received_script_command, write_private
+from deployment_operation import child_options
 from eks_console import eks_install_entry, submission_port_forward
 from deployment_preparation import (DNS_CHECK_PREFIX, DNS_CHECK_REASONS, DNS_CHECK_RECOVERY, EKS_CHECK_PREFIX,
                                     SCHEDULING_CHECK_PREFIX, scheduling_inputs,
@@ -34,6 +34,7 @@ from deployment_preparation import (DNS_CHECK_PREFIX, DNS_CHECK_REASONS, DNS_CHE
 from i18n import current_language, tr
 from progress import operation
 from step_info import EKS_ENDPOINT
+from wizard_diagnostics import fail_operation
 from templates.console_efs import ACCESS_POINT, FILE_SYSTEM, PLAN as CONSOLE_EFS_PLAN, PV as CONSOLE_EFS_PV, RECEIPT as CONSOLE_EFS_RECEIPT, SCRIPT as CONSOLE_EFS_SCRIPT
 
 
@@ -370,7 +371,7 @@ def review_local_repair(ui, command, plan, failure, *, allow_endpoint_repair=Fal
                       if failure.conflicts else None)
         endpoint = None
         if failure.endpoint_cluster:
-            with operation(ui.show, tr('Checking this machine’s public IPv4 address with AWS')):
+            with operation(ui.show, tr('Checking this machine’s public IPv4 address with AWS'), stage='eks.public_source_ip'):
                 try:
                     endpoint = propose_endpoint_access(plan, failure.endpoint_cluster)
                 except PreparationError as error:
@@ -383,7 +384,7 @@ def review_local_repair(ui, command, plan, failure, *, allow_endpoint_repair=Fal
             if endpoint is None:
                 target = next(role['binding']['cluster'] for role in plan['roles'] if role.get('binding')
                               and role['binding']['cluster']['name'] == failure.endpoint_cluster)
-                with operation(ui.show, tr('Checking the current Kubernetes API connection')):
+                with operation(ui.show, tr('Checking the current Kubernetes API connection'), stage='eks.api_connectivity'):
                     try:
                         verify_eks_api(plan['region'], target, os.environ.copy())
                     except EKSPreparationCheckError as error:
@@ -418,7 +419,7 @@ def review_local_repair(ui, command, plan, failure, *, allow_endpoint_repair=Fal
         if identities:
             revision = create_identity_recovery(identities)
         if endpoint:
-            with operation(ui.show, tr('Updating EKS endpoint access')):
+            with operation(ui.show, tr('Updating EKS endpoint access'), stage='eks.endpoint_update'):
                 apply_endpoint_access(plan, endpoint)
         if revision:
             try:
@@ -503,7 +504,7 @@ def prepare_permissions(ui, command, receipt, plan=None, *, start_local=False, a
             eks_failure = None
             prefer_diagnostics = False
             try:
-                with operation(ui.show, tr('Preparing deployment permissions')):
+                with operation(ui.show, tr('Preparing deployment permissions'), stage='deploy.permission_preparation'):
                     # Older reviewed packages do not select a working EKS route themselves.
                     # Keep their scripts and policies intact and pass the route to the child.
                     env = None
@@ -513,7 +514,9 @@ def prepare_permissions(ui, command, receipt, plan=None, *, start_local=False, a
                             reviewed = load_policy_files(plan, command.parent)
                             verify_preparation_account(reviewed)
                             env = prepare_eks_environment(reviewed)
-                    run(args, timeout=None, env=env)
+                    lock_options = (child_options(command.parent.parent, env)
+                                    if command.with_name('deployment_operation.py').is_file() else {'env': env})
+                    run(args, timeout=None, **lock_options)
                 if read_json(command.parent / RESULT_FILE) == receipt:
                     return True
             except PreparationError as error:
@@ -1006,13 +1009,15 @@ def install_console(ui, directory, review, *, start_local=False):
             if key:
                 args.append(str(Path(key).expanduser().resolve()))
         try:
-            with operation(ui.show, tr('Installing AutoMQ Console')):
+            with operation(ui.show, tr('Installing AutoMQ Console'), stage='deploy.console_install'):
                 run(args, timeout=None, env=local_eks_route(target) if helm else None)
             if not has_console_install_receipt(directory, helm):
                 marker = 'console-eks.uid' if helm else 'console-installed.json'
                 ui.show_error(tr('Console installation could not be verified'),
-                              SetupError(tr('The installer exited without the completion record {0}.', marker),
-                                         recovery=(tr('Check the installation on the target and recover its completion record in this folder before continuing to Kafka setup.'),)))
+                              SetupError(tr('The installer exited without the completion record {0}.', directory / marker),
+                                         recovery=(tr('Check the installation on the target and recover its completion record in this folder before continuing to Kafka setup.'),)),
+                              expand=False)
+                fail_operation()
                 return False
             ui.explain(tr('Console installation completed. Continuing to Kafka setup.'))
             return True
@@ -1099,6 +1104,7 @@ def install_console(ui, directory, review, *, start_local=False):
 
 
 def show_unconfirmed_submission(ui, name, signed):
+    fail_operation()
     ui.show_error(tr('Creation of Kafka cluster {0} has not been confirmed', name),
                   SetupError(tr('The wizard could not verify a response. The request may already have reached Console.'),
                              recovery=(
@@ -1146,6 +1152,7 @@ def observe_created(ui, directory, review, signed, response, url=None, *, automa
         from console_access import open_command
         ui.explain(tr('Use the command below to open a new Console connection from this computer.'))
         ui.show(open_command(directory))
+    fail_operation()
     return False
 
 
@@ -1295,7 +1302,7 @@ def wait_for_console_metadata(ui, url, credentials, requirements, *, new_console
 
     client = CMP(url, credentials, direct=direct)
     deadline = time.monotonic() + CONSOLE_READY_SECONDS
-    with operation(ui.show, tr('Waiting for AutoMQ Console to be ready')):
+    with operation(ui.show, tr('Waiting for AutoMQ Console to be ready'), stage='deploy.console_readiness'):
         while True:
             remaining = max(1, deadline - time.monotonic())
             try:
@@ -1486,15 +1493,16 @@ def submit_cluster(ui, directory, review, request, *, start_local=False):
                         return await_returned_receipt(ui, directory, review, signed)
                     return
                 try:
-                    with operation(ui.show, tr('Submitting the Kafka creation request')):
-                        run(['bash', str(signed / 'create-cluster.sh')], timeout=None)
+                    with operation(ui.show, tr('Submitting the Kafka creation request'), stage='deploy.kafka_submit'):
+                        lock_options = child_options(directory) if (directory / 'deployment_operation.py').is_file() else {}
+                        run(['bash', str(signed / 'create-cluster.sh')], timeout=None, **lock_options)
                     response = read_json(signed / 'create-response.json')
                 except (PreparationError, OSError, ValueError) as error:
                     if (signed / 'create-rejected').exists():
                         status = (signed / 'create-rejected').read_text().strip()
                         if status == 'subscription' and subscription_retry and subscription_rejected(signed):
                             subscription_retry = False
-                            with operation(ui.show, tr('Waiting for Console to refresh its subscription before retrying')):
+                            with operation(ui.show, tr('Waiting for Console to refresh its subscription before retrying'), stage='deploy.subscription_refresh'):
                                 time.sleep(SUBSCRIPTION_REFRESH_SECONDS)
                             signed, verified = next_signed_folder(ui, directory, review)
                             if signed is None:
@@ -1519,8 +1527,10 @@ def submit_cluster(ui, directory, review, request, *, start_local=False):
                         else:
                             reason = tr('The submitting machine could not establish a connection to Console.')
                             recovery = tr('Open the same URL from that machine to check access. Retry when it is reachable, or sign for a colleague who can reach it.')
-                        ui.show_error(tr('Kafka cluster submission failed for {0}', name), SetupError(reason, recovery=(recovery,)))
+                        ui.show_error(tr('Kafka cluster submission failed for {0}', name),
+                                      SetupError(reason, recovery=(recovery,)), expand=not start_local)
                         if start_local:
+                            fail_operation()
                             return False
                         signed, verified = next_signed_folder(ui, directory, review)
                         if signed is None:
@@ -1540,7 +1550,8 @@ def submit_cluster(ui, directory, review, request, *, start_local=False):
         except SetupError as error:
             if not start_local:
                 raise
-            ui.show_error(tr('Console readiness check failed'), error)
+            ui.show_error(tr('Console readiness check failed'), error, expand=False)
+            fail_operation()
             return False
         except PreparationError as error:
             if public_tunnel:
@@ -1549,25 +1560,24 @@ def submit_cluster(ui, directory, review, request, *, start_local=False):
             else:
                 ui.explain(tr('The wizard could not connect to Console through EKS. Kafka submission is paused. Confirm this machine can reach the Kubernetes API and that your identity can forward ports, then retry or use a Console URL this machine can reach.'))
             if start_local:
+                fail_operation()
                 return False
         except (KeyError, OSError, ValueError):
             ui.explain(tr('The wizard could not prepare the signed Kafka request. Open the original deployment folder and verify that cluster-request.json is readable and cmp-credentials.json contains the service account for the selected Console. Then sign again from the same folder.'))
             if start_local:
+                fail_operation()
                 return False
 
 
 @contextmanager
 def deployment_lock(directory):
-    lock = directory / '.deployment.lock'
-    fd = os.open(lock, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    from deployment_operation import DeploymentBusy, operation_lock
+
     try:
-        try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            raise SetupError(tr('This deployment is already running in another terminal.')) from None
-        yield
-    finally:
-        os.close(fd)
+        with operation_lock(records_directory(directory)):
+            yield
+    except DeploymentBusy as error:
+        raise SetupError(tr('This deployment is already running in another terminal.')) from error
 
 
 def execution_digest(review, request, receipt):
@@ -1622,13 +1632,22 @@ def deployment_execution(ui, directory, review, request, receipt, start_local):
     if start_local:
         mode = 'local'
     else:
-        ui.explain(tr('Choose who prepares the Console and Kafka IAM roles and who deploys AutoMQ. The wizard has saved the deployment files.'))
+        if review.get('consoleMode') == 'existing':
+            ui.explain(tr('The wizard has saved the deployment files. Choose who prepares the IAM roles and '
+                          'creates Kafka through the existing Console.'))
+            local = tr('Configure IAM and create Kafka through the existing Console')
+            roles_ready = tr('IAM roles ready · Create Kafka through the existing Console')
+        else:
+            ui.explain(tr('The wizard has saved the deployment files. Choose who prepares the IAM roles, '
+                          'installs Console and creates Kafka.'))
+            local = tr('Configure IAM, install Console and create Kafka')
+            roles_ready = tr('IAM roles ready · Install Console and create Kafka')
         if endpoint_scope:
             ui.explain(tr('If you deploy through the wizard, it can add this computer’s public IPv4 address to the existing EKS public access list when needed to connect. This adds one address, keeps all existing entries, and applies when reopening Console from this folder.'))
         mode = pick(ui, tr('How will you run this deployment?'), [
-            ('local', tr('Let the wizard configure IAM permissions and deploy AutoMQ')),
-            ('existing_roles', tr('Console and Kafka IAM roles are ready. Continue deployment in the wizard')),
-            ('later', tr('Exit the wizard to prepare IAM roles and deploy AutoMQ yourself')),
+            ('local', local),
+            ('existing_roles', roles_ready),
+            ('later', tr('Keep the files and deploy later or hand off')),
         ])
     if mode == 'later':
         from deployment_files import export_terraform, write_deployment_files
@@ -1655,7 +1674,11 @@ def finish_deployment(ui, directory, *, start_local=False):
     try:
         saved = selected_revision(directory)
     except PreparationError as error:
-        ui.show_error(tr('Could not select the revised deployment'), SetupError(str(error)))
+        ui.show_error(tr('Could not select the revised deployment'), SetupError(str(error)), recovery=(
+            tr('Restore the files for the saved revision, then use the resume command.'),
+        ), expand=False)
+        ui.show(resume_command(directory))
+        fail_operation()
         return
     if saved:
         directory = saved
@@ -1715,6 +1738,8 @@ def finish_console_delivery(ui, directory, review):
     finally:
         if not shown and not interrupted:
             show_result()
+    if not delivered:
+        fail_operation()
     return delivered
 
 
@@ -1756,7 +1781,8 @@ def finish_reviewed_deployment(ui, directory, *, start_local):
     if ('eksScheduling' in plan
             and plan['eksScheduling'] != scheduling_inputs(spec, plan['eksScheduling']['nodeGroup'])):
         raise SetupError(tr('The preparation plan and cluster request specify different EKS scheduling settings. Restore the original files for this deployment before resuming.'))
-    ui.section(tr('Deploy AutoMQ Console and Kafka'))
+    ui.section(tr('Deploy Kafka through an existing AutoMQ Console') if review['consoleMode'] == 'existing'
+               else tr('Deploy AutoMQ Console and Kafka'))
     ui.explain(tr('Prepared deployment: {0} · AWS account {1} · {2}', review['name'], review['account'], review['region']))
     verified = False
     revision = None
@@ -1781,6 +1807,7 @@ def finish_reviewed_deployment(ui, directory, *, start_local):
         verify_exported_policies(directory)
         if not compatible_console(review, request):
             ui.explain(tr('This saved plan uses different Console and Kafka platforms or different EKS clusters. Start a new setup and use EC2 for both, or install both in the same EKS cluster.'))
+            fail_operation()
             return
         if plan.get('region') != review['region'] or plan.get('account', review['account']) != review['account']:
             raise SetupError(tr('The preparation plan targets another AWS account or Region. Restore the original deployment-preparation directory for this deployment before resuming. The wizard did not run permission preparation or installation.'))
@@ -1814,10 +1841,12 @@ def finish_reviewed_deployment(ui, directory, *, start_local):
         verified = submit_cluster(ui, directory, review, request, start_local=local)
     except (OSError, ValueError, KeyError, TypeError):
         ui.explain(tr('Some deployment files are missing or unreadable. Restore the original output folder and resume.'))
+        fail_operation()
     except SetupError as error:
         ui.show_error(tr('Could not resume deployment'), error, recovery=(
             tr('Keep the original output folder and use the resume command after addressing the cause.'),
         ), expand=False)
+        fail_operation()
     except (Back, RetryNode):
         ui.explain(tr('Deployment paused. Your files and completed operations are saved.'))
     except (EOFError, KeyboardInterrupt):

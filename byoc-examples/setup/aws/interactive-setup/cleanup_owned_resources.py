@@ -8,7 +8,7 @@ import subprocess
 import time
 from urllib.parse import unquote
 
-from cleanup import AWS, CleanupError, EC2Console, EKSConsole, document, owns, require, run_command
+from cleanup import AWS, CleanupError, EC2Console, EKSConsole, document, kube_delete_request, owns, require, run_command
 from cleanup_storage import delete_bucket, delete_console_efs, inspect_bucket, inspect_console_efs
 from deployment_preparation import PreparationError, load_policy_files
 from i18n import tr
@@ -152,8 +152,8 @@ class OwnedResources:
         return self.kube(*scope, 'get', resource, name, '--ignore-not-found', '-o', 'json')
 
     def kube_delete(self, path, uid):
-        request = {'apiVersion': 'v1', 'kind': 'DeleteOptions', 'preconditions': {'uid': uid}}
-        self.kube('delete', '--raw=' + path, '-f', '-', input_text=json.dumps(request), parse_json=False)
+        args, request = kube_delete_request(path, uid)
+        self.kube(*args, input_text=request, parse_json=False)
 
     def binding_receipt(self, purpose, resource):
         return self.bundle / 'deployment-preparation' / '.binding-receipts' / f'{purpose}-{resource}.uid'

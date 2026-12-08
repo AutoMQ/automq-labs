@@ -7,12 +7,21 @@ import re
 import shlex
 import subprocess
 import tempfile
+import time
+from contextlib import contextmanager
 from pathlib import Path
 from textwrap import dedent
+from typing import NamedTuple
 from urllib.parse import unquote
 from i18n import tr
 from core import SetupError, aws_command, tags, write_private
 from resources import script
+
+
+SERVICE_ACCOUNT_YAML = 'service-account.yaml'
+KAFKA_SCHEDULING_YAML = 'kafka-scheduling.yaml'
+EBS_CSI_DRIVER = 'ebs.csi.aws.com'
+EBS_CSI_PROVISIONERS = (EBS_CSI_DRIVER, 'ebs.csi.eks.amazonaws.com')
 
 
 def kubeconfig_name(cluster):
@@ -30,6 +39,126 @@ def kubectl_arguments(cluster, *args):
 
 def kubectl(cluster, *args):
     return shlex.join(kubectl_arguments(cluster, *args))
+
+
+class KafkaJobCleanupError(SetupError):
+    pass
+
+
+@contextmanager
+def temporary_kafka_job(kube, namespace, manifest, *, env):
+    """Remove only the verification Job created by this run and wait for its Pods."""
+    from cleanup import CleanupError, kube_delete_request, run_command
+
+    name = manifest['metadata']['name']
+    target = [*kube, '--namespace', namespace]
+    try:
+        created = run_command([*target, 'create', '-f', '-', '-o', 'json'],
+                              input_text=json.dumps(manifest), timeout=20, env=env)
+        uid = created['metadata']['uid']
+        if not isinstance(uid, str) or not uid:
+            raise ValueError()
+    except (CleanupError, KeyError, OSError, subprocess.SubprocessError, TypeError, ValueError):
+        raise SetupError(tr('Could not confirm creation of the Kafka verification Job {0} in namespace {1}.',
+                            name, namespace)) from None
+    check_error = None
+    try:
+        yield 'job/' + name
+    except BaseException as error:
+        check_error = error
+        raise
+    finally:
+        try:
+            path = f'/apis/batch/v1/namespaces/{namespace}/jobs/{name}'
+            flags, request = kube_delete_request(path, uid, propagation_policy='Foreground')
+            run_command([*target, *flags], input_text=request, timeout=15, env=env, missing='NotFound')
+            deadline = time.monotonic() + 30
+            while True:
+                current = run_command([*target, 'get', 'job', name, '--ignore-not-found', '-o', 'json'],
+                                      timeout=8, env=env)
+                if current is None or current['metadata']['uid'] != uid:
+                    break
+                if time.monotonic() >= deadline:
+                    raise TimeoutError()
+                time.sleep(1)
+        except (CleanupError, KeyError, OSError, subprocess.SubprocessError, TypeError, ValueError):
+            message = tr('Could not confirm cleanup of the Kafka verification Job {0} and its Pods in namespace {1}.',
+                         name, namespace)
+            recovery = tr('Ask the EKS administrator to check this Job and grant permission to delete Jobs in this namespace.')
+            if isinstance(check_error, SetupError):
+                check_error.recovery += (message, recovery)
+            elif check_error is None or isinstance(check_error, Exception):
+                raise KafkaJobCleanupError(message, recovery=(recovery,), diagnostic_code='job-cleanup') from None
+
+
+def get_kubernetes(kube, env, namespace, resource, name=None, *, namespaced=True, optional=False):
+    from deployment_preparation import run
+
+    flags = ['-n', namespace] if namespaced else []
+    missing = ['--ignore-not-found'] if optional else []
+    target = [resource] if name is None else [resource, name]
+    output = run([*kube, *flags, 'get', *target, *missing, '-o', 'json'], env=env)
+    return json.loads(output) if output.strip() else None
+
+
+def ebs_storage_class(metadata, *, reclaim_policy, parameters=None):
+    return {
+        'apiVersion': 'storage.k8s.io/v1', 'kind': 'StorageClass', 'metadata': metadata,
+        'provisioner': EBS_CSI_DRIVER,
+        'parameters': {'type': 'gp3', 'encrypted': 'true', **(parameters or {})},
+        'reclaimPolicy': reclaim_policy, 'volumeBindingMode': 'WaitForFirstConsumer',
+        'allowVolumeExpansion': True,
+    }
+
+
+def metadata_storage_issue(metadata, zones):
+    if metadata.get('provisioner') not in EBS_CSI_PROVISIONERS:
+        return tr('The selected StorageClass does not use an EBS CSI driver.')
+    if zones > 1 and metadata.get('volumeBindingMode') != 'WaitForFirstConsumer':
+        return tr('Multi-AZ KRaft storage needs an EBS StorageClass with WaitForFirstConsumer.')
+    return None
+
+
+def verify_metadata_storage(get, metadata_class, zones):
+    metadata = get('storageclass', metadata_class, namespaced=False, optional=True)
+    if metadata is None:
+        raise SetupError(tr('StorageClass {0} does not exist in the selected EKS cluster. Select an existing EBS CSI StorageClass.',
+                            metadata_class))
+    issue = metadata_storage_issue(metadata, zones)
+    if issue:
+        raise SetupError(issue, recovery=(tr('Select another EBS StorageClass or let the wizard create a dedicated one.'),))
+
+
+def verify_kubernetes_storage(get, metadata_class, zones, wal, pvc=None):
+    verify_metadata_storage(get, metadata_class, zones)
+    verify_wal_storage(get, wal, pvc)
+
+
+def verify_wal_storage(get, wal, pvc=None):
+    if wal != 'fsx':
+        return
+    claim = get('pvc', pvc, optional=True) or {}
+    spec = claim.get('spec', {})
+    volume = spec.get('volumeName')
+    pv = {}
+    if claim.get('status', {}).get('phase') == 'Bound' and volume and 'ReadWriteMany' in spec.get('accessModes', []):
+        pv = get('pv', volume, namespaced=False, optional=True) or {}
+    if pv.get('spec', {}).get('csi', {}).get('driver') != 'csi.trident.netapp.io':
+        raise SetupError(tr('The ONTAP PVC must be Bound, use ReadWriteMany and be backed by Trident CSI.'))
+
+
+def nodepool_read_command(region, cluster, pool):
+    return update_kubeconfig(region, cluster) + ' && ' + kubectl(cluster, 'get', 'nodepool', pool, '-o', 'yaml')
+
+
+def service_account_yaml(namespace, name, irsa_role=None):
+    import yaml
+
+    metadata = {'name': name, 'namespace': namespace}
+    if irsa_role:
+        metadata['annotations'] = {'eks.amazonaws.com/role-arn': irsa_role}
+    return yaml.safe_dump({'apiVersion': 'v1', 'kind': 'ServiceAccount', 'metadata': metadata},
+                          sort_keys=False).rstrip()
 
 
 def kafka_node_selector(group, instance_type):
@@ -76,7 +205,7 @@ def format_vpc(vpc_id, names):
     return f'{name} ({vpc_id})' if name and name != '-' else vpc_id
 
 
-def cluster_blocker(cluster, vpc):
+def cluster_blocker(cluster, vpc, *, require_access_entry=True):
     actual_vpc = (cluster.get('resourcesVpcConfig') or {}).get('vpcId')
     status = cluster.get('status')
     mode = cluster.get('accessConfig', {}).get('authenticationMode')
@@ -86,6 +215,8 @@ def cluster_blocker(cluster, vpc):
         return 'other_vpc'
     if status != 'ACTIVE':
         return 'waiting' if status in ('CREATING', 'UPDATING') else 'inactive'
+    if not require_access_entry:
+        return None
     if mode == 'CONFIG_MAP':
         return 'config_map'
     if mode not in ('API', 'API_AND_CONFIG_MAP'):
@@ -93,8 +224,8 @@ def cluster_blocker(cluster, vpc):
     return None
 
 
-def validate_cluster(cluster, vpc, region, vpc_names=None):
-    blocker = cluster_blocker(cluster, vpc)
+def validate_cluster(cluster, vpc, region, vpc_names=None, *, require_access_entry=True):
+    blocker = cluster_blocker(cluster, vpc, require_access_entry=require_access_entry)
     if blocker is None:
         return
     name = cluster['name']
@@ -182,13 +313,14 @@ def evidence_command(directory,state,cluster,purpose):
         'daemonsets': ('status', ('numberReady', 'desiredNumberScheduled')),
         'deployments': ('status', ('availableReplicas',)),
         'nodepools': ('spec', ('template', 'limits')),
-        'nodeclasses': ('status', ('subnets',)),
+        'nodeclasses': ('status', ('subnets', 'securityGroups')),
     }
     lines = [
         'if ! command -v python3 >/dev/null 2>&1; then printf "%s\\n" '
         + shlex.quote(messages['missing_tool'].format('python3')) + ' >&2; exit 127; fi',
         'python3 - "${1-}" <<\'PY_EVIDENCE\'',
         'import json',
+        'from datetime import datetime, timezone',
         'from pathlib import Path',
         'from subprocess import run, TimeoutExpired',
         'import shlex',
@@ -285,6 +417,7 @@ def evidence_command(directory,state,cluster,purpose):
             try:
                 with TemporaryDirectory(dir=output.parent) as tmp:
                     pending = Path(tmp) / output.name
+                    result['collectedAt'] = datetime.now(timezone.utc).isoformat(timespec='seconds')
                     pending.write_text(json.dumps(result, separators=(',', ':')))
                     pending.replace(output)
             except OSError:
@@ -363,12 +496,51 @@ def invalid_evidence_section(data):
                     return field
                 if field == 'nodeclasses' and any(not isinstance(item.get('id'), str) for item in items):
                     return field
+                if field == 'nodes':
+                    labels = metadata.get('labels', {})
+                    if not isinstance(labels, dict) or any(not isinstance(value, str) for value in labels.values()):
+                        return field
             if field == 'nodepools' and not _valid_nodepool_structure(row):
                 return field
     return None
 
 
-def check_evidence(data,cluster,wal,console=False):
+def node_is_ready(node):
+    return any(condition.get('type') == 'Ready' and condition.get('status') == 'True'
+               for condition in node.get('status', {}).get('conditions', []))
+
+
+class EKSComponents(NamedTuple):
+    drivers: tuple[str, ...]
+    storage_controllers: tuple[str, ...]
+    needs_load_balancer: bool
+
+    @property
+    def deployments(self):
+        optional = ('aws-load-balancer-controller',) if self.needs_load_balancer else ()
+        return self.storage_controllers + optional
+
+
+def eks_components(wal, console=False, *, require_nlb=True, require_efs=True, require_trident=False):
+    drivers = ['ebs.csi.aws.com']
+    controllers = ['ebs-csi-controller']
+    if wal == 'FSWAL' and not console and require_efs:
+        drivers.append('efs.csi.aws.com')
+        controllers.append('efs-csi-controller')
+    if require_trident:
+        drivers.append('csi.trident.netapp.io')
+    return EKSComponents(tuple(drivers), tuple(controllers), require_nlb and not console)
+
+
+def eks_component_options(state):
+    if state.get('console_mode') != 'software':
+        return {}
+    mode = state.get('software_fs')
+    return {'require_nlb': state.get('software_access_mode') == 'nlb',
+            'require_efs': mode == 'efs', 'require_trident': mode == 'fsx'}
+
+
+def check_evidence(data, cluster, wal, console=False, **requirements):
     name = cluster['name']
     if data.get('clusterArn') != cluster['arn']:
         raise SetupError(tr('The results file does not match EKS cluster {0}. Run the check for this cluster or import a results file collected from it.', name))
@@ -381,20 +553,89 @@ def check_evidence(data,cluster,wal,console=False):
     required_nodes = max(1, status.get('desiredNumberScheduled', 1))
     if ready_nodes < required_nodes:
         raise SetupError(tr('Amazon VPC CNI (aws-node) is ready on {0} of the {1} required nodes in {2}. Ask the EKS administrator to restore the add-on and rerun the check when it is ready on all required nodes.', ready_nodes, required_nodes, name))
-    required=['ebs.csi.aws.com']+(['efs.csi.aws.com'] if wal=='FSWAL' and not console else [])
-    missing = [driver for driver in required if driver not in drivers]
+    components = eks_components(wal, console, **requirements)
+    missing = [driver for driver in components.drivers if driver not in drivers]
     if missing:
         raise SetupError(tr('The results for {0} are missing these storage drivers required by the selected deployment: {1}. Ask the EKS administrator to install them and run the check again when their controllers are available.', name, ', '.join(missing)))
-    controllers=['ebs-csi-controller']+(['efs-csi-controller'] if wal=='FSWAL' and not console else [])
-    for controller in controllers:
+    for controller in components.storage_controllers:
         if deployments.get(controller,{}).get('status',{}).get('availableReplicas',0)<1:
             raise SetupError(tr('The results for {0} show no available replica of {1}. Ask the EKS administrator to restore this storage controller, then collect new results when at least one replica is available.', name, controller))
-    if not console and deployments.get('aws-load-balancer-controller',{}).get('status',{}).get('availableReplicas',0)<1:
+    if components.needs_load_balancer and deployments.get('aws-load-balancer-controller',{}).get('status',{}).get('availableReplicas',0)<1:
         raise SetupError(tr('AWS Load Balancer Controller is unavailable in {0}. It is needed to provide network load balancers for Kafka. Ask the EKS administrator to install or restore the controller, then rerun the check when it has an available replica.', name))
-    ready=[x for x in names('nodes').values() if any(c.get('type')=='Ready' and c.get('status')=='True' for c in x.get('status',{}).get('conditions',[]))]
+    ready = [node for node in names('nodes').values() if node_is_ready(node)]
     if not ready:
         raise SetupError(tr('The results for {0} show no Ready worker nodes. Ask the EKS administrator to restore the workers, then collect new results when kubectl get nodes shows at least one Ready node.', name))
-    return {'readyNodes':len(ready),'drivers':sorted(drivers),'capacity':'user confirmation required','connectivity':'not tested'}
+    return {'readyNodes': len(ready), 'drivers': sorted(drivers),
+            'capacity': 'not tested', 'connectivity': 'not tested'}
+
+
+def pod_scheduling(expressions, tolerations):
+    return {
+        'affinity': {'nodeAffinity': {'requiredDuringSchedulingIgnoredDuringExecution': {
+            'nodeSelectorTerms': [{'matchExpressions': expressions}],
+        }}},
+        'tolerations': tolerations,
+    }
+
+
+def chart_affinities(state):
+    schedule = json.loads(state.get('schedule') or '{}')
+    terms = (schedule.get('affinity', {}).get('nodeAffinity', {})
+             .get('requiredDuringSchedulingIgnoredDuringExecution', {}).get('nodeSelectorTerms', []))
+    if len(terms) > 1 or any(
+        term.get('matchFields') or any(row['operator'] != 'In' for row in term.get('matchExpressions', []))
+        for term in terms
+    ):
+        raise SetupError(tr('The Helm Chart supports one node selector term with In expressions. Edit the placement file or use the default node pool placement.'))
+    selectors = {}
+
+    def restrict(key, values):
+        current = set(values)
+        selectors[key] = selectors[key] & current if key in selectors else current
+        if not selectors[key]:
+            raise SetupError(tr('The Kafka placement rules exclude the reviewed value for {0}.', key))
+
+    if terms:
+        for row in terms[0].get('matchExpressions', []):
+            restrict(row['key'], row['values'])
+    if state.get('capacity_mode') == 'karpenter':
+        restrict('karpenter.sh/nodepool', [state['karpenter_nodepool']])
+    else:
+        restrict('eks.amazonaws.com/nodegroup', [state['nodegroup']['nodegroupName']])
+    restrict('node.kubernetes.io/instance-type', [state['instance_type']])
+    restrict('topology.kubernetes.io/zone', [row['AvailabilityZone'] for row in state['subnets']])
+    return [{'key': key, 'values': sorted(values)} for key, values in selectors.items()], schedule.get('tolerations', [])
+
+
+def helm_zone_spread(zone_count):
+    return {'zoneSpreadConstraints': zone_count > 1, 'topologySpreadWhenUnsatisfiable': 'DoNotSchedule'}
+
+
+def kafka_scheduling_yaml(state, *, helm=False, helm_values=None, schedule_spec=None):
+    import yaml
+
+    comments = ''
+    if helm:
+        spread = helm_zone_spread(len(state['subnets']))
+        if helm_values is None:
+            affinities, tolerations = chart_affinities(state)
+        else:
+            values = helm_values['global']
+            affinities = values['nodeAffinities']
+            tolerations = values['tolerations']
+            spread = {key: values[key] for key in spread}
+        document = pod_scheduling([dict(row, operator='In') for row in affinities], tolerations)
+        # Keep this file compatible with the affinity/toleration reader.
+        comments = ''.join(f'# {line}\n' for line in yaml.safe_dump({'global': spread}, sort_keys=False).splitlines())
+    else:
+        document = json.loads(schedule_spec if schedule_spec is not None else state.get('schedule') or '{}')
+    return comments + yaml.safe_dump(document, sort_keys=False)
+
+
+def kafka_scheduling_artifact(state, **options):
+    from deployment_layout import DeploymentArtifact
+
+    return DeploymentArtifact(KAFKA_SCHEDULING_YAML, kafka_scheduling_yaml(state, **options))
 
 
 def scheduling(raw, *, nodepool=None, instance_type=None):
@@ -470,7 +711,7 @@ def default_karpenter_scheduling(pool_name, evidence):
     node = template.get('spec') if isinstance(template, dict) else None
     taints = node.get('taints', []) if isinstance(node, dict) else None
     if not isinstance(taints, list):
-        raise SetupError(tr('The EKS results for NodePool {0} contain invalid scheduling settings. Collect fresh results or import a scheduling file.', pool_name))
+        raise SetupError(tr('The EKS results for NodePool {0} contain invalid scheduling settings. Ask the EKS administrator to check the NodePool and collect fresh results.', pool_name))
     tolerations = []
     seen = set()
     for taint in taints:
@@ -478,7 +719,7 @@ def default_karpenter_scheduling(pool_name, evidence):
                 or not taint['key'] or taint['key'] != taint['key'].strip()
                 or not isinstance(taint.get('value', ''), str)
                 or taint.get('effect') not in ('NoSchedule', 'PreferNoSchedule', 'NoExecute')):
-            raise SetupError(tr('The EKS results for NodePool {0} contain invalid scheduling settings. Collect fresh results or import a scheduling file.', pool_name))
+            raise SetupError(tr('The EKS results for NodePool {0} contain invalid scheduling settings. Ask the EKS administrator to check the NodePool and collect fresh results.', pool_name))
         identity = (taint['key'], taint.get('value', ''), taint['effect'])
         if identity not in seen:
             seen.add(identity)
@@ -590,15 +831,27 @@ def scheduling_snapshot_message(schedule, allowed, state, evidence):
     return message
 
 
-def trust(state,cluster,namespace,sa,method):
-    if method=='pod':
-        statement={'Effect':'Allow','Principal':{'Service':'pods.eks.amazonaws.com'},'Action':['sts:AssumeRole','sts:TagSession'],
-                   'Condition':{'StringEquals':{'aws:RequestTag/kubernetes-namespace':namespace,'aws:RequestTag/kubernetes-service-account':sa}}}
+def workload_identity_trust(account, namespace, service_account, method, *, cluster_arn=None, issuer=None):
+    if method == 'pod':
+        tags = {'aws:RequestTag/kubernetes-namespace': namespace,
+                'aws:RequestTag/kubernetes-service-account': service_account}
+        if cluster_arn:
+            tags['aws:RequestTag/eks-cluster-arn'] = cluster_arn
+        statement = {'Effect': 'Allow', 'Principal': {'Service': 'pods.eks.amazonaws.com'},
+                     'Action': ['sts:AssumeRole', 'sts:TagSession'], 'Condition': {'StringEquals': tags}}
     else:
-        issuer=cluster['identity']['oidc']['issuer'].removeprefix('https://')
-        statement={'Effect':'Allow','Principal':{'Federated':f'arn:aws:iam::{state["account"]}:oidc-provider/{issuer}'},'Action':'sts:AssumeRoleWithWebIdentity',
-                   'Condition':{'StringEquals':{issuer+':aud':'sts.amazonaws.com',issuer+':sub':f'system:serviceaccount:{namespace}:{sa}'}}}
-    return {'Version':'2012-10-17','Statement':[statement]}
+        provider = issuer.removeprefix('https://')
+        statement = {'Effect': 'Allow', 'Principal': {'Federated': f'arn:aws:iam::{account}:oidc-provider/{provider}'},
+                     'Action': 'sts:AssumeRoleWithWebIdentity',
+                     'Condition': {'StringEquals': {provider + ':aud': 'sts.amazonaws.com',
+                                                    provider + ':sub': f'system:serviceaccount:{namespace}:{service_account}'}}}
+    return {'Version': '2012-10-17', 'Statement': [statement]}
+
+
+def trust(state, cluster, namespace, sa, method):
+    account = state['account'] if method == 'irsa' else None
+    issuer = cluster['identity']['oidc']['issuer'] if method == 'irsa' else None
+    return workload_identity_trust(account, namespace, sa, method, issuer=issuer)
 
 
 def workload_role_name(state, purpose):
@@ -717,8 +970,10 @@ def component_commands(directory,state,cluster,data,purpose,console=False, *, on
     lines = [update_kubeconfig(region, cluster), 'export KUBECONFIG=' + shlex.quote(kubeconfig_name(cluster))]
     components=[]
     if 'ebs.csi.aws.com' not in drivers: components.append(('ebs-csi-controller-sa','aws-ebs-csi-driver','AmazonEBSCSIDriverPolicy'))
-    if state['wal']=='FSWAL' and not console and 'efs.csi.aws.com' not in drivers: components.append(('efs-csi-controller-sa','aws-efs-csi-driver','AmazonEFSCSIDriverPolicy'))
-    needs_lbc = not console and 'aws-load-balancer-controller' not in deployments
+    requirements = eks_components(state['wal'], console, **eks_component_options(state))
+    if 'efs.csi.aws.com' in requirements.drivers and 'efs.csi.aws.com' not in drivers:
+        components.append(('efs-csi-controller-sa', 'aws-efs-csi-driver', 'AmazonEFSCSIDriverPolicy'))
+    needs_lbc = requirements.needs_load_balancer and 'aws-load-balancer-controller' not in deployments
     if only_for_missing_components and not (components or needs_lbc):
         return None
     if components or needs_lbc:
@@ -786,6 +1041,22 @@ def _nodepool_requirements(template):
     return requirements
 
 
+KARPENTER_CAPACITY_TYPE = 'karpenter.sh/capacity-type'
+
+
+def karpenter_capacity_types(pool):
+    rules = [rule for rule in _nodepool_requirements(pool.get('spec', {}).get('template', {}))
+             if rule['key'] == KARPENTER_CAPACITY_TYPE]
+    if not rules:
+        return ()
+    allowed = tuple(value for value in ('on-demand', 'spot', 'reserved')
+                    if all(_karpenter_allows(rule, value) for rule in rules))
+    if not allowed:
+        raise SetupError(tr('NodePool {0} excludes all supported EC2 capacity types. Choose another NodePool or ask the EKS administrator to check its capacity type setting.',
+                            pool['metadata']['name']))
+    return allowed
+
+
 def _check_selected_nodepool(pool, evidence, candidate_values):
     row = next((item for item in evidence.get('nodepools', {}).get('items', [])
                 if item['metadata']['name'] == pool), None)
@@ -810,7 +1081,7 @@ def _check_selected_nodepool(pool, evidence, candidate_values):
         candidate_values[key] = remaining
 
 
-def karpenter_instance_types(pool, data, state, candidates, *, node_counts=None):
+def karpenter_instance_types(pool, data, state, candidates):
     pool_name = pool['metadata']['name']
     template = pool.get('spec', {}).get('template', {})
     spec = template.get('spec', {})
@@ -826,6 +1097,7 @@ def karpenter_instance_types(pool, data, state, candidates, *, node_counts=None)
                             reference, ', '.join(sorted(missing))))
 
     requirements = _nodepool_requirements(template)
+    capacity_types = karpenter_capacity_types(pool)
     zone_key = 'topology.kubernetes.io/zone'
     zones = {subnet['AvailabilityZone'] for subnet in state['subnets']}
     for requirement in requirements:
@@ -835,26 +1107,27 @@ def karpenter_instance_types(pool, data, state, candidates, *, node_counts=None)
                 raise SetupError(tr('NodePool {0} excludes these Kafka availability zones: {1}. Choose a different NodePool or return to Kafka node subnets to change those zones.',
                                     pool_name, ', '.join(excluded)))
 
-    cpu = pool.get('spec', {}).get('limits', {}).get('cpu')
-    capacity = math.inf
-    if cpu is not None:
-        try:
-            quantity = str(cpu)
-            capacity = float(quantity.removesuffix('m')) / (1000 if quantity.endswith('m') else 1)
-            if not math.isfinite(capacity) or capacity < 0:
-                raise ValueError()
-        except ValueError:
-            raise SetupError(tr('The CPU limit in NodePool {0} could not be read as a Kubernetes CPU quantity. Ask the EKS administrator to correct the limit and collect fresh results, or choose another NodePool.',
-                                pool_name)) from None
-
     matches = []
     unchecked = {rule['key'] for rule in requirements if rule.get('minValues')}
     for candidate in candidates:
         labels = _karpenter_instance_labels(candidate)
-        unchecked.update(rule['key'] for rule in requirements if rule['key'] != zone_key and rule['key'] not in labels)
-        count = state['node_count'] if node_counts is None else node_counts[candidate['type']]
-        if candidate['cpu'] * count > capacity:
-            continue
+        unchecked.update(rule['key'] for rule in requirements
+                         if rule['key'] not in (zone_key, KARPENTER_CAPACITY_TYPE) and rule['key'] not in labels)
         if all(_karpenter_allows(rule, labels[rule['key']]) for rule in requirements if rule['key'] in labels):
             matches.append(candidate)
-    return matches, sorted(unchecked)
+    return matches, sorted(unchecked), capacity_types
+
+
+def karpenter_cpu_limit(pool):
+    cpu = pool.get('spec', {}).get('limits', {}).get('cpu')
+    if cpu is None:
+        return math.inf
+    try:
+        quantity = str(cpu)
+        capacity = float(quantity.removesuffix('m')) / (1000 if quantity.endswith('m') else 1)
+        if not math.isfinite(capacity) or capacity < 0:
+            raise ValueError()
+        return capacity
+    except ValueError:
+        raise SetupError(tr('The CPU limit in NodePool {0} could not be read as a Kubernetes CPU quantity. Ask the EKS administrator to correct the limit and collect fresh results, or choose another NodePool.',
+                            pool['metadata']['name'])) from None

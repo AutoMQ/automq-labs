@@ -55,7 +55,7 @@ class HuhTerminalTests(TerminalSession):
                     expect('自动发现资源并核验配置')
                 send(b'\r')
                 expect('第 2 步')
-                expect('你要用哪个 Console 管理集群？')
+                expect('你想如何部署 AutoMQ？')
                 expect('官方文档')
                 if mode == 'plain':
                     expect('> ')
@@ -63,21 +63,23 @@ class HuhTerminalTests(TerminalSession):
                 raw = output.decode(errors='replace')
                 screen = re.sub(r'\x1b\[[0-?]*[ -/]*[@-~]', '', raw).replace('\r', '')
                 step = screen[screen.index('第 2 步'):]
-                self.assertIn('第 2 步 · 选择 AutoMQ Console\n\n步骤说明', step)
-                self.assertIn('还没有 Console？选择「安装新的 Console」。\n\n你要用哪个 Console 管理集群？', step)
+                self.assertIn('第 2 步 · 选择部署方式\n\n步骤说明', step)
+                self.assertIn('你想如何部署 AutoMQ？', step)
+                self.assertNotIn('Software', step)
+                self.assertNotIn('BYOC', step)
+                self.assertIn('无需安装 Console（直接部署到 EKS）', step)
                 self.assertNotIn('│', step)
                 if mode == 'huh':
                     self.assertIn('\n  > 安装新的 Console\n', step)
-                    self.assertIn('使用已有 Console\n\n快捷键', step)
+                    self.assertIn('无需安装 Console（直接部署到 EKS）\n\n快捷键', step)
                     self.assertRegex(step, r'\[Esc\] 返回\n[ \t]+\[F2\] 查看摘要')
                 else:
-                    self.assertIn('管理集群？\n\n  1. 安装新的 Console', step)
+                    self.assertIn('你想如何部署 AutoMQ？\n\n  1. 安装新的 Console', step)
                     self.assertIn('\n\nb. 返回\n快捷键', step)
                 if not no_color:
-                    self.assertIn('\x1b[1;34m第 2 步 · 选择 AutoMQ Console', raw)
+                    self.assertIn('\x1b[1;34m第 2 步 · 选择部署方式', raw)
                     self.assertIn('\x1b[36m步骤说明\x1b[0m\r\n\x1b[2mAutoMQ Console 是', raw)
-                    self.assertIn('\x1b[0m\r\n还没有 Console？选择「安装新的 Console」。', raw)
-                    self.assertIn('\x1b[1m你要用哪个 Console 管理集群？', raw)
+                    self.assertIn('\x1b[1m你想如何部署 AutoMQ？', raw)
                     if mode == 'huh':
                         self.assertIn('\x1b[34m  > 安装新的 Console', raw)
                         self.assertIn('[Enter] \x1b[2m选择', raw)
@@ -92,6 +94,37 @@ class HuhTerminalTests(TerminalSession):
                 expect('> ')
                 send(b'\x04')
                 self.assertEqual(process.wait(timeout=5), 130)
+
+    def test_no_console_dialog_defaults_to_back_and_requires_confirmation(self):
+        with tempfile.TemporaryDirectory() as directory:
+            process, expect, send, output = self.terminal([
+                str(SETUP / 'setup.py'), '--lang', 'zh-CN', '--ui', 'huh',
+                '--output', str(Path(directory) / 'out'),
+            ], columns=48, no_color=True)
+            expect('按 Enter 开始')
+            send(b'\r')
+            expect('自动发现资源并核验配置')
+            send(b'\r')
+
+            for action in (b'\r', b'\x1b', b'\x1b[C\r'):
+                expect('无需安装 Console（直接部署到 EKS）')
+                expect('快捷键')
+                send(b'\x1b[B\x1b[B\r')
+                expect('确认无需 Console，直接部署 Kafka？')
+                expect('此方式适合有高度定制')
+                expect('通过 Helm 将 Kafka')
+                expect('如果希望获得托管式体验')
+                expect('继续配置 EKS')
+                expect('返回选择')
+                expect('╯')
+                self.assertNotIn('第 3 步'.encode(), output)
+                self.assertNotIn('已选：无需安装 Console'.encode(), output)
+                send(action)
+
+            expect('已选：无需安装 Console')
+            expect('第 3 步')
+            expect('Kafka 部署区域')
+            self.stop(process)
 
     def test_network_details_are_opened_on_request(self):
         code = '''
@@ -271,10 +304,9 @@ with use_language('zh-CN'), TemporaryDirectory() as temp:
         expect('> 由本机查询 EKS 集群 test-eks 的节点和插件')
         expect('导入已有 EKS 检查结果')
         send(b'\r')
-        expect('确认并继续')
-        self.assertNotIn('EKS 检查结果文件路径'.encode(), output)
-        send(b'\x1b[D\r')
         expect('READY=1')
+        self.assertNotIn('确认并继续'.encode(), output)
+        self.assertNotIn('EKS 检查结果文件路径'.encode(), output)
         self.assertEqual(process.wait(timeout=5), 0)
 
     def test_plaintext_kafka_authentication_accepts_anonymous_default(self):

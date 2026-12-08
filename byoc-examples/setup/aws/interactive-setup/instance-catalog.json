@@ -29,7 +29,8 @@
     "bandwidthMiBps": 240,
     "directWriteMiBps": 40,
     "walModes": [
-      "S3WAL"
+      "S3WAL",
+      "FSWAL"
     ]
   },
   {
@@ -40,7 +41,8 @@
     "bandwidthMiBps": 480,
     "directWriteMiBps": 80,
     "walModes": [
-      "S3WAL"
+      "S3WAL",
+      "FSWAL"
     ]
   },
   {
@@ -62,7 +64,8 @@
     "bandwidthMiBps": 960,
     "directWriteMiBps": 160,
     "walModes": [
-      "S3WAL"
+      "S3WAL",
+      "FSWAL"
     ]
   }
 ]
