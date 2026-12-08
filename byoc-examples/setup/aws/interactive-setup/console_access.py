@@ -15,6 +15,7 @@ import socket
 import ssl
 import sys
 import time
+from typing import Optional
 import webbrowser
 from urllib.error import HTTPError, URLError
 from urllib.parse import urljoin, urlsplit
@@ -41,7 +42,7 @@ MAX_ASSET_BYTES = 16 * 1024 * 1024
 @dataclass
 class ConsoleAcceptance:
     page_ready: bool = False
-    instance_list_ready: bool | None = None
+    instance_list_ready: Optional[bool] = None
     notes: list = field(default_factory=list)
 
 
