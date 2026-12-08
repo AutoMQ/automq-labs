@@ -35,7 +35,7 @@ The output includes AWS CLI scripts and a Terraform configuration. Choose one en
 
 During configuration, go back to change an earlier choice. When you return to a step, press Enter to accept the previous input if it still applies to the current resources. The wizard asks you to confirm the checks again.
 
-Press Ctrl+C at a configuration prompt to pause. The wizard prints the unfinished step and a command with the full output path. Rerun that command, or repeat the original `--output` command on this machine. The wizard opens the unfinished step in the original language and restores the values from confirmed steps. To use a changed certificate or other input file, return to its step and select the file again.
+Press Ctrl+C at a configuration prompt to pause. The wizard prints the unfinished step and a command with the full output path. Rerun that command, or repeat the original `--output` command on this machine. The wizard restores confirmed values and uses the language selected by the current command. The printed resume command includes the language option. To use a changed certificate or other input file, return to its step and select the file again.
 
 The output directory is private to your user. During configuration, `.configuration-resume.private.json` contains the confirmed settings, including credentials already supplied. Keep this recovery file on this machine. The wizard removes it once the deployment files are ready to hand off. Older versions can resume from completed deployment files. An unfinished directory made by an older version has no configuration checkpoint and needs a fresh `--output` folder.
 
@@ -115,12 +115,7 @@ In the private DNS step, use a hosted zone you manage or press `c` to create one
 
 At **Choose a deployment method**, select **Install a new Console**, **Use an existing Console**, or **Deploy to EKS without Console**. For either Console option, sign in to AutoMQ Cloud and copy the full Docker command for the target AWS environment from **Environment Details → Installation Script**. For direct EKS deployment, follow the Helm instructions in the generated deployment README. [AutoMQ Cloud](https://console.automq.cloud) · [Install AutoMQ on AWS](https://docs.automq.com/automq-cloud/getting-started/install-byoc-environment/aws/install-automq-on-aws)
 
-Use `--lang zh-CN` for Simplified Chinese. Menu action keys and generated
-AWS CLI commands use the same inputs in both languages.
-
-```bash
-python3 setup.py --lang zh-CN --output /path/to/new-output
-```
+The wizard defaults to English. Run `python3 setup.py --help` to see the language codes accepted by `--lang`. Menu action keys and AWS CLI parameters are the same in every language.
 
 At **Kafka cluster sizing**, choose **Quick start with three nodes** to evaluate Kafka. It defaults to S3 WAL and uses the smallest suitable instance profile available for the selected deployment. Selecting a file system WAL asks for peak write rate to size that file system.
 
@@ -168,11 +163,11 @@ The tests exercise EC2/EKS selections, quick start and workload-based sizing, co
 The [EKS regression case](tests/EKS.md) uses an existing EKS and managed node
 group to install a Helm Console and create a three-AZ EFS instance.
 
-### 创建前的异步就绪条件
+### Check Console and subscription readiness before creating Kafka
 
-新 Console 安装后，先等待 Home 显示 `ACTIVE`，再确认该环境的 UsageBased 订阅或试用可用，最后执行创建 curl。CMP 定期向 Ops Bucket 写入环境元数据，Home 定期读取并更新状态；当前代码两者均约每 60 秒执行一次。CMP 的订阅信息也异步刷新。不能把 HTTP 服务可访问、Bucket 已创建或固定等待时长作为全部就绪的证明。
+Initialize the new Console and wait for its environment to show `ACTIVE` in AutoMQ Cloud. Confirm that the environment has an available UsageBased subscription or trial before submitting the Kafka creation request. Console writes environment metadata to the operations bucket, and AutoMQ Cloud reads it asynchronously. Console refreshes subscription information on a separate schedule.
 
-Home 长时间保持 `INSTALLED` 时，核对 Console 初始化、Ops Bucket 跨账号授权、环境元数据和 Home 同步。Home `ACTIVE` 不代表订阅一定可用；`Instance.NoAvailableSubscription` 应核对实际订阅或试用，不自动重试创建、不切换计费模式绕过校验。向导只输出操作指引，不连接 CMP 做检查。签名包中的 `BEFORE-CREATE.md` 保留上述前置条件；curl 失败时保留响应并提示对应处理。
+If the environment stays `INSTALLED`, check Console initialization, cross-account access to the operations bucket, and environment metadata synchronization. If Console returns `Instance.NoAvailableSubscription`, check the actual subscription or trial in AutoMQ Cloud and wait for Console to refresh it. The signed request package includes these checks in `BEFORE-CREATE.md` and saves the response for troubleshooting.
 
 ### Prepare and use an existing EKS cluster
 

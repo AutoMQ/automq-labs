@@ -83,7 +83,6 @@ class ConfigurationCheckpoint:
     def __init__(self, directory):
         self.directory = directory
         self.path = directory / FILENAME
-        self.language = current_language()
 
     def save(self, wizard, initial, index):
         history = []
@@ -102,7 +101,7 @@ class ConfigurationCheckpoint:
                     artifacts.append([name, owner, digest])
         drafts = [[scope, [[kind, label, value] for (kind, label), value in inputs.items()]]
                   for scope, inputs in wizard.input_drafts.items()]
-        data = {'version': 2, 'language': self.language, 'directory': str(self.directory), 'nodes': wizard.nodes,
+        data = {'version': 2, 'language': current_language(), 'directory': str(self.directory), 'nodes': wizard.nodes,
                 'stepRevisions': self.step_revisions(wizard.nodes, wizard.state),
                 'index': index, 'step': wizard.nodes[index],
                 'initial': initial, 'history': history, 'drafts': drafts, 'artifacts': artifacts}
@@ -160,7 +159,6 @@ class ConfigurationCheckpoint:
                 restart = min(prefix, len(wizard.nodes) - 1) <= index
                 index = min(index, prefix, len(wizard.nodes) - 1)
                 resume_nodes = wizard.nodes
-            self.language = data['language']
             initial = data['initial']
             state = deepcopy(initial)
             history = []

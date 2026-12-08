@@ -10,7 +10,7 @@ from unittest.mock import Mock, patch
 from configuration_checkpoint import ConfigurationCheckpoint, FILENAME, locked
 from core import Back, SetupError, request_body, write_private
 from flows import AWSWizard
-from i18n import current_language, use_language
+from i18n import current_language, tr, use_language
 from manual_verification import VerificationCommand
 from setup import UI, Wizard, main
 from step_info import summary_lines
@@ -79,11 +79,11 @@ class ConfigurationRecovery(unittest.TestCase):
         self.assertIn('secret-from-earlier-step', path.read_text())
         self.assertNotIn('unsubmitted-field', path.read_text())
         self.assertNotIn('secret-from-earlier-step', '\n'.join(self.lines))
-        self.assertTrue(any('--deploy-from' in line and str(self.directory) in line for line in self.lines))
+        self.assertTrue(any('--lang zh-CN --deploy-from' in line and str(self.directory) in line for line in self.lines))
         self.assertTrue(any('second' in line and '配置已暂停' in line for line in self.lines))
         second = self.wizard(resume=True)
         def resumed():
-            self.assertEqual(current_language(), 'zh-CN')
+            self.assertEqual(current_language(), 'en')
             self.assertEqual(second.state['console_password'], 'secret-from-earlier-step')
             self.assertNotIn('incomplete', second.state)
             command = second.state['manual_confirmations']['VPC']['commands'][0]
@@ -211,15 +211,19 @@ class ConfigurationRecovery(unittest.TestCase):
         with patch('setup.UI', side_effect=lambda **kw: answers(iter(['2', '1']))), \
                 patch('setup.read_home_command', side_effect=KeyboardInterrupt), \
                 redirect_stderr(StringIO()), redirect_stdout(StringIO()):
-            self.assertEqual(main(['--output', str(self.directory)]), 130)
-        for flag in ('--deploy-from', '--output'):
+            self.assertEqual(main(['--lang', 'zh-CN', '--output', str(self.directory)]), 130)
+        for flag, language in (('--deploy-from', 'en'), ('--output', 'en'), ('--deploy-from', 'zh-CN')):
             self.lines.clear()
-            with self.subTest(flag=flag), patch('setup.UI', side_effect=lambda **kw: answers(iter([]))), \
+            flags = ['--lang', language] if language == 'zh-CN' else []
+            with self.subTest(flag=flag, language=language), patch('setup.UI', side_effect=lambda **kw: answers(iter([]))), \
                     patch('setup.read_home_command', side_effect=KeyboardInterrupt), \
                     redirect_stderr(StringIO()), redirect_stdout(StringIO()):
-                self.assertEqual(main([flag, str(self.directory)]), 130)
-                self.assertTrue(any('Get the Console installation command' in line for line in self.lines))
-                self.assertFalse(any('How should the wizard get your AWS resources?' in line for line in self.lines))
+                self.assertEqual(main([*flags, flag, str(self.directory)]), 130)
+                with use_language(language):
+                    self.assertIn(tr('Get the Console installation command'), '\n'.join(self.lines))
+                    self.assertNotIn(tr('How should the wizard get your AWS resources?'), '\n'.join(self.lines))
+                if not flags:
+                    self.assertNotRegex('\n'.join(self.lines), r'[\u3400-\u4dbf\u4e00-\u9fff]')
         old = self.directory.parent / 'old'
         old.mkdir()
         with redirect_stderr(StringIO()) as output:

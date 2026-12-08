@@ -266,6 +266,7 @@ exit 254
                 self.assertEqual(state['configuration_mode'], 'manual')
                 self.assertEqual(state['deploy_type'], platform)
                 summary = '\n'.join(ui.messages)
+                self.assertNotRegex(summary, r'[\u3400-\u4dbf\u4e00-\u9fff]')
                 if console_mode == 'existing':
                     self.assertIn('The wizard submits the Kafka creation request through the existing Console OpenAPI.', summary)
                 else:
@@ -282,6 +283,7 @@ exit 254
                 self.assertEqual((folder / 'deployment-preparation' / 'preparation-plan.json').is_file(), True)
                 script = folder / 'manual-verification' / 'verify-manual-resources.sh'
                 subprocess.run(['bash', '-n', script], check=True)
+                self.assertNotRegex(script.read_text(), r'[\u3400-\u4dbf\u4e00-\u9fff]')
                 self.assertNotIn('fixture-home-secret', script.read_text())
                 self.assertNotIn('fixture-home-secret', '\n'.join(ui.messages))
                 if platform == 'K8S':
@@ -353,8 +355,10 @@ exit 254
         self.assertIn('Pending verification', (folder / 'manual-verification' / 'README.md').read_text())
         manual_checks = (folder / 'manual-verification' / 'verify-manual-resources.sh').read_text()
         self.assertIn('get storageclass fixture-metadata-gp3', manual_checks)
-        self.assertIn('--deploy-from', (folder / 'README.md').read_text())
+        guide = (folder / 'README.md').read_text()
+        self.assertIn('--deploy-from', guide)
         summary = '\n'.join(ui.messages)
+        self.assertNotRegex(guide + summary, r'[\u3400-\u4dbf\u4e00-\u9fff]')
         self.assertIn('Kafka Pods run on worker nodes in the selected EKS cluster.', summary)
         self.assertNotIn('Console deploys Kafka Pods', summary)
         self.assertNotIn('Checking the wizard’s read-only AWS access', summary)

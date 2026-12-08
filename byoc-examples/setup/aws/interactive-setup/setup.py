@@ -1407,14 +1407,13 @@ class Wizard:
                     raise SetupError(tr('This configuration targets AWS account {0}. Switch the AWS CLI to that account and run the same resume command. Your confirmed steps are saved.', self.state.get('account')))
             if resume:
                 self.ui.explain(tr('Resuming configuration in {0}.', self.directory))
-            with use_language(self.checkpoint.language):
-                try:
-                    return self._run_steps(initial, index)
-                except (EOFError, KeyboardInterrupt):
-                    if self.checkpoint:
-                        self.ui.explain(tr('To continue from this output folder, run:'))
-                        self.ui.show(resume_command(self.directory))
-                    raise
+            try:
+                return self._run_steps(initial, index)
+            except (EOFError, KeyboardInterrupt):
+                if self.checkpoint:
+                    self.ui.explain(tr('To continue from this output folder, run:'))
+                    self.ui.show(resume_command(self.directory))
+                raise
 
     def _run_steps(self, initial_state, index):
         from step_info import reference_lines, summary_lines
@@ -2340,8 +2339,6 @@ def print_quick_start(language):
     print(tr('Start setup with a new output folder. To resume or manage a deployment, use its original output folder.'))
     for label, flags in examples:
         print(f'\n{label}\n  {shlex.join([*localized_command, *flags])}')
-    if language == 'en':
-        print(f"\n简体中文\n  {shlex.join([*command, '--lang', 'zh-CN'])}")
 
 
 def main(argv=None):
