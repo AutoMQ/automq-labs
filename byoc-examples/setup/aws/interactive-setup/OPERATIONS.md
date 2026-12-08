@@ -1,5 +1,5 @@
 ---
-last_updated: 2026-12-05
+last_updated: 2026-12-08
 ---
 
 # AWS setup operations guide
@@ -22,12 +22,16 @@ Open the generated deployment folder’s `README.md` for commands and handoff in
 
 Keep the output folder outside the Git checkout. It can contain Console and AutoMQ Cloud credentials, TLS private keys, SSH keys, kubeconfig files and deployment records. Keep the original output for resume and uninstall. Share only the specific files needed for a handoff.
 
+Newly generated `cleanup.sh` scripts use the wizard's uninstall preview and ownership checks. On another machine, set `AUTOMQ_SETUP_EXECUTABLE` to the wizard executable or `AUTOMQ_SETUP_SOURCE` to `setup.py` in a working source installation.
+
+Use one terminal at a time for changes to the same deployment folder. The wizard, current uninstall entry point, and generated IAM preparation runner share a local lock. A new signed creation package uses the same lock when run from its original deployment folder. A copied preparation folder has its own lock, and a copied signed creation package keeps its own submission record. Return that record before continuing in the wizard.
+
 The output includes AWS CLI scripts and a Terraform configuration. Choose one entry point for the same reviewed deployment. Run `terraform -chdir=terraform init`, `terraform -chdir=terraform plan` and `terraform -chdir=terraform apply` from the output directory to use Terraform. Terraform calls the setup wizard for permission preparation, Console installation and Kafka creation through the Console OpenAPI. Keep the wizard available on the execution machine. `terraform/README.md` describes how to transfer the output and select the wizard executable. Terraform state records execution only. Use the setup wizard to uninstall the cloud resources.
 
 ### Provide AWS resources
 
-- **Automatic discovery.** Select EC2 or EKS and enter the target AWS account. The Region comes from the Console installation command. Review the requested reads in `discovery-read-policy.json`. If you plan to discover optional resources, include them before handing the policy to an administrator. The preflight uses the local AWS CLI identity and shows its ARN, checks it can run now, and checks that need a selected resource. If a group fails, retry or enter values manually for that group. Deployment roles and Kubernetes access are prepared separately.
-- **Manual entry.** Run the configuration wizard without AWS or Kubernetes credentials, AWS CLI or kubectl. Paste the Console installation command and enter the required resource values. For each group, check the settings in the relevant console or run the read-only commands and compare the output with the expected results shown next to them. Confirm the group after the checks pass. AWS inventory and subscription checks are deferred in this mode. Private DNS needs a prepared hosted zone. Public DNS needs the environment's existing AutoMQ-managed hosted zone ID and associated role ARN. The guide writes `manual-verification/README.md` and `verify-manual-resources.sh` with the same expected results and stops after exporting the deployment files. Run `--deploy-from` on a machine with the necessary credentials to deploy.
+- **Automatic discovery.** Choose how the wizard uses AWS permissions. The wizard identifies the target account from the local AWS CLI identity once you continue with automatic checks. The preflight shows the account and caller ARN and reports which reads need attention. You can review the account-scoped policy in `discovery-read-policy.json` by entering the target account before any AWS checks. Request only the reads you need, continue with your existing permissions, or switch to manual planning. Deployment roles and Kubernetes access are prepared separately.
+- **Manual entry.** Plan the deployment without AWS or Kubernetes credentials, AWS CLI or kubectl. Enter the resource values the wizard asks for and use the displayed commands to verify them. An administrator can run the commands from a machine with read access and confirm the expected results with you. For deployments through Console, provide the Console installation command and the hosted zone required for your selected DNS option. The wizard shows where it will save the verification checklist and commands when it generates the deployment files. Run `--deploy-from` on a machine with the necessary permissions when you are ready to deploy.
 
 During configuration, go back to change an earlier choice. When you return to a step, press Enter to accept the previous input if it still applies to the current resources. The wizard asks you to confirm the checks again.
 
@@ -37,7 +41,7 @@ The output directory is private to your user. During configuration, `.configurat
 
 In manual mode, the guide uses its bundled AutoMQ instance catalog to recommend a Kafka instance type and node count. The list includes CPU, memory and architecture for each candidate. Check that the selected EC2 Availability Zones, EKS node group or Karpenter NodePool can provide the chosen type and capacity.
 
-For Karpenter, **Use default scheduling for the selected NodePool (recommended)** pins Kafka to that pool and generates precise tolerations for its regular taints from the EKS results. Startup taints remain subject to node initialization. Choose **Import Kafka scheduling settings from YAML or JSON** for additional affinity or tolerations. In manual mode without EKS results, confirm that the pool needs no additional rules before using the default, or import a file from the EKS administrator.
+For Kafka on EKS, the wizard generates placement rules from the selected NodePool or managed node group and its taints. Use **View Kafka scheduling YAML** to review the configuration. The wizard shows the full path where it will save `kafka-scheduling.yaml` when it generates the deployment files. In manual mode, use the displayed read-only command to collect the required node settings or confirm that the selected capacity has no taints. Startup taints remain subject to node initialization.
 
 For a new Console EFS file system on EKS, automatic discovery lists security groups shared by all currently eligible Console nodes in the selected zones. It verifies each node's EC2 instance, VPC, zone, state and attached groups, then rechecks the selected group. The deployment creates a separate EFS mount-target group that permits TCP 2049 from that source group. The cluster security group is suggested only when the node checks establish that it applies. If no group covers the nodes, prepare a shared group or revise the selected Console zones. Use manual entry to provide a group ID and confirm the same VPC and node-attachment checks with the displayed commands. New or replacement nodes must retain the reviewed EFS access. The new-EKS-Console discovery policy includes the regional `ec2:DescribeInstances` read for this check.
 
@@ -109,7 +113,7 @@ After you choose where Kafka and Console run, the first identity step shows how 
 
 In the private DNS step, use a hosted zone you manage or press `c` to create one for Kafka. Verify the domain, AWS account, Region and VPC. Choose to create it with your current AWS credentials or copy the command for an administrator. Confirming creation adds one private hosted zone and associates it with the selected VPC. The guide saves its ID under `private-zone-receipts/` and refreshes the selection list.
 
-In the first step, choose whether to prepare a new AutoMQ Console installation or use an existing Console. Then sign in to AutoMQ Cloud and copy the full Docker installation command for the AWS environment you want to use. If the environment is already registered, find the command under Installation Script in Environment Details. [AutoMQ Cloud](https://console.automq.cloud) · [Install AutoMQ on AWS](https://docs.automq.com/automq-cloud/getting-started/install-byoc-environment/aws/install-automq-on-aws)
+At **Choose a deployment method**, select **Install a new Console**, **Use an existing Console**, or **Deploy to EKS without Console**. For either Console option, sign in to AutoMQ Cloud and copy the full Docker command for the target AWS environment from **Environment Details → Installation Script**. For direct EKS deployment, follow the Helm instructions in the generated deployment README. [AutoMQ Cloud](https://console.automq.cloud) · [Install AutoMQ on AWS](https://docs.automq.com/automq-cloud/getting-started/install-byoc-environment/aws/install-automq-on-aws)
 
 Use `--lang zh-CN` for Simplified Chinese. Menu action keys and generated
 AWS CLI commands use the same inputs in both languages.
