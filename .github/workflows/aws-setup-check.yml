@@ -40,6 +40,15 @@ jobs:
       - uses: azure/setup-helm@v4
         with:
           version: v3.19.0
+      - name: Select OpenSSL 3 on macOS
+        if: runner.os == 'macOS'
+        run: |
+          openssl_bin="$(brew --prefix openssl@3)/bin"
+          if [[ ! -x "$openssl_bin/openssl" ]]; then
+            brew install openssl@3
+          fi
+          "$openssl_bin/openssl" version
+          printf '%s\n' "$openssl_bin" >> "$GITHUB_PATH"
       - name: Build and test terminal forms
         run: |
           cd huh-ui
