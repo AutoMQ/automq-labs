@@ -19,7 +19,7 @@ import uuid
 import warnings
 
 from error_presentation import ErrorPresentation
-from i18n import LANGUAGES, tr, use_language
+from i18n import LANGUAGES, setup_language_guidance, tr, use_language
 from core import (AWS, AWSReadError, AWSWriteError, Back, HOME_IMAGE_PATTERN, ManualEntry, RetryNode, SetupError, export, name_of, parse_home, policies,
                   private_zone_name, private_zone_reference,
                   new_api_credentials, role_commands, aws_command, tags, track_generated_files,
@@ -1385,6 +1385,8 @@ class Wizard:
                     raise SetupError(tr('This configuration targets AWS account {0}. Switch the AWS CLI to that account and run the same resume command. Your confirmed steps are saved.', self.state.get('account')))
             if resume:
                 self.ui.explain(tr('Resuming configuration in {0}.', self.directory))
+                self.ui.explain(tr('Keep the original language option when resuming. '
+                                   'Changing --lang may leave recorded check descriptions in the earlier language.'))
             try:
                 return self._run_steps(initial, index)
             except (EOFError, KeyboardInterrupt):
@@ -2315,6 +2317,7 @@ def print_quick_start(language):
     print(tr('AutoMQ setup on AWS'))
     print()
     print(tr('Start setup with a new output folder. To resume or manage a deployment, use its original output folder.'))
+    print(setup_language_guidance())
     for label, flags in examples:
         print(f'\n{label}\n  {shlex.join([*localized_command, *flags])}')
 
@@ -2330,7 +2333,7 @@ def main(argv=None):
         parser = argparse.ArgumentParser(description=tr(__doc__), add_help=False, allow_abbrev=False)
         options = parser.add_argument_group(tr('Options'))
         options.add_argument('-h', '--help', action='help', help=tr('Show this help message and exit.'))
-        options.add_argument('--lang', choices=LANGUAGES, default='en', help=tr('Interface language (default: en)'))
+        options.add_argument('--lang', choices=LANGUAGES, default='en', help=tr('Interface language at launch (default: en; fixed during a run)'))
         options.add_argument('--ui', choices=('auto', 'huh', 'plain'), default='auto',
                              help=tr('Terminal forms (default: auto)'))
         mode = options.add_mutually_exclusive_group(required=True)

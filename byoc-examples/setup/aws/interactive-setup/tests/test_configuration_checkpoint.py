@@ -221,6 +221,7 @@ class ConfigurationRecovery(unittest.TestCase):
                 self.assertEqual(main([*flags, flag, str(self.directory)]), 130)
                 with use_language(language):
                     self.assertIn(tr('Get the Console installation command'), '\n'.join(self.lines))
+                    self.assertIn(tr('Keep the original language option when resuming. Changing --lang may leave recorded check descriptions in the earlier language.'), '\n'.join(self.lines))
                     self.assertNotIn(tr('How should the wizard get your AWS resources?'), '\n'.join(self.lines))
                 if not flags:
                     self.assertNotRegex('\n'.join(self.lines), r'[\u3400-\u4dbf\u4e00-\u9fff]')

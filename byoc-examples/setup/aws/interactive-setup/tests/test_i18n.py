@@ -156,6 +156,28 @@ class LanguageTests(unittest.TestCase):
         self.assertNotRegex(en, r'[\u3400-\u4dbf\u4e00-\u9fff]')
         self.assertIn('AWS AutoMQ 安装向导', zh)
         self.assertIn('--instance-configs', zh)
+        self.assertIn('fixed during a run', ' '.join(en.split()))
+        self.assertIn('运行期间不可切换', ' '.join(zh.split()))
+
+    def test_fresh_cli_keeps_the_launch_language_at_the_first_prompt(self):
+        setup = Path(inspect.getfile(Wizard))
+        with tempfile.TemporaryDirectory() as cwd:
+            for language, section in (('en', 'Step 1'), ('zh-CN', '第 1 步')):
+                with self.subTest(language=language):
+                    result = subprocess.run(
+                        [sys.executable, str(setup), '--lang', language, '--ui', 'plain',
+                         '--output', str(Path(cwd) / language)],
+                        input=':language\n', capture_output=True, text=True, timeout=10,
+                    )
+                    self.assertEqual(result.returncode, 130)
+                    self.assertIn(section, result.stdout)
+                    self.assertNotIn('Step 1' if language == 'zh-CN' else '第 1 步', result.stdout)
+                    self.assertNotIn('Step 2' if language == 'en' else '第 2 步', result.stdout)
+                    self.assertIn('You cannot switch languages while the wizard is running.'
+                                  if language == 'en' else '向导运行期间不可切换语言',
+                                  ' '.join(result.stdout.split()))
+                    self.assertNotIn('1. English', result.stdout)
+                    self.assertNotIn('1. 简体中文', result.stdout)
 
     def test_cli_quick_start_shows_commands_without_starting_setup(self):
         setup = Path(inspect.getfile(Wizard))
@@ -168,6 +190,12 @@ class LanguageTests(unittest.TestCase):
                                             env=environment)
                     self.assertEqual(result.stderr, '')
                     self.assertIn(heading, result.stdout)
+                    if flags:
+                        self.assertIn('向导运行期间不可切换语言', result.stdout)
+                        self.assertIn('新输出目录', result.stdout)
+                    else:
+                        self.assertIn('You cannot switch languages while the wizard is running.', result.stdout)
+                        self.assertIn('start a new setup in a new output folder', result.stdout)
                     if flags:
                         self.assertIn('--lang zh-CN --output', result.stdout)
                     else:

@@ -1,7 +1,7 @@
 """Rich presentation; literal output preserves commands, IDs and policies."""
 from contextlib import contextmanager
 from time import monotonic
-from i18n import tr
+from i18n import setup_language_guidance, tr
 try:
     from rich import box
     from rich.console import Console
@@ -139,6 +139,7 @@ class Display:
     def introduction(self):
         self.console.print()
         self.console.print(Text(tr('AutoMQ setup on AWS'), style='bold blue'))
+        self.console.print(Text(setup_language_guidance()))
         self.console.print()
         self.console.print(Text(tr('Choose a deployment method'), style='bold'))
         for line in (

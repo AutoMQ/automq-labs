@@ -297,7 +297,7 @@ class TerminalTests(unittest.TestCase):
                 overview = stream.getvalue()
                 overview_text = ' '.join(overview.split())
                 for text in ('AWS AutoMQ 安装向导', '选择部署方式', 'AutoMQ Console', '无需 Console',
-                             '自行承担运维和治理', 'IAM 策略'):
+                             '自行承担运维和治理', 'IAM 策略', '向导运行期间不可切换语言'):
                     self.assertIn(text, overview_text)
                 self.assertNotIn('BYOC', overview_text)
                 self.assertNotIn('Software', overview_text)
@@ -319,7 +319,8 @@ class TerminalTests(unittest.TestCase):
         overview_text = ' '.join(completed.stdout.split())
         for text in ('Choose a deployment method', 'Deployment · Run locally or hand off',
                      'Use AutoMQ Console on EC2 or EKS', 'Deploy Kafka directly to EKS with Helm, without Console',
-                     'manage operations and governance themselves', 'IAM policies'):
+                     'manage operations and governance themselves', 'IAM policies',
+                     'You cannot switch languages while the wizard is running.'):
             self.assertIn(text, overview_text)
         self.assertNotIn('BYOC', completed.stdout)
         self.assertNotIn('Software', completed.stdout)

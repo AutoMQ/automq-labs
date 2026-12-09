@@ -55,7 +55,7 @@ python3 -m venv "$wizard_dir/.venv"
 "$wizard_python" "$wizard_dir/setup.py" --output "$deployment_dir"
 ```
 
-The wizard uses English by default, regardless of your system language. To use Simplified Chinese, add `--lang zh-CN` to the launch command.
+The wizard uses English by default, regardless of your system language. To use Simplified Chinese, add `--lang zh-CN` to the launch command. Choose the language before starting; there is no language switch while the wizard is running. When resuming an unfinished setup, use the original language option to keep recorded check descriptions consistent. To use a different language throughout, start a new setup in a new output folder.
 
 In interactive forms, use the arrow keys and Enter to select, Esc to go back, and F2 to review your choices. Use F3 when the menu offers option details. In numbered prompts, follow the keys shown in the prompt. If you pause, keep the output folder and copy the resume command printed by the wizard. [Terminal controls](OPERATIONS.md#terminal-controls)
 
