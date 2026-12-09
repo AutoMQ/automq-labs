@@ -91,13 +91,14 @@ def temporary_kafka_job(kube, namespace, manifest, *, env):
                 raise KafkaJobCleanupError(message, recovery=(recovery,), diagnostic_code='job-cleanup') from None
 
 
-def get_kubernetes(kube, env, namespace, resource, name=None, *, namespaced=True, optional=False):
+def get_kubernetes(kube, env, namespace, resource, name=None, *, namespaced=True, optional=False, timeout=None):
     from deployment_preparation import run
 
     flags = ['-n', namespace] if namespaced else []
     missing = ['--ignore-not-found'] if optional else []
     target = [resource] if name is None else [resource, name]
-    output = run([*kube, *flags, 'get', *target, *missing, '-o', 'json'], env=env)
+    kwargs = {'timeout': timeout} if timeout is not None else {}
+    output = run([*kube, *flags, 'get', *target, *missing, '-o', 'json'], env=env, **kwargs)
     return json.loads(output) if output.strip() else None
 
 

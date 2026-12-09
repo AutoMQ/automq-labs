@@ -849,6 +849,63 @@ printf 201""")
             self.deploy('later')
         self.assertNotIn('installed', dict(menus.call_args.args[2]))
 
+    def test_install_failure_reports_safe_stage_and_launch_record_without_rerunning(self):
+        from final_deployment import install_console
+        from i18n import tr
+        from wizard_diagnostics import diagnostic_session
+
+        cases = (
+            ('ssh: connect to host fixture port 22: Connection refused\n'
+             'The SSH step could not prepare a private installation directory on fixture.', 'console-ssh-refused'),
+            ('ssh: connect to host fixture port 22: Connection timed out', 'console-ssh-network'),
+            ('Host key verification failed.', 'console-ssh-host-key'),
+            ('Permission denied (publickey).', 'console-ssh-authentication'),
+            ('EC2 has not confirmed that the recorded Console instance is running.', 'console-ec2-startup'),
+            ('The SSH step could not prepare a private installation directory on fixture.', 'console-ssh-initialization'),
+            ('Copying the installation files did not complete.', 'console-ssh-copy'),
+            ('Connection refused by application\nConsole installation on fixture did not finish.', 'console-remote-install'),
+            ('Unknown synthetic failure', 'console-install-unknown'),
+        )
+        self.review.update(consoleMode='new', consoleDeploy='IAAS',
+                           consoleAccess={'mode': 'public-ssh', 'sourceCidr': '192.0.2.1/32'},
+                           configurationSummary={'consoleKeyPairGenerated': True})
+        (self.root / 'console-launch.json').write_text(json.dumps({'InstanceId': 'i-01234567'}))
+        for language in ('en', 'zh-CN'):
+            for message, code in cases:
+                with self.subTest(language=language, code=code), use_language(language), diagnostic_session() as report:
+                    report.start(self.root, 'fixture')
+                    lines = []
+                    ui = UI(lambda _: 'later', lines.append)
+                    with patch('final_deployment.run', side_effect=PreparationError(message + '\nPRIVATE_SYNTHETIC_DATA')) as run:
+                        self.assertFalse(install_console(ui, self.root, self.review, start_local=True))
+                    run.assert_called_once()
+                    output = '\n'.join(lines)
+                    self.assertIn(tr('Diagnostic code: {0}', code), output)
+                    self.assertIn(tr('An EC2 instance ID is saved in console-launch.json. This is a launch record, not proof that SSH or Console is ready.'), output)
+                    self.assertNotIn('PRIVATE_SYNTHETIC_DATA', output)
+        log = (self.root / 'automq-diagnostics.jsonl').read_text()
+        self.assertNotIn('PRIVATE_SYNTHETIC_DATA', log)
+        for _, code in cases:
+            self.assertIn(code, log)
+
+    def test_eks_install_readiness_does_not_claim_release_failed_or_retry(self):
+        from final_deployment import install_console
+
+        self.eks()
+        for message, code in (
+            ('Helm did not confirm that Console is ready.', 'console-eks-readiness'),
+            ('The Console StatefulSet rollout did not finish.', 'console-eks-readiness'),
+            ('Helm could not install the reviewed Console release.', 'console-eks-install'),
+        ):
+            with self.subTest(code=code):
+                lines = []
+                with patch('final_deployment.run', side_effect=PreparationError(message + ' PRIVATE_SYNTHETIC_DATA')) as run, \
+                     patch('final_deployment.local_eks_route', return_value=None):
+                    self.assertFalse(install_console(UI(lambda _: 'later', lines.append), self.root, self.review, start_local=True))
+                run.assert_called_once()
+                self.assertIn('Diagnostic code: ' + code, '\n'.join(lines))
+                self.assertNotIn('PRIVATE_SYNTHETIC_DATA', '\n'.join(lines))
+
     def test_local_installer_exit_zero_without_completion_receipt_cannot_continue(self):
         from final_deployment import install_console
         self.eks()

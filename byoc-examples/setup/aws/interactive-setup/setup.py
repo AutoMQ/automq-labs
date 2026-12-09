@@ -451,7 +451,8 @@ class UI:
     def show_error(self, title, error, *, recovery=(), expand=True, raw_input=False, field_input=False):
         diagnostics.record_error(error)
         fields = diagnostics.error_fields(error)
-        code = fields.get('verification_phase') or fields.get('aws_code') or fields.get('category')
+        code = (fields.get('verification_phase') or fields.get('diagnostic_code')
+                or fields.get('aws_code') or fields.get('category'))
         presentation = ErrorPresentation.create(
             title, reason=error.message, impact=error.impact,
             recovery=(*error.recovery, *recovery), code=code)

@@ -1,12 +1,13 @@
 """Verify that the installed Software release can actually produce and consume."""
 import json
-import time
 from uuid import uuid4
 
 from core import SetupError
 from deployment_preparation import PreparationError, run
 from eks import temporary_kafka_job
 from i18n import tr
+from readiness_wait import Observation, Policy, State, wait
+from wizard_diagnostics import record_wait_progress
 
 
 BOOTSTRAP_WAIT_SECONDS = 120
@@ -128,14 +129,18 @@ def verify_kafka_traffic(execution, endpoint):
 
 
 def check_traffic_result(execution, endpoint, name, resource):
-    deadline = time.monotonic() + JOB_DEADLINE_SECONDS + 15
-    while time.monotonic() < deadline:
-        status = execution.get('job', name).get('status', {})
+    def probe(budget):
+        status = execution.get('job', name, timeout=budget.timeout()).get('status', {})
         if status.get('succeeded', 0) >= 1:
-            return
+            return Observation(State.READY)
         if any(row.get('type') == 'Failed' and row.get('status') == 'True' for row in status.get('conditions', [])):
-            break
-        time.sleep(3)
+            return Observation(State.FAILED)
+        return Observation(State.PENDING)
+
+    result = wait(probe, Policy(JOB_DEADLINE_SECONDS + 15, 3, 30),
+                  on_progress=lambda progress: record_wait_progress('kafka_traffic_job', progress))
+    if result.state is State.READY:
+        return
     log_args = ('-n', execution.namespace, 'logs', resource, '--container', 'kafka-client', '--tail=60')
     try:
         logs = run([*execution.kube, *log_args], timeout=10, env=execution.env)
@@ -158,6 +163,11 @@ def check_traffic_result(execution, endpoint, name, resource):
         cleanup_failures.append(tr('The test could not remove its temporary WAL file {0}.', f'.{name}'))
     if not phase and cleanup_failures:
         raise SetupError('\n'.join(cleanup_failures), diagnostic_code='test-cleanup')
-    failure = phases.get(phase) or tr('Kafka traffic verification did not succeed in namespace {0}.',
-                                     execution.namespace)
+    failure = phases.get(phase)
+    if failure is None:
+        if result.state is State.TIMED_OUT:
+            failure = tr('Kafka traffic verification did not finish within {0} seconds in namespace {1}.',
+                         JOB_DEADLINE_SECONDS + 15, execution.namespace)
+        else:
+            failure = tr('Kafka traffic verification did not succeed in namespace {0}.', execution.namespace)
     raise SetupError(failure, diagnostic_code=phase, recovery=tuple(cleanup_failures))

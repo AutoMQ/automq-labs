@@ -3,11 +3,12 @@ from deployment_layout import section_directory
 import json
 import re
 import subprocess
-import time
 from uuid import uuid4
 
 from deployment_preparation import local_eks_route
 from eks import kubeconfig_name, temporary_kafka_job
+from readiness_wait import Observation, Policy, State, wait
+from wizard_diagnostics import record_wait_progress
 
 EKS_ARN = re.compile(r'arn:[a-z0-9-]+:eks:([a-z0-9-]+):([0-9]{12}):cluster/([A-Za-z0-9_-]+)')
 
@@ -46,9 +47,9 @@ def check_from_eks(directory, cluster, endpoint):
     base = [*kube, '-n', namespace]
     env = local_eks_route(arn)
 
-    def invoke(*args):
+    def invoke(*args, timeout=20):
         return subprocess.run([*base, *args], text=True, capture_output=True,
-                              check=True, timeout=20, env=env).stdout.strip()
+                              check=True, timeout=timeout, env=env).stdout.strip()
 
     # Use the exact Kafka image already deployed for this instance.
     image = invoke('get', 'statefulset', cluster['instanceId'] + '-automq-enterprise-controller',
@@ -70,16 +71,18 @@ def check_from_eks(directory, cluster, endpoint):
 
 
 def check_probe_result(invoke, resource, cluster_id):
-    deadline = time.monotonic() + 105
-    while time.monotonic() < deadline:
-        status = json.loads(invoke('get', resource, '-o', 'jsonpath={.status}') or '{}')
+    def probe(budget):
+        status = json.loads(invoke('get', resource, '-o', 'jsonpath={.status}', timeout=budget.timeout()) or '{}')
         if status.get('succeeded'):
-            break
+            return Observation(State.READY)
         if status.get('failed') or any(c.get('type') == 'Failed' and c.get('status') == 'True'
                                        for c in status.get('conditions', [])):
-            return False
-        time.sleep(3)
-    else:
+            return Observation(State.FAILED)
+        return Observation(State.PENDING)
+
+    result = wait(probe, Policy(105, 3, 20),
+                  on_progress=lambda progress: record_wait_progress('kafka_metadata_job', progress))
+    if result.state is not State.READY:
         return False
     output = invoke('logs', resource)
     # A cluster ID identifies the deployment. At least one broker must also reply.
