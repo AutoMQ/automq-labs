@@ -79,7 +79,7 @@ flowchart TD
 
 ## 4. Use the deployment files
 
-The README in the **output folder** describes this specific deployment. Start there when you want to review, run, or hand off the generated commands.
+The README in the **output folder** describes this specific deployment. When you save a new plan for later deployment, the wizard shows its **Manual deployment handoff**, including the actual deployment file guide path and the resume command. Start with the guide to review, run, or hand off the generated commands.
 
 | File or directory | What it is for |
 | --- | --- |
@@ -125,7 +125,18 @@ Keep using the original deployment folder. Prefer the complete resume command pr
 | **Helm installed Kafka, but the message test failed.** | Use the Kubernetes command shown with the error to inspect the verification Job. Resume and select **Retry verification for installed Kafka**. The wizard checks the existing release and runs a new temporary test. |
 | **Console accepted the request, but Kafka is still starting.** | Resume from the same folder to follow the saved cluster. If the creation result is unknown, check the task in Console before submitting again. |
 
-A nonzero exit status indicates a failure or interruption. A zero exit status does not necessarily mean Kafka is deployed: you may have saved the deployment files or paused. Look at the displayed result before connecting clients. A saved plan is not a deployed cluster; a completed installation is not necessarily a successful client connection test.
+The wizard prints a **Session result** at the end. Check this result as well as the process exit status before connecting clients.
+
+| Session result | Meaning |
+| --- | --- |
+| Prepared | Deployment files are saved; deployment completion has not been verified. |
+| Paused | Continue from the original output folder when ready. |
+| Completed | The deployment passed its required checks. Check connectivity from your application network separately. |
+| Finished | The session ended without reporting deployment completion (for example, an inspection or another non-deployment action). |
+| Failed | Review the error, recovery instructions and diagnostic log. |
+| Interrupted | Check the saved state before continuing. An operation already submitted may still be running. |
+
+Failed sessions return a nonzero process status; interrupted sessions return 130. Prepared, Paused, Completed and Finished can all return zero. A zero status alone is not proof that Kafka was deployed or that clients can connect.
 
 When an error stops the wizard, it shows the full path to `automq-diagnostics.jsonl` in the output folder. The log records the steps, checks, error categories, and durations. Resuming adds a session to the same file. If you need help, review and attach that file with the failure message and the action you were trying. Keep the rest of the deployment folder private. [AutoMQ Slack community](https://go.automq.com/slack) · [support@automq.com](mailto:support@automq.com)
 
