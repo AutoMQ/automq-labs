@@ -156,8 +156,7 @@ class DiagnosticSession:
         self.session = uuid4().hex
         self.step = None
         self.sequence = 0
-        self.paused = False
-        self.deployment_outcome = None
+        self.reported_outcome = None
         self.operation_failed = False
         self.failed = False
         self.has_written = False
@@ -219,14 +218,23 @@ class DiagnosticSession:
 
     def finish(self, result):
         result = self.exit_status(result)
-        if self.path is None:
-            return result
         if result == 130:
             outcome = 'interrupted'
         elif self.operation_failed or result:
             outcome = 'failed'
         else:
-            outcome = self.deployment_outcome or ('paused' if self.paused else 'finished')
+            outcome = self.reported_outcome or 'finished'
+        messages = {
+            'finished': tr('Session result: Finished. No deployment completion was reported.'),
+            'prepared': tr('Session result: Prepared. Deployment files are saved; deployment completion has not been verified.'),
+            'completed': tr('Session result: Completed. The deployment passed its required checks.'),
+            'paused': tr('Session result: Paused. Continue from the saved state when ready.'),
+            'failed': tr('Session result: Failed. Review the error and recovery instructions.'),
+            'interrupted': tr('Session result: Interrupted. Check the saved state before continuing.'),
+        }
+        print(messages[outcome])
+        if self.path is None:
+            return result
         self.event('session_finished', outcome=outcome, exit_code=result)
         if self.failed:
             print(tr('Could not save the complete diagnostic log. Check local disk space and output folder permissions.'), file=sys.stderr)
@@ -248,7 +256,7 @@ def diagnostic_session():
         yield report
     except BaseException as error:
         report.event('error', **error_fields(error))
-        report.finish(1)
+        report.finish(130 if isinstance(error, (EOFError, KeyboardInterrupt)) else 1)
         raise
     finally:
         ACTIVE.reset(token)
@@ -292,17 +300,17 @@ def record_error(error):
 
 def pause():
     if report := ACTIVE.get():
-        report.paused = True
+        report.reported_outcome = 'paused'
 
 
 def mark_prepared():
     if report := ACTIVE.get():
-        report.deployment_outcome = 'prepared'
+        report.reported_outcome = 'prepared'
 
 
 def mark_completed():
     if report := ACTIVE.get():
-        report.deployment_outcome = 'completed'
+        report.reported_outcome = 'completed'
 
 
 def fail_operation():

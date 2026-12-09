@@ -1,4 +1,10 @@
 {
+  "Session result: Finished. No deployment completion was reported.": "会话结果：已结束。未确认部署完成。",
+  "Session result: Prepared. Deployment files are saved; deployment completion has not been verified.": "会话结果：已准备。部署文件已保存，尚未验证部署完成。",
+  "Session result: Completed. The deployment passed its required checks.": "会话结果：已完成。部署已通过所需检查。",
+  "Session result: Paused. Continue from the saved state when ready.": "会话结果：已暂停。准备就绪后可从保存的状态继续。",
+  "Session result: Failed. Review the error and recovery instructions.": "会话结果：失败。请查看错误及恢复说明。",
+  "Session result: Interrupted. Check the saved state before continuing.": "会话结果：已中断。继续前请检查保存的状态。",
   "The cause is unknown.": "失败原因尚不明确。",
   "Your saved selection is no longer available. Choose an available option to continue.": "此前保存的选项已不可用。请选择当前可用的选项后继续。",
   "Diagnostic code: {0}": "诊断代码：{0}",

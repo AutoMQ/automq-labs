@@ -14,7 +14,7 @@ from deployment_preparation import PreparationError
 from progress import ReportingAWS, operation
 from setup import UI, main
 from i18n import tr, use_language
-from wizard_diagnostics import FILENAME, begin_step, complete_step, diagnostic_session, pause, mark_prepared, mark_completed, record_error, record_named_choice
+from wizard_diagnostics import FILENAME, begin_step, complete_step, diagnostic_session, pause, mark_prepared, mark_completed, fail_operation, record_error, record_named_choice
 
 
 def read_events(root):
@@ -41,7 +41,7 @@ class WizardDiagnosticTests(unittest.TestCase):
             self.assertEqual(original[0]['command'], 'configure')
             self.assertEqual(original[-1]['step'], 'home')
             self.assertEqual(original[-1]['outcome'], 'interrupted')
-            self.assertEqual(output.getvalue(), '')
+            self.assertIn('Session result: Interrupted', output.getvalue())
             self.assertEqual(stat.S_IMODE((root / FILENAME).stat().st_mode), 0o600)
             self.assertTrue((root / 'state' / 'records' / '.configuration-resume.private.json').is_file())
 
@@ -76,7 +76,8 @@ class WizardDiagnosticTests(unittest.TestCase):
                         self.assertIn('https://go.automq.com/slack', out.getvalue())
                         self.assertIn('support@automq.com', out.getvalue())
                     else:
-                        self.assertEqual(out.getvalue(), '')
+                        self.assertIn('Session result:', out.getvalue())
+                        self.assertNotIn('support@automq.com', out.getvalue())
 
     def test_noninteractive_error_shows_safe_diagnostic_code_without_raw_details(self):
         lines = []
@@ -130,6 +131,63 @@ class WizardDiagnosticTests(unittest.TestCase):
                     marker()
                     self.assertEqual(report.finish(status), status)
                     self.assertEqual(read_events(root)[-1]['outcome'], expected)
+
+    def test_terminal_result_precedence_and_successful_retry(self):
+        cases = (
+            ((), 0, 'finished', 0),
+            ((pause,), 0, 'paused', 0),
+            ((pause, mark_prepared), 0, 'prepared', 0),
+            ((mark_completed, pause), 0, 'paused', 0),
+            ((pause, mark_completed), 0, 'completed', 0),
+            ((mark_prepared, fail_operation), 0, 'failed', 1),
+            ((fail_operation, mark_completed), 0, 'failed', 1),
+            ((mark_completed,), 7, 'failed', 7),
+            ((fail_operation, mark_completed), 130, 'interrupted', 130),
+        )
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            for markers, result, expected, status in cases:
+                with self.subTest(expected=expected, result=result), redirect_stdout(StringIO()) as out, diagnostic_session() as report:
+                    report.start(root, 'configure')
+                    # A recoverable check failure does not mark the session failed.
+                    record_error(SetupError('Synthetic recoverable check failure'))
+                    for marker in markers:
+                        marker()
+                    self.assertEqual(report.finish(result), status)
+                    terminal = read_events(root)[-1]
+                    self.assertEqual(terminal['outcome'], expected)
+                    self.assertEqual(terminal['exit_code'], status)
+                    self.assertIn('Session result: ' + expected.capitalize(), out.getvalue())
+
+    def test_cli_maps_existing_workflow_results_to_terminal_report(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            for marker, expected in ((mark_prepared, 'prepared'), (pause, 'paused'),
+                                     (mark_completed, 'completed'), (fail_operation, 'failed')):
+                def workflow(args, report):
+                    report.start(root, 'configure')
+                    marker()
+                    return 0
+                with self.subTest(expected=expected), redirect_stdout(StringIO()) as out, \
+                     patch('setup.run_setup_workflow', side_effect=workflow):
+                    status = main(['--output', str(root), '--ui', 'plain'])
+                    self.assertEqual(status, 1 if expected == 'failed' else 0)
+                    self.assertEqual(read_events(root)[-1]['outcome'], expected)
+                    self.assertIn('Session result: ' + expected.capitalize(), out.getvalue())
+
+    def test_cli_reports_prepared_in_explicit_chinese_without_claiming_completion(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            def workflow(args, report):
+                report.start(root, 'configure')
+                mark_prepared()
+                return 0
+            with redirect_stdout(StringIO()) as out, patch('setup.run_setup_workflow', side_effect=workflow):
+                status = main(['--lang', 'zh-CN', '--output', str(root), '--ui', 'plain'])
+            self.assertEqual(status, 0)
+            self.assertIn('会话结果：已准备。部署文件已保存，尚未验证部署完成。', out.getvalue())
+            self.assertEqual(read_events(root)[-1]['outcome'], 'prepared')
+            self.assertNotIn('support@automq.com', out.getvalue())
 
     def test_recovery_instructions_are_not_repeated(self):
         lines = []
@@ -212,5 +270,6 @@ class WizardDiagnosticTests(unittest.TestCase):
                 report.start(root, 'configure')
                 report.finish(0)
             self.assertEqual(existing.read_text(), 'existing private data\n')
-            self.assertEqual(out.getvalue(), '')
+            self.assertIn('Session result: Finished', out.getvalue())
+            self.assertNotIn(str(existing), out.getvalue())
             self.assertIn('Could not save the complete diagnostic log', err.getvalue())
