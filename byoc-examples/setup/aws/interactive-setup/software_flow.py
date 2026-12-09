@@ -10,6 +10,7 @@ import uuid
 
 from core import AWSReadError, SetupError, aws_command
 from i18n import tr
+from option_details import recommendation_label
 from manual_resource_values import bucket_name, ec2_id
 from manual_verification import VerificationCommand
 from model import DIRECT_HELM_DEFAULT_VERSION, DIRECT_HELM_MINIMUM_VERSION, filesystem, filesystem_peak_limit, supports_direct_helm_version
@@ -77,6 +78,9 @@ class SoftwareFlow:
         else:
             choices.append(('ebs', 'EBS WAL'))
             self.ui.explain(tr('Choose three availability zones to configure file system WAL.'))
+        if self.state.get('sizing_mode') == 'quick':
+            choices = [(key, recommendation_label(label, tr('you want a quick start without dedicated WAL disks or a shared file system'))
+                        if key == 's3' else label) for key, label in choices]
         mode = self.option(tr('Kafka WAL storage'), choices, self.state.get('software_fs'),
                            option_id='kafka.direct_eks.wal', legacy_titles=('Kafka WAL storage',))
         self.state.update(wal={'s3': 'S3WAL', 'ebs': 'EBSWAL', 'efs': 'FSWAL', 'fsx': 'FSWAL'}[mode],
@@ -314,7 +318,7 @@ class SoftwareFlow:
 
     def software_access(self):
         self.state['software_access_mode'] = self.option(tr('Kafka client access'), [
-            ('cluster', tr('Inside the EKS cluster (recommended for in-cluster clients)')),
+            ('cluster', recommendation_label('Inside the EKS cluster', tr('all clients run inside this cluster'))),
             ('nlb', tr('VPC access through an internal NLB')),
         ], self.state.get('software_access_mode'))
         if self.state['software_access_mode'] == 'nlb':
@@ -356,7 +360,7 @@ class SoftwareFlow:
                                                           state['home']['softwareVersion'])
         options = []
         if auto_supported:
-            options.append(('auto', tr('Generate certificates and credentials for a quick EKS-only test (recommended)')))
+            options.append(('auto', tr('Generate certificates and credentials for a quick EKS-only test')))
         else:
             self.ui.explain(tr('Automatic test certificates require SASL with TLS, EKS-only access and Chart 5.5.16. For NLB or other configurations, provide certificates valid for the client addresses.'))
         options.extend([
@@ -364,7 +368,7 @@ class SoftwareFlow:
             ('existing', tr('Use existing Kafka TLS and authentication Secrets')),
         ])
         source = self.option(tr('How should Kafka’s client security files be prepared?'), options,
-                             state.get('software_client_security_source'))
+                             state.get('software_client_security_source', 'prepare'))
         state['software_client_security_source'] = source
         if source == 'auto':
             names = automatic_test_security_names(software_workload_name(state['name']))

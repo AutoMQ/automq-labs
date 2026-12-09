@@ -6,6 +6,14 @@ from functools import lru_cache
 from i18n import current_language, tr
 
 
+def recommendation_label(label, condition=None):
+    """Display a recommendation without changing its value or its selection."""
+    label = tr(label)
+    if condition:
+        return tr('{0} (recommended when {1})', label, condition)
+    return tr('{0} (recommended)', label)
+
+
 CONSOLE_ACCESS = {
     'How will you open Console?': (
         'Choose how people or automation will reach Console. Kafka client access is configured separately.',

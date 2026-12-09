@@ -343,7 +343,7 @@ elif 'jsonpath={.metadata.annotations.eks\\\\.amazonaws\\\\.com/role-arn}' in ar
         self.assertEqual(wizard.state['node_count'], count)
         self.assertIn('modeled utilization', '\n'.join(messages))
         self.assertTrue(any(line.startswith(f'1. {count} nodes × {recommended["type"]} ·')
-                            and line.endswith('· Recommended') for line in messages))
+                            and line.endswith('· Recommended by sizing model (verify availability)') for line in messages))
         verification, nodes = wizard.state['manual_confirmations']['Managed node group']['commands']
         self.assertIn(f'scalingConfig.maxSize must be at least {count}', verification.expected)
         self.assertIn(f'instanceTypes includes {recommended["type"]}', verification.expected)

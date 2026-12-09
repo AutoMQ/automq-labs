@@ -1558,7 +1558,7 @@ class FullAWSStories(unittest.TestCase):
                         self.assertIn('安装 EKS Console', (console_directory/'CONSOLE-INSTALL.md').read_text())
 
 class BoundaryTests(unittest.TestCase):
-    def test_local_test_tls_is_recommended_and_needs_no_file_input(self):
+    def test_explicit_local_test_tls_needs_no_file_input(self):
         from certificates import local_test_tls, prepared_private_key_path, validate_key, verify_server_chain
         from core import export
         from deployment_files import local_test_ca_link
@@ -1575,7 +1575,7 @@ class BoundaryTests(unittest.TestCase):
                 for language in ('en', 'zh-CN'):
                     with self.subTest(mode=mode, language=language), use_language(language):
                         messages = []
-                        answers = iter([''])
+                        answers = iter(['3'])
                         wizard = AWSWizard(output, UI(lambda _: next(answers), messages.append), resume=True)
                         wizard.state = dict(fixture(), console_mode=mode, dns_mode='private',
                                             transport=['tls'], auth=['sasl'])

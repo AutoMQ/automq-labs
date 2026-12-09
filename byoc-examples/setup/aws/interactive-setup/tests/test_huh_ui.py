@@ -70,7 +70,7 @@ class HuhTerminalTests(TerminalSession):
                 self.assertIn('无需安装 Console（直接部署到 EKS）', step)
                 self.assertNotIn('│', step)
                 if mode == 'huh':
-                    self.assertIn('\n  > 安装新的 Console\n', step)
+                    self.assertIn('\n  > 安装新的 Console（推荐：尚无 Console）\n', step)
                     self.assertIn('无需安装 Console（直接部署到 EKS）\n\n快捷键', step)
                     self.assertRegex(step, r'\[Esc\] 返回\n[ \t]+\[F2\] 查看摘要')
                 else:
@@ -173,6 +173,39 @@ with use_language('zh-CN'), TemporaryDirectory() as temp:
         expect('S3 路由检查通过')
         expect('VERIFICATION=configuration-checked')
         self.assertEqual(process.wait(timeout=5), 0)
+
+    def test_recommended_sizing_and_schema_focus_in_both_languages(self):
+        code = """
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import sys
+from flows import AWSWizard
+from huh_ui import HuhForms
+from i18n import use_language
+from setup import UI
+
+with TemporaryDirectory() as directory, use_language(sys.argv[1]):
+    wizard = AWSWizard(Path(directory) / 'out', UI(forms=HuhForms.for_terminal('huh')))
+    wizard.sizing()
+    print('SIZING=' + wizard.state['sizing_mode'], flush=True)
+    wizard.schema()
+    print('SCHEMA=' + str(wizard.state['schema']), flush=True)
+"""
+        from option_details import recommendation_label
+        from i18n import tr, use_language
+
+        for language in ('en', 'zh-CN'):
+            with self.subTest(language=language), use_language(language):
+                sizing = recommendation_label('Quick start with three nodes', tr('a trial has no workload estimates'))
+                schema = recommendation_label('Disabled', tr('your applications do not need a schema registry'))
+                process, expect, send, _ = self.terminal(['-c', code, language], columns=120, no_color=True)
+                expect('> ' + sizing)
+                send(b'\r')
+                expect('SIZING=quick')
+                expect('> ' + schema)
+                send(b'\r')
+                expect('SCHEMA=False')
+                self.assertEqual(process.wait(timeout=5), 0)
 
     def test_invalid_saved_planning_choice_requires_huh_selection(self):
         code = '''
