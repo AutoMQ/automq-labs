@@ -77,6 +77,20 @@ class WizardDiagnosticTests(unittest.TestCase):
                     else:
                         self.assertEqual(out.getvalue(), '')
 
+    def test_noninteractive_error_shows_safe_diagnostic_code_without_raw_details(self):
+        lines = []
+        ui = UI(show=lines.append)
+        ui.show_error('Verification failed', SetupError('Kafka address is not ready',
+                      diagnostic_code='bootstrap-dns', details=('SYNTHETIC_PRIVATE_DETAIL',)))
+        self.assertIn('Diagnostic code: bootstrap-dns', lines)
+        self.assertNotIn('SYNTHETIC_PRIVATE_DETAIL', '\n'.join(lines))
+        show = Mock(interactive=False)
+        UI(show=show).show_error('Verification failed', SetupError('Kafka address is not ready',
+                                  diagnostic_code='bootstrap-dns', details=('SYNTHETIC_PRIVATE_DETAIL',)))
+        notice = show.error_card.call_args.args[0]
+        self.assertIn('Diagnostic code: bootstrap-dns', notice['sections'][0]['plainDetail'])
+        self.assertNotIn('SYNTHETIC_PRIVATE_DETAIL', notice['sections'][0]['plainDetail'])
+
     def test_recovery_instructions_are_not_repeated(self):
         lines = []
         ui = UI(show=lines.append)

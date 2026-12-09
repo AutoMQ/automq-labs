@@ -1,4 +1,5 @@
 {
+  "Diagnostic code: {0}": "诊断代码：{0}",
   "Could not confirm creation of the Kafka verification Job {0} in namespace {1}.": "未能确认命名空间 {1} 中的 Kafka 验证任务 {0} 已创建。",
   "Could not confirm cleanup of the Kafka verification Job {0} and its Pods in namespace {1}.": "未能确认命名空间 {1} 中的 Kafka 验证任务 {0} 和它的 Pod 已清理。",
   "Ask the EKS administrator to check this Job and grant permission to delete Jobs in this namespace.": "请 EKS 管理员检查该任务，并授予在此命名空间删除 Job 的权限。",

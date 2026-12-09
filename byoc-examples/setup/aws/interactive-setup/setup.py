@@ -449,6 +449,11 @@ class UI:
 
     def show_error(self, title, error, *, recovery=(), expand=True, raw_input=False, field_input=False):
         diagnostics.record_error(error)
+        fields = diagnostics.error_fields(error)
+        code = fields.get('verification_phase') or fields.get('aws_code') or fields.get('category')
+        # Only expose a diagnostic code from the existing allowlist, never
+        # copy raw technical detail into a noninteractive terminal.
+        diagnostic = tr('Diagnostic code: {0}', code) if code else None
         if hasattr(self.show, 'error_card'):
             from huh_ui import HuhForms
             reasons = error.message.splitlines() or ['']
@@ -456,12 +461,13 @@ class UI:
             lead = [error.impact] if error.impact else []
             # Keep the first recovery action visible together with any safety-critical status.
             summary = '\n'.join((*lead, *actions[:1]))
-            reason_detail = '\n'.join((*reasons[1:], *error.details))
+            safe_details = (*reasons[1:], *((diagnostic,) if diagnostic else ()))
+            reason_detail = '\n'.join((*safe_details, *error.details))
             notice = {
                 'title': title,
                 'sections': [
                     {'heading': '• ' + tr('What caused it'), 'summary': reasons[0], 'detail': reason_detail,
-                     'plainDetail': '\n'.join(reasons[1:])},
+                     'plainDetail': '\n'.join(safe_details)},
                     {'heading': '→ ' + tr('How to continue'), 'summary': summary, 'detail': '\n'.join(actions[1:]),
                      'plainDetail': '\n'.join(actions[1:])},
                 ],
@@ -486,6 +492,8 @@ class UI:
         self.notice_heading(title, 'error')
         self.notice_heading(tr('What caused it'), 'reason')
         self.explain(error.message)
+        if diagnostic:
+            self.explain(diagnostic)
         self.notice_heading(tr('How to continue'), 'recovery')
         if error.impact:
             self.explain(error.impact)
