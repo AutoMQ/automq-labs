@@ -452,7 +452,7 @@ class UI:
         if hasattr(self.show, 'error_card'):
             from huh_ui import HuhForms
             reasons = error.message.splitlines() or ['']
-            actions = [*error.recovery, *recovery]
+            actions = list(dict.fromkeys((*error.recovery, *recovery)))
             lead = [error.impact] if error.impact else []
             # Keep the first recovery action visible together with any safety-critical status.
             summary = '\n'.join((*lead, *actions[:1]))
@@ -489,7 +489,7 @@ class UI:
         self.notice_heading(tr('How to continue'), 'recovery')
         if error.impact:
             self.explain(error.impact)
-        for action in (*error.recovery, *recovery):
+        for action in dict.fromkeys((*error.recovery, *recovery)):
             self.explain(action)
         self.show('')
 
@@ -2390,8 +2390,7 @@ def main(argv=None):
 def run_setup(args):
     with diagnostics.diagnostic_session() as report:
         status = run_setup_workflow(args, report)
-        report.finish(status)
-        return status
+        return report.finish(status)
 
 
 def run_setup_workflow(args, report):

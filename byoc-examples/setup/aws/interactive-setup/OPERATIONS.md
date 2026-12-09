@@ -1,5 +1,5 @@
 ---
-last_updated: 2026-12-08
+last_updated: 2026-12-09
 ---
 
 # AWS setup operations guide
@@ -165,7 +165,7 @@ group to install a Helm Console and create a three-AZ EFS instance.
 
 ### Check Console and subscription readiness before creating Kafka
 
-Initialize the new Console and wait for its environment to show `ACTIVE` in AutoMQ Cloud. Confirm that the environment has an available UsageBased subscription or trial before submitting the Kafka creation request. Console writes environment metadata to the operations bucket, and AutoMQ Cloud reads it asynchronously. Console refreshes subscription information on a separate schedule.
+Initialize the new Console and wait for its environment to show `ACTIVE` in AutoMQ Cloud. Confirm that the environment has an available usage-based subscription or trial before submitting the Kafka creation request. Console writes environment metadata to the operations bucket, and AutoMQ Cloud reads it asynchronously. Console refreshes subscription information on a separate schedule.
 
 If the environment stays `INSTALLED`, check Console initialization, cross-account access to the operations bucket, and environment metadata synchronization. If Console returns `Instance.NoAvailableSubscription`, check the actual subscription or trial in AutoMQ Cloud and wait for Console to refresh it. The signed request package includes these checks in `BEFORE-CREATE.md` and saves the response for troubleshooting.
 

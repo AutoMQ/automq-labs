@@ -211,9 +211,15 @@ class DiagnosticSession:
         finally:
             os.close(fd)
 
+    def exit_status(self, result):
+        # Preserve interruption and existing nonzero statuses. An operation
+        # already marked as failed must not be reported as successful.
+        return result or (1 if self.operation_failed else 0)
+
     def finish(self, result):
+        result = self.exit_status(result)
         if self.path is None:
-            return
+            return result
         if result == 130:
             outcome = 'interrupted'
         elif self.operation_failed or result:
@@ -224,12 +230,13 @@ class DiagnosticSession:
         if self.failed:
             print(tr('Could not save the complete diagnostic log. Check local disk space and output folder permissions.'), file=sys.stderr)
         if outcome != 'failed':
-            return
+            return result
         if not self.failed:
             print(tr('Shareable diagnostic log saved to {0}', self.path))
             print(tr('If you need help, review this file and include it when you contact AutoMQ Support.'))
         print(tr('AutoMQ Slack community · {0}', SUPPORT_URL))
         print(tr('AutoMQ Support email · {0}', SUPPORT_EMAIL))
+        return result
 
 
 @contextmanager

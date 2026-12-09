@@ -300,13 +300,21 @@ class AWSWizard(SoftwareFlow, Wizard):
             rules[key] = eks
         return rules.get(node, True)
 
-    def option(self, title, options, current=None):
-        saved=self.state.setdefault('_choices',{})
-        current=self.ui.remembered_input('option', title, saved.get(title, current))
+    def option(self, title, options, current=None, *, option_id=None, legacy_titles=()):
+        saved = self.state.setdefault('_choices', {})
+        key = option_id or title
+        if option_id:
+            # Read old title-keyed choices only when a stable key is absent.
+            # Keep legacy records intact for older wizard versions.
+            from i18n import catalog
+            for old_title in (title, *legacy_titles):
+                for alias in (old_title, catalog('zh-CN').get(old_title, old_title)):
+                    current = self.ui.remembered_input('option', alias, saved.get(alias, current))
+        current = self.ui.remembered_input('option', key, saved.get(key, current))
         choice=self.ui.choose(title, lambda: options, lambda x: tr(x[1]), lambda x: x[0],
                               next((x for x in options if x[0] == current), options[0]), refresh=False)[0]
-        saved[title]=choice
-        self.ui.remember_input('option', title, choice)
+        saved[key] = choice
+        self.ui.remember_input('option', key, choice)
         record_named_choice(choice)
         return choice
 
@@ -615,7 +623,8 @@ class AWSWizard(SoftwareFlow, Wizard):
 
     def sizing(self):
         mode = self.option(tr('How do you want to size Kafka?'),
-                           [('quick', 'Quick start with three nodes'), ('plan', 'Plan capacity from workload')])
+                           [('quick', 'Quick start with three nodes'), ('plan', 'Plan capacity from workload')],
+                           option_id='kafka.sizing', legacy_titles=('How do you want to size Kafka?',))
         self.state.update(sizing_mode=mode, node_count=3)
 
     def read_peak(self):

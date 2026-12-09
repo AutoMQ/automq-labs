@@ -10,6 +10,7 @@ from unittest.mock import Mock, patch
 
 from core import AWSReadError, Back, ManualEntry
 from flows import AWSWizard
+from i18n import tr, use_language
 from setup import UI
 
 
@@ -96,6 +97,20 @@ class ManualJourneyUI(UI):
 
 
 class ConfigurationModeTests(unittest.TestCase):
+    def test_stable_option_id_keeps_legacy_choice_across_title_changes(self):
+        with TemporaryDirectory() as temp:
+            wizard = AWSWizard(Path(temp) / 'output', UI(show=lambda _: None))
+            with use_language('zh-CN'):
+                legacy_title = tr('How do you want to size Kafka?')
+            wizard.state['_choices'] = {legacy_title: 'plan'}
+            options = [('quick', 'Quick start'), ('plan', 'Plan capacity')]
+            with patch.object(wizard.ui, 'choose', side_effect=lambda title, fetch, label, identity, current, **kw: current):
+                self.assertEqual(wizard.option('Renamed sizing question', options,
+                                               option_id='kafka.sizing',
+                                               legacy_titles=('How do you want to size Kafka?',)), 'plan')
+                self.assertEqual(wizard.option('Another title', options, option_id='kafka.sizing'), 'plan')
+            self.assertEqual(wizard.state['_choices']['kafka.sizing'], 'plan')
+
     def test_revisited_steps_offer_previous_values_without_reusing_confirmation(self):
         for vpc_changes in (False, True):
             with self.subTest(vpc_changes=vpc_changes), TemporaryDirectory() as temp:

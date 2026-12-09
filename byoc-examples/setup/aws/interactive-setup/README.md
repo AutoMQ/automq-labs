@@ -1,5 +1,5 @@
 ---
-last_updated: 2026-12-08
+last_updated: 2026-12-09
 ---
 
 # Deploy AutoMQ on AWS with the setup wizard
@@ -24,6 +24,8 @@ The wizard starts with an existing AWS virtual private cloud (VPC) and subnets. 
 | You can read some AWS or Kubernetes resources. | Let the wizard use your current access. If a check is denied, use the supplied command with an administrator, request the missing permission, or enter and verify the resource manually where the wizard offers that option. |
 | You have the permissions to deploy. | Use automatic discovery and review the changes before allowing local execution. Read-only discovery, deployment actions, and the runtime permissions of Kafka and Console serve different purposes. Review the generated policies for the identity that will perform each action. |
 
+**Planning and deployment are separate.** You can finish planning on a machine without AWS or Kubernetes credentials. To deploy, use a machine with network access and the permissions required by the reviewed deployment. Saving the files does not create or verify a Kafka cluster.
+
 ## 2. Prepare and start the wizard
 
 - **For any deployment**, have the target AWS account ID, Region, VPC, and subnet information handy. For workload-based sizing, prepare the cluster-wide peak write and read rates in MiB/s.
@@ -42,6 +44,8 @@ python3 -m venv "$wizard_dir/.venv"
 "$wizard_python" -m pip install -r "$wizard_dir/requirements.txt"
 "$wizard_python" "$wizard_dir/setup.py" --output "$deployment_dir"
 ```
+
+The wizard uses English by default, regardless of your system language. To use Simplified Chinese, add `--lang zh-CN` to the launch command.
 
 In interactive forms, use the arrow keys and Enter to select, Esc to go back, and F2 to review your choices. Use F3 when the menu offers option details. In numbered prompts, follow the keys shown in the prompt. If you pause, keep the output folder and copy the resume command printed by the wizard. [Terminal controls](OPERATIONS.md#terminal-controls)
 
@@ -108,6 +112,8 @@ Keep using the original deployment folder. Prefer the complete resume command pr
 | **Direct EKS Helm installation stopped.** | Resume to check the recorded target and live Helm status. Use **View read-only EKS and Helm check commands** if the state is unclear. When Helm reports a failed release, address the cause and use the installation retry offered by the wizard. |
 | **Helm installed Kafka, but the message test failed.** | Use the Kubernetes command shown with the error to inspect the verification Job. Resume and select **Retry verification for installed Kafka**. The wizard checks the existing release and runs a new temporary test. |
 | **Console accepted the request, but Kafka is still starting.** | Resume from the same folder to follow the saved cluster. If the creation result is unknown, check the task in Console before submitting again. |
+
+A nonzero exit status indicates a failure or interruption. A zero exit status does not necessarily mean Kafka is deployed: you may have saved the deployment files or paused. Look at the displayed result before connecting clients.
 
 When an error stops the wizard, it shows the full path to `automq-diagnostics.jsonl` in the output folder. The log records the steps, checks, error categories, and durations. Resuming adds a session to the same file. If you need help, review and attach that file with the failure message and the action you were trying. Keep the rest of the deployment folder private. [AutoMQ Slack community](https://go.automq.com/slack) · [support@automq.com](mailto:support@automq.com)
 

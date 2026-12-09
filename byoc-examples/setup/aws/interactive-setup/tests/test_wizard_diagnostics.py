@@ -77,13 +77,22 @@ class WizardDiagnosticTests(unittest.TestCase):
                     else:
                         self.assertEqual(out.getvalue(), '')
 
+    def test_recovery_instructions_are_not_repeated(self):
+        lines = []
+        ui = UI(show=lines.append)
+        ui.show_error('Check failed', SetupError('Resource unavailable',
+                      recovery=('Retry the check.',)), recovery=('Retry the check.',))
+        self.assertEqual(lines.count('Retry the check.'), 1)
+
     def test_console_revision_failure_shows_support_even_on_the_interactive_exit_path(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             (root / 'review.json').write_text('{}')
             with redirect_stdout(StringIO()) as out, \
                  patch('identity_recovery.selected_revision', side_effect=PreparationError('Missing revision')):
-                main(['--deploy-from', str(root), '--ui', 'plain'])
+                status = main(['--deploy-from', str(root), '--ui', 'plain'])
+            self.assertEqual(status, 1)
+            self.assertEqual(read_events(root)[-1]['exit_code'], 1)
             self.assertIn(str(root / FILENAME), out.getvalue())
             self.assertIn('support@automq.com', out.getvalue())
             self.assertEqual(read_events(root)[-1]['outcome'], 'failed')
