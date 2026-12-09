@@ -157,6 +157,7 @@ class DiagnosticSession:
         self.step = None
         self.sequence = 0
         self.paused = False
+        self.deployment_outcome = None
         self.operation_failed = False
         self.failed = False
         self.has_written = False
@@ -225,7 +226,7 @@ class DiagnosticSession:
         elif self.operation_failed or result:
             outcome = 'failed'
         else:
-            outcome = 'paused' if self.paused else 'finished'
+            outcome = self.deployment_outcome or ('paused' if self.paused else 'finished')
         self.event('session_finished', outcome=outcome, exit_code=result)
         if self.failed:
             print(tr('Could not save the complete diagnostic log. Check local disk space and output folder permissions.'), file=sys.stderr)
@@ -292,6 +293,16 @@ def record_error(error):
 def pause():
     if report := ACTIVE.get():
         report.paused = True
+
+
+def mark_prepared():
+    if report := ACTIVE.get():
+        report.deployment_outcome = 'prepared'
+
+
+def mark_completed():
+    if report := ACTIVE.get():
+        report.deployment_outcome = 'completed'
 
 
 def fail_operation():

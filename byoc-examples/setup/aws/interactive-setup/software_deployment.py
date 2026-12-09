@@ -21,7 +21,7 @@ from eks import (EBS_CSI_DRIVER, SERVICE_ACCOUNT_YAML, chart_affinities, ebs_sto
                  verify_wal_storage, workload_identity_trust, workload_trust_matches)
 from i18n import tr
 from model import supports_direct_helm_version
-from wizard_diagnostics import pause, record_event, safe_choices
+from wizard_diagnostics import mark_completed, mark_prepared, pause, record_event, safe_choices
 from progress import operation
 from resources import bucket_command, script
 from templates import console_efs as efs
@@ -1105,8 +1105,11 @@ def deploy_software(ui, directory, *, offer_export=False):
                 show_software_install_guidance(ui, root, plan)
         if choice == 'export':
             show_resume()
+            if offer_export:
+                mark_prepared()
             return 0
         if choice == 'done':
+            mark_completed()
             return 0
         return execute_software_action(ui, directory, plan, choice, labels, show_resume, show_retry)
     except Back:
@@ -1242,6 +1245,7 @@ def execute_software_action(ui, directory, plan, choice, labels, show_resume, sh
                 return 1
             write_private(result, {'instance': plan['instance'], 'bootstrapServers': endpoint, 'verifiedFromEks': True})
         show_verified_software_connection(ui, root, plan, endpoint)
+        mark_completed()
         return 0
     except (CleanupError, OSError, PreparationError, efs.EFSError, SetupError, ValueError) as error:
         recovery = ()

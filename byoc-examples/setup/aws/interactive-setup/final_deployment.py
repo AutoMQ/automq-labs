@@ -34,7 +34,7 @@ from deployment_preparation import (DNS_CHECK_PREFIX, DNS_CHECK_REASONS, DNS_CHE
 from i18n import current_language, tr
 from progress import operation
 from step_info import EKS_ENDPOINT
-from wizard_diagnostics import fail_operation
+from wizard_diagnostics import fail_operation, mark_completed, mark_prepared, pause
 from templates.console_efs import ACCESS_POINT, FILE_SYSTEM, PLAN as CONSOLE_EFS_PLAN, PV as CONSOLE_EFS_PV, RECEIPT as CONSOLE_EFS_RECEIPT, SCRIPT as CONSOLE_EFS_SCRIPT
 
 
@@ -1663,6 +1663,7 @@ def deployment_execution(ui, directory, review, request, receipt, start_local):
         ui.explain(tr('Share the permission preparation directory with your IAM administrator. Use the AWS CLI scripts or Terraform instructions in the file guide to deploy.'))
         ui.explain(tr('Resume this deployment from its saved choices with the following command.'))
         ui.show(resume_command(directory))
+        mark_prepared()
         return None
     save_execution_choice(path, digest, mode, allow_endpoint_repair=endpoint_scope and not start_local)
     return mode
@@ -1710,6 +1711,7 @@ def finish_console_delivery(ui, directory, review):
     mode = review.get('consoleAccess', {}).get('mode')
     if mode in (None, 'api'):
         show_completion(ui, directory, review)
+        mark_completed()
         return True
     from console_access import ConsoleAcceptance, open_console
 
@@ -1740,6 +1742,8 @@ def finish_console_delivery(ui, directory, review):
             show_result()
     if not delivered:
         fail_operation()
+    else:
+        mark_completed()
     return delivered
 
 
@@ -1849,6 +1853,7 @@ def finish_reviewed_deployment(ui, directory, *, start_local):
         fail_operation()
     except (Back, RetryNode):
         ui.explain(tr('Deployment paused. Your files and completed operations are saved.'))
+        pause()
     except (EOFError, KeyboardInterrupt):
         interrupted = True
         raise

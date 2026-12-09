@@ -13,7 +13,7 @@ from core import AWSReadError, SetupError
 from deployment_preparation import PreparationError
 from progress import ReportingAWS, operation
 from setup import UI, main
-from wizard_diagnostics import FILENAME, begin_step, complete_step, diagnostic_session, pause, record_error, record_named_choice
+from wizard_diagnostics import FILENAME, begin_step, complete_step, diagnostic_session, pause, mark_prepared, mark_completed, record_error, record_named_choice
 
 
 def read_events(root):
@@ -90,6 +90,18 @@ class WizardDiagnosticTests(unittest.TestCase):
         notice = show.error_card.call_args.args[0]
         self.assertIn('Diagnostic code: bootstrap-dns', notice['sections'][0]['plainDetail'])
         self.assertNotIn('SYNTHETIC_PRIVATE_DETAIL', notice['sections'][0]['plainDetail'])
+
+    def test_deployment_outcomes_distinguish_prepared_completed_and_failure(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            for marker, status, expected in (
+                    (mark_prepared, 0, 'prepared'), (mark_completed, 0, 'completed'),
+                    (mark_prepared, 1, 'failed'), (mark_completed, 130, 'interrupted')):
+                with self.subTest(expected=expected), diagnostic_session() as report:
+                    report.start(root, 'continue_helm_deployment')
+                    marker()
+                    self.assertEqual(report.finish(status), status)
+                    self.assertEqual(read_events(root)[-1]['outcome'], expected)
 
     def test_recovery_instructions_are_not_repeated(self):
         lines = []
