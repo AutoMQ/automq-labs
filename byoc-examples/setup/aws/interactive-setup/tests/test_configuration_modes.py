@@ -8,6 +8,7 @@ from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import Mock, patch
 
+from configuration_checkpoint import ConfigurationCheckpoint
 from core import AWSReadError, Back, ManualEntry
 from flows import AWSWizard
 from i18n import tr, use_language
@@ -110,6 +111,100 @@ class ConfigurationModeTests(unittest.TestCase):
                                                legacy_titles=('How do you want to size Kafka?',)), 'plan')
                 self.assertEqual(wizard.option('Another title', options, option_id='kafka.sizing'), 'plan')
             self.assertEqual(wizard.state['_choices']['kafka.sizing'], 'plan')
+
+    def test_stable_option_precedence_and_invalid_value_after_checkpoint_restore(self):
+        title = 'How do you want to size Kafka?'
+        with use_language('zh-CN'):
+            translated = tr(title)
+        key = 'kafka.sizing'
+        options = [('plan', 'Plan capacity'), ('quick', 'Quick start')]
+        cases = [
+            ({title: 'quick'}, {}, 'quick'),
+            ({translated: 'quick'}, {}, 'quick'),
+            ({title: 'plan', key: 'quick'}, {('option', title): 'plan'}, 'quick'),
+            ({key: 'quick'}, {('option', key): 'plan'}, 'plan'),
+            ({title: 'quick'}, {('option', title): 'plan'}, 'plan'),
+            ({title: 'quick', key: 'removed'}, {}, None),
+        ]
+        for saved, draft, expected in cases:
+            with self.subTest(saved=saved, draft=draft), TemporaryDirectory() as temp:
+                folder = Path(temp) / 'output'
+                before = AWSWizard(folder, UI(show=lambda _: None))
+                before.nodes = ['sizing']
+                initial = {'_choices': saved.copy()}
+                before.state = initial.copy()
+                scope = before.input_scope('sizing', initial)
+                before.input_drafts[scope] = draft.copy()
+                checkpoint = ConfigurationCheckpoint(folder)
+                with use_language('zh-CN'):
+                    checkpoint.save(before, initial, 0)
+                lines = []
+                after = AWSWizard(folder, UI(show=lines.append), resume=True)
+                after.nodes = before.nodes[:]
+                _, index = checkpoint.restore(after)
+                self.assertEqual(index, 0)
+                after.ui.step_inputs = after.input_drafts[scope]
+                def select(label, fetch, format_row, identity, current, **kwargs):
+                    self.assertEqual(current[0] if current else None, expected)
+                    # The menu always requires a selection, even for an invalid old value.
+                    return next(row for row in fetch() if row[0] == 'quick')
+                with patch.object(after.ui, 'choose', side_effect=select) as choose:
+                    self.assertEqual(after.option('Renamed question', options,
+                                                  option_id=key, legacy_titles=(title,)), 'quick')
+                    choose.assert_called_once()
+                self.assertEqual(after.state['_choices'][key], 'quick')
+                for alias, value in saved.items():
+                    if alias != key:
+                        self.assertEqual(after.state['_choices'][alias], value)
+                if expected is None:
+                    self.assertTrue(any('no longer available' in line for line in lines))
+
+    def test_invalid_stable_option_requires_an_explicit_plain_menu_selection(self):
+        for language in ('en', 'zh-CN'):
+            with self.subTest(language=language), TemporaryDirectory() as temp, use_language(language):
+                answers = iter(['', '2'])
+                lines = []
+                ui = UI(read=lambda _: next(answers), show=lines.append)
+                wizard = AWSWizard(Path(temp) / 'output', ui, aws_factory=unexpected)
+                wizard.state['_choices'] = {'kafka.sizing': 'removed'}
+                selected = wizard.option(tr('How do you want to size Kafka?'),
+                                         [('plan', 'Plan capacity'), ('quick', 'Quick start')],
+                                         option_id='kafka.sizing')
+                self.assertEqual(selected, 'quick')
+                self.assertEqual(wizard.state['_choices']['kafka.sizing'], 'quick')
+                self.assertTrue(any(tr('Your saved selection is no longer available. Choose an available option to continue.')
+                                    in line for line in lines))
+
+    def test_stable_draft_does_not_read_legacy_titles(self):
+        with TemporaryDirectory() as temp:
+            wizard = AWSWizard(Path(temp) / 'output', UI(show=lambda _: None))
+            wizard.state['_choices'] = {'kafka.sizing': 'quick', 'Old title': 'plan'}
+            with patch.object(wizard.ui, 'remembered_input', wraps=wizard.ui.remembered_input) as remember, \
+                 patch.object(wizard.ui, 'choose', side_effect=lambda title, fetch, label, identity, current, **kw: current):
+                self.assertEqual(wizard.option('New title', [('plan', 'Plan'), ('quick', 'Quick')],
+                                               option_id='kafka.sizing', legacy_titles=('Old title',)), 'quick')
+                self.assertEqual([call.args[1] for call in remember.call_args_list], ['kafka.sizing'])
+
+    def test_migrated_planning_steps_store_stable_ids_in_all_modes(self):
+        for mode in ('new', 'existing', 'software'):
+            with self.subTest(mode=mode), TemporaryDirectory() as temp:
+                wizard = AWSWizard(Path(temp) / 'output', UI(show=lambda _: None), aws_factory=unexpected)
+                wizard.state.update(console_mode=mode, deploy_type='K8S')
+                with patch.object(wizard.ui, 'choose', side_effect=lambda title, fetch, label, identity, current, **kw: current):
+                    wizard.layout()
+                    wizard.sizing()
+                    if mode == 'software':
+                        wizard.software_wal()
+                        wal_key = 'kafka.direct_eks.wal'
+                    else:
+                        wizard.wal()
+                        wizard.schema()
+                        wal_key = 'kafka.console.wal'
+                saved = wizard.state['_choices']
+                self.assertEqual(saved['kafka.availability_zones'], '1')
+                self.assertEqual(saved['kafka.sizing'], 'quick')
+                self.assertIn(wal_key, saved)
+                self.assertEqual(saved.get('kafka.schema_registry'), 'off' if mode != 'software' else None)
 
     def test_revisited_steps_offer_previous_values_without_reusing_confirmation(self):
         for vpc_changes in (False, True):

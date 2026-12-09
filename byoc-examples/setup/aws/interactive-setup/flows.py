@@ -303,16 +303,31 @@ class AWSWizard(SoftwareFlow, Wizard):
     def option(self, title, options, current=None, *, option_id=None, legacy_titles=()):
         saved = self.state.setdefault('_choices', {})
         key = option_id or title
-        if option_id:
-            # Read old title-keyed choices only when a stable key is absent.
-            # Keep legacy records intact for older wizard versions.
+        missing = object()
+        remembered = self.ui.remembered_input('option', key, saved.get(key, missing))
+        if option_id and remembered is missing:
+            # Stable draft > stable saved value > legacy draft > legacy saved value.
+            # Canonical legacy titles precede their translations. Keep old
+            # records intact, and never let them override a stable value.
             from i18n import catalog
-            for old_title in (title, *legacy_titles):
-                for alias in (old_title, catalog('zh-CN').get(old_title, old_title)):
-                    current = self.ui.remembered_input('option', alias, saved.get(alias, current))
-        current = self.ui.remembered_input('option', key, saved.get(key, current))
-        choice=self.ui.choose(title, lambda: options, lambda x: tr(x[1]), lambda x: x[0],
-                              next((x for x in options if x[0] == current), options[0]), refresh=False)[0]
+            aliases = tuple(dict.fromkeys(
+                alias for old_title in (*legacy_titles, title)
+                for alias in (old_title, catalog('zh-CN').get(old_title, old_title))
+            ))
+            for alias in aliases:
+                remembered = self.ui.remembered_input('option', alias, missing)
+                if remembered is not missing:
+                    break
+            if remembered is missing:
+                remembered = next((saved[alias] for alias in aliases if alias in saved), missing)
+        preferred = current if remembered is missing else remembered
+        selected = next((row for row in options if row[0] == preferred), None)
+        if option_id and remembered is not missing and selected is None:
+            self.ui.explain(tr('Your saved selection is no longer available. Choose an available option to continue.'))
+        elif selected is None:
+            selected = options[0]
+        choice = self.ui.choose(title, lambda: options, lambda row: tr(row[1]), lambda row: row[0],
+                                selected, refresh=False)[0]
         saved[key] = choice
         self.ui.remember_input('option', key, choice)
         record_named_choice(choice)
@@ -560,7 +575,9 @@ class AWSWizard(SoftwareFlow, Wizard):
         self.ui.explain(tr('One availability zone is suitable for a trial when you can tolerate a zone outage. Choose three to spread the Kafka nodes across zones. The WAL choice also affects how writes are protected.'))
         options = [('1', tr('Single AZ')), ('3', tr('Three AZs'))]
         self.state['az_count'] = int(self.option(tr('How many availability zones should the Kafka cluster run in?'),
-                                                options, str(self.state.get('az_count', 1))))
+                                                options, str(self.state.get('az_count', 1)),
+                                                option_id='kafka.availability_zones',
+                                                legacy_titles=('How many availability zones should the Kafka cluster run in?',)))
 
     def network(self):
         az_count = self.state['az_count']
@@ -668,7 +685,8 @@ class AWSWizard(SoftwareFlow, Wizard):
         else:
             self.ui.explain(tr('File system WAL requires multiple availability zones. To use it, go back to Kafka cluster availability zones and select Three AZs.'))
         default_wal = 'S3WAL' if self.state.get('sizing_mode') == 'quick' else None
-        self.state['wal'] = self.option(tr('WAL storage'), options, self.state.get('wal', default_wal))
+        self.state['wal'] = self.option(tr('WAL storage'), options, self.state.get('wal', default_wal),
+                                        option_id='kafka.console.wal', legacy_titles=('WAL storage',))
 
     def wal_filesystems(self):
         options = [('EFS_PROVISIONED', 'EFS')]
@@ -696,7 +714,8 @@ class AWSWizard(SoftwareFlow, Wizard):
                                    filesystem_peak_limit('EFS_PROVISIONED')))
             self.ui.explain(tr('{0} meets the estimated peak write rate.', label))
         else:
-            kind = self.option(tr('File system'), options)
+            kind = self.option(tr('File system'), options,
+                               option_id='kafka.console.wal_filesystem', legacy_titles=('File system',))
         plan = filesystem(self.state['peak'], kind)
         self.state['filesystem'] = plan
         self.ui.explain(tr('Planned file systems: {0} · Throughput per file system: {1} MiB/s',
@@ -1145,7 +1164,8 @@ class AWSWizard(SoftwareFlow, Wizard):
         self.state.setdefault('tls_material', {})['certificateAuthority'] = pem
 
     def schema(self):
-        self.state['schema'] = self.option(tr('Schema Registry'), [('off',tr('Disabled')),('on',tr('Enabled'))]) == 'on'
+        self.state['schema'] = self.option(tr('Schema Registry'), [('off', tr('Disabled')), ('on', tr('Enabled'))],
+                                           option_id='kafka.schema_registry', legacy_titles=('Schema Registry',)) == 'on'
 
     def metrics_mode(self):
         self.ui.explain(tr('Choose where Kafka sends operational metrics. Use AMP with AWS authentication, choose a method your own endpoint accepts, or leave export disabled.'))

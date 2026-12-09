@@ -76,7 +76,8 @@ class SoftwareFlow:
             choices += [('efs', 'EFS WAL'), ('fsx', 'FSx for NetApp ONTAP WAL')]
         else:
             self.ui.explain(tr('Choose three availability zones to configure file system WAL.'))
-        mode = self.option(tr('Kafka WAL storage'), choices, self.state.get('software_fs'))
+        mode = self.option(tr('Kafka WAL storage'), choices, self.state.get('software_fs'),
+                           option_id='kafka.direct_eks.wal', legacy_titles=('Kafka WAL storage',))
         self.state.update(wal='S3WAL' if mode == 's3' else 'FSWAL', software_fs=mode)
         if mode == 's3':
             return
