@@ -1114,11 +1114,10 @@ class Wizard:
         console_mode = self.state['console_mode']
         policy_path = section_directory(self.directory, 'diagnostics') / 'discovery-read-policy.json'
         features = set(self.state.get('discovery_features', ()))
-        self.ui.explain(tr('You can plan without AWS or Kubernetes permissions. Enter and verify resource details '
-                           'manually to export deployment files and IAM policies for an operator with access.'))
-        self.ui.explain(tr('For automatic lookup and validation, the wizard uses the read permissions your AWS CLI '
-                           'identity already has. If a check needs more access, request that permission or enter '
-                           'and verify the value yourself.'))
+        self.ui.explain(tr('You chose automatic discovery. This step checks which reads your current AWS CLI identity '
+                           'can perform. If access is missing, request it or verify the resource manually.'))
+        self.ui.explain(tr('You can plan without AWS or Kubernetes permissions. Switch to manual planning if you '
+                           'prefer not to use cloud access.'))
         self.ui.explain(tr('If the wizard deploys from this machine, the executing identity needs permission for '
                            'the deployment. The wizard asks you to confirm before making changes.'))
         if console_mode == 'software':

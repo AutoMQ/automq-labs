@@ -1,4 +1,6 @@
 {
+  "You chose automatic discovery. This step checks which reads your current AWS CLI identity can perform. If access is missing, request it or verify the resource manually.": "你已选择自动发现。本步骤检查当前 AWS CLI 身份可以执行哪些只读查询。如果缺少权限，可以申请权限或手动核验资源。",
+  "You can plan without AWS or Kubernetes permissions. Switch to manual planning if you prefer not to use cloud access.": "配置规划无需 AWS 或 Kubernetes 权限。如果不希望使用云端访问权限，可以切换为手动规划。",
   "The write-ahead log (WAL) stores writes before Kafka moves them to long-term storage.": "预写日志（WAL）保存写入的数据，随后 Kafka 将数据转移到长期存储。",
   "Kafka does not need a shared file system for the WAL.": "Kafka 的预写日志不需要共享文件系统。",
   "Choose EFS for a three-zone deployment if your peak write rate fits the supported EFS limit.": "如果采用三个可用区部署，且峰值写入速率不超过 EFS 支持的上限，请选择 EFS。",

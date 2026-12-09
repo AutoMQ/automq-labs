@@ -566,6 +566,31 @@ exit 254
                 probe.assert_called_once()
                 self.assertTrue((wizard.directory / 'discovery-read-policy.json').is_file())
 
+    def test_configuration_and_preflight_describe_distinct_decisions_without_skipping_options(self):
+        for mode in ('new', 'existing', 'software'):
+            with self.subTest(mode=mode), TemporaryDirectory() as temp:
+                answers = iter(['automatic', 'manual', ACCOUNT])
+                messages = []
+                wizard = AWSWizard(Path(temp) / 'output', ui=UI(read=lambda _: next(answers), show=messages.append))
+                wizard.configuration_mode()
+                self.assertEqual(wizard.state['configuration_mode'], 'automatic')
+                before = '\n'.join(messages)
+                self.assertIn('Manual entry only checks input formats.', before)
+                messages.clear()
+                wizard.state.update(home={'region': REGION}, deploy_type='K8S', console_mode=mode)
+                aws = Mock(region=REGION)
+                wizard.aws = aws
+                with patch('discovery_permissions.run_discovery_preflight', side_effect=unexpected):
+                    wizard.discovery_preflight()
+                after = '\n'.join(messages)
+                self.assertIn('You chose automatic discovery.', after)
+                self.assertIn('You can plan without AWS or Kubernetes permissions.', after)
+                self.assertNotIn('to export deployment files and IAM policies for an operator with access', after)
+                self.assertIn('Plan manually and export (no cloud permissions required)', after)
+                self.assertEqual(wizard.state['configuration_mode'], 'manual')
+                self.assertEqual(wizard.state['account'], ACCOUNT)
+                aws.read.assert_not_called()
+
     def test_preflight_can_switch_to_manual_planning_before_any_aws_checks(self):
         with TemporaryDirectory() as temp:
             answers = iter(['manual', ACCOUNT])
