@@ -1009,8 +1009,11 @@ class AWSWizard(SoftwareFlow, Wizard):
         for row in self.state['listeners']: self.ui.show(tr('{0}: TCP {1}', row["protocol"], row["port"]))
 
     def dns_mode(self):
+        from endpoints import public_dns_egress_requirement
+
         self.ui.explain(tr('Private DNS uses a Route 53 private hosted zone you manage. Clients resolve Kafka names from a VPC associated with that zone or through private DNS forwarding.'))
         self.ui.explain(tr('Public DNS uses a domain managed by AutoMQ Cloud. Clients can resolve Kafka names through public DNS.'))
+        self.ui.explain(public_dns_egress_requirement())
         self.ui.explain(tr('In either mode, client connections depend on network routes and security rules.'))
         tls = 'tls' in self.state.get('transport', [])
         if tls:
@@ -2062,6 +2065,7 @@ class AWSWizard(SoftwareFlow, Wizard):
                       lambda: self.manual_service_access(subnet_ids))
 
     def manual_service_access(self, subnet_ids):
+        from endpoints import public_dns_egress_requirement
         from manual_verification import network_runtime_checks
 
         region = self.state['home']['region']
@@ -2071,10 +2075,15 @@ class AWSWizard(SoftwareFlow, Wizard):
             tr('In Amazon VPC, open Route tables and Endpoints for {0}. Check S3 and EC2 access from these workload subnets: {1}.',
                vpc, ', '.join(subnet_ids)),
         ]
+        if self.state.get('dns_mode') == 'public':
+            checks.append(public_dns_egress_requirement())
         eks = self.state.get('deploy_type') == 'K8S'
         routes = tr('Find each subnet under Associations[].SubnetId. If it has no explicit association, use the table with Associations[].Main set to true. Under Routes, look for an active DestinationPrefixListId route whose GatewayId matches the S3 endpoint ID.')
         if eks:
             routes += ' ' + tr('Each workload table also needs an active 0.0.0.0/0 route with a NatGatewayId.')
+        elif self.state.get('dns_mode') == 'public':
+            routes += ' ' + tr('For Public DNS, check the active IPv4 default route for every Kafka workload subnet '
+                               'and confirm that its target provides outbound internet access.')
         if self.state.get('console_web_access', {}).get('mode') in PUBLIC_EC2_MODES:
             routes += ' ' + tr('For Console subnet {0}, check for an active 0.0.0.0/0 route to an Internet Gateway (igw-…).',
                                self.state['console_subnet']['SubnetId'])

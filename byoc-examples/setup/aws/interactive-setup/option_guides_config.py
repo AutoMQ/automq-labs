@@ -494,8 +494,8 @@ GUIDES = {
                 'domain.',
             ),
             'public': (
-                'Choose this if clients should look up the Kafka domain through public DNS and you want AutoMQ to '
-                'manage the domain.',
+                'Choose this if clients should look up the Kafka domain through public DNS and every Kafka workload '
+                'subnet has outbound internet access.',
                 'AutoMQ manages the domain and Console requests the server certificate when TLS is enabled. Kafka '
                 'connectivity still depends on routes and security rules.',
             ),
