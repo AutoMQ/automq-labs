@@ -13,6 +13,7 @@ from core import AWSReadError, SetupError
 from deployment_preparation import PreparationError
 from progress import ReportingAWS, operation
 from setup import UI, main
+from i18n import tr, use_language
 from wizard_diagnostics import FILENAME, begin_step, complete_step, diagnostic_session, pause, mark_prepared, mark_completed, record_error, record_named_choice
 
 
@@ -90,6 +91,33 @@ class WizardDiagnosticTests(unittest.TestCase):
         notice = show.error_card.call_args.args[0]
         self.assertIn('Diagnostic code: bootstrap-dns', notice['sections'][0]['plainDetail'])
         self.assertNotIn('SYNTHETIC_PRIVATE_DETAIL', notice['sections'][0]['plainDetail'])
+        self.assertNotIn('SYNTHETIC_PRIVATE_DETAIL', notice['sections'][0]['detail'])
+        self.assertIn('Diagnostic code: bootstrap-dns', notice['sections'][0]['detail'])
+
+    def test_error_display_preserves_safe_reason_impact_and_recovery_in_both_languages(self):
+        for language in ('en', 'zh-CN'):
+            with self.subTest(language=language), use_language(language):
+                lines = []
+                action = 'Retry the check.' if language == 'en' else '重新检查。'
+                impact = 'No result is available.' if language == 'en' else '尚无检查结果。'
+                error = SetupError(' ', impact=impact, recovery=(action,),
+                                   details=('SYNTHETIC_PRIVATE_DETAIL',),
+                                   diagnostic_code='SYNTHETIC_UNKNOWN_CODE')
+                UI(show=lines.append).show_error('Check failed', error, recovery=(action,))
+                output = '\n'.join(lines)
+                self.assertIn(tr('The cause is unknown.'), output)
+                self.assertIn(impact, output)
+                self.assertEqual(output.count(action), 1)
+                self.assertNotIn('SYNTHETIC_PRIVATE_DETAIL', output)
+                self.assertNotIn('SYNTHETIC_UNKNOWN_CODE', output)
+                show = Mock(interactive=False)
+                UI(show=show).show_error('Check failed', error, recovery=(action,))
+                notice = show.error_card.call_args.args[0]
+                self.assertEqual(notice['sections'][0]['summary'], tr('The cause is unknown.'))
+                self.assertEqual(notice['sections'][1]['summary'], impact + '\n' + action)
+                self.assertEqual(notice['sections'][1]['detail'], '')
+                self.assertNotIn('SYNTHETIC_PRIVATE_DETAIL', json.dumps(notice))
+                self.assertNotIn('SYNTHETIC_UNKNOWN_CODE', json.dumps(notice))
 
     def test_deployment_outcomes_distinguish_prepared_completed_and_failure(self):
         with tempfile.TemporaryDirectory() as temp:

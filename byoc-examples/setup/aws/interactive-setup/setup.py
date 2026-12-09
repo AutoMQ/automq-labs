@@ -451,23 +451,24 @@ class UI:
         diagnostics.record_error(error)
         fields = diagnostics.error_fields(error)
         code = fields.get('verification_phase') or fields.get('aws_code') or fields.get('category')
-        # Only expose a diagnostic code from the existing allowlist, never
-        # copy raw technical detail into a noninteractive terminal.
+        # Error cards (including expanded panels) display only the user-facing
+        # reason, recovery guidance, and allowlisted diagnostic codes.
         diagnostic = tr('Diagnostic code: {0}', code) if code else None
+        reason = error.message if error.message.strip() else tr('The cause is unknown.')
         if hasattr(self.show, 'error_card'):
             from huh_ui import HuhForms
-            reasons = error.message.splitlines() or ['']
+            reasons = reason.splitlines()
             actions = list(dict.fromkeys((*error.recovery, *recovery)))
             lead = [error.impact] if error.impact else []
             # Keep the first recovery action visible together with any safety-critical status.
             summary = '\n'.join((*lead, *actions[:1]))
             safe_details = (*reasons[1:], *((diagnostic,) if diagnostic else ()))
-            reason_detail = '\n'.join((*safe_details, *error.details))
+            reason_detail = '\n'.join(safe_details)
             notice = {
                 'title': title,
                 'sections': [
                     {'heading': '• ' + tr('What caused it'), 'summary': reasons[0], 'detail': reason_detail,
-                     'plainDetail': '\n'.join(safe_details)},
+                     'plainDetail': reason_detail},
                     {'heading': '→ ' + tr('How to continue'), 'summary': summary, 'detail': '\n'.join(actions[1:]),
                      'plainDetail': '\n'.join(actions[1:])},
                 ],
@@ -491,7 +492,7 @@ class UI:
             return
         self.notice_heading(title, 'error')
         self.notice_heading(tr('What caused it'), 'reason')
-        self.explain(error.message)
+        self.explain(reason)
         if diagnostic:
             self.explain(diagnostic)
         self.notice_heading(tr('How to continue'), 'recovery')

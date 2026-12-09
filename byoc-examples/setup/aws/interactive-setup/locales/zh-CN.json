@@ -1,4 +1,5 @@
 {
+  "The cause is unknown.": "失败原因尚不明确。",
   "Your saved selection is no longer available. Choose an available option to continue.": "此前保存的选项已不可用。请选择当前可用的选项后继续。",
   "Diagnostic code: {0}": "诊断代码：{0}",
   "Could not confirm creation of the Kafka verification Job {0} in namespace {1}.": "未能确认命名空间 {1} 中的 Kafka 验证任务 {0} 已创建。",
