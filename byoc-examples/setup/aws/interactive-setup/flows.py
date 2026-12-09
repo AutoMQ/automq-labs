@@ -283,13 +283,14 @@ class AWSWizard(SoftwareFlow, Wizard):
             return self.software_step_enabled(node)
         eks = s.get('deploy_type') == 'K8S'
         new = s.get('console_mode') == 'new'
+        local_test_tls = s.get('local_test_tls') and 'mtls' not in s.get('auth', [])
         rules = {'peak': s.get('sizing_mode') == 'plan', 'read_peak': s.get('sizing_mode') == 'plan',
                  'fs_type': s.get('wal') == 'FSWAL', 'fs_subnets': s.get('wal') == 'FSWAL' and s.get('filesystem', {}).get('fileSystemType') == 'EFS_PROVISIONED',
                  'fs_sg': s.get('wal') == 'FSWAL', 'instance_type': not eks, 'client_network': not eks,
                  'certificate': s.get('dns_mode') == 'private' and 'tls' in s.get('transport', []),
-                 'private_key': s.get('dns_mode') == 'private' and 'tls' in s.get('transport', []),
+                 'private_key': not local_test_tls and s.get('dns_mode') == 'private' and 'tls' in s.get('transport', []),
                  'client_ca': 'mtls' in s.get('auth', []) or
-                              (s.get('dns_mode') == 'private' and 'tls' in s.get('transport', [])),
+                              (not local_test_tls and s.get('dns_mode') == 'private' and 'tls' in s.get('transport', [])),
                  'metrics_target': s.get('metrics_auth') != 'off',
                  'console_eks': new and eks, 'console_eks_subnets': new and eks,
                  'console_subnet': not (new and eks),
@@ -1124,13 +1125,29 @@ class AWSWizard(SoftwareFlow, Wizard):
         self.state['zone'] = {'Id': result['hostedZoneId']}
 
     def certificate(self):
-        from certificates import certificate_info, preparation, prepared_private_key_path
+        from certificates import certificate_info, local_test_tls, preparation, prepared_private_key_path
         domain = self.state['zone']['Name'].rstrip('.')
         self.ui.explain(tr('Use a PEM chain with the server certificate first and intermediate certificates after it. The server certificate needs DNS SAN *.{0}.', domain))
-        self.ui.explain(tr('Get the issued server certificate chain from the certificate authority or the team that issues certificates for your Kafka domain.'))
         self.ui.explain(tr('If you supply a CA bundle, it must verify the server chain through 30 days from now.'))
-        choice = self.option(tr('TLS server certificate'), [('file', tr('Use existing certificate files')),
-                                                          ('command', tr('Generate a private key and CSR on this machine'))])
+        options = [('file', tr('Use existing certificate files')),
+                   ('command', tr('Generate a private key and CSR on this machine'))]
+        if 'mtls' not in self.state.get('auth', []):
+            options.append(('test', tr('Generate a local test TLS certificate (recommended for trials only)')))
+            self.ui.explain(tr('For a trial, the wizard can generate and validate the certificate, private key and test CA on this machine. No certificate files need to be entered.'))
+        choice = self.option(tr('TLS server certificate'), options,
+                             current='test' if len(options) == 3 else 'file',
+                             option_id='kafka.tls_server_certificate', legacy_titles=('TLS server certificate',))
+        if choice == 'test':
+            path, material = local_test_tls(self.directory, domain)
+            self.state['tls_material'] = material
+            self.state['local_test_tls'] = True
+            self.state['certificate_path'] = str(path / 'server.pem')
+            self.state.pop('prepared_private_key_path', None)
+            self.ui.explain(tr('Local test certificates are ready. They are valid for up to 90 days and are not publicly trusted. Use them only for evaluation.'))
+            self.ui.explain(tr('Kafka client CA certificate: {0}. Trust this CA only in the test clients. Keep server.key private.', path / 'ca.pem'))
+            return
+        if choice == 'file':
+            self.ui.explain(tr('Get the issued server certificate chain from the certificate authority or the team that issues certificates for your Kafka domain.'))
         if choice == 'command':
             self.ui.explain(tr('Have your CA sign the CSR for server authentication. The preparation script creates the CSR and private key. Run it as the same user who started the guide, without sudo.'))
             self.ui.explain(tr('Send only server.csr to your CA. Keep server.key local. After signing, return to the guide with the issued PEM chain and server.key.'))
@@ -1141,6 +1158,7 @@ class AWSWizard(SoftwareFlow, Wizard):
         path, pem = self.file(tr('Certificate chain file path'))
         certificate_info(pem, domain)
         self.state['tls_material'] = {'certificateChain': pem}
+        self.state.pop('local_test_tls', None)
         self.state['certificate_path'] = str(path)
         if choice == 'command':
             self.state['prepared_private_key_path'] = str(prepared_private_key_path(self.directory, domain))

@@ -1,10 +1,12 @@
 """Local PEM validation and user-run certificate preparation."""
 from functools import lru_cache
+import os
 import re
 import shlex
 import shutil
 import subprocess
 import ssl
+import stat
 import sys
 import time
 import tempfile
@@ -121,6 +123,84 @@ def verify_server_chain(chain, trust, domain):
 def prepared_private_key_path(directory, domain):
     directory = Path(directory).resolve()
     return directory.with_name(directory.name + '-tls') / domain.rstrip('.') / 'server.key'
+
+
+LOCAL_TEST_CA_FILE = 'kafka-test-ca.pem'
+
+
+def local_test_tls(directory, domain):
+    """Prepare and validate a separate, short-lived test-only TLS bundle.
+
+    Retain only the server key, leaf certificate and public CA certificate.
+    Never replace an existing bundle or persist the CA signing key.
+    """
+    domain = domain.rstrip('.')
+    if not supports_wildcard_zone(domain):
+        raise SetupError(tr('For TLS, choose a private DNS zone with at least two labels, such as kafka.example.internal.'))
+    directory = Path(directory).resolve()
+    parent = directory.with_name(directory.name + '-test-tls')
+    target = parent / domain
+    failure = tr('Could not prepare the local test certificates. Check OpenSSL and the local output directory, then retry.')
+    unsafe = tr('The local test certificate directory is incomplete, invalid or not private: {0}. Move it aside before retrying, or choose existing certificate files.', target)
+
+    def private_directory(path):
+        info = path.lstat()
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+            raise SetupError(unsafe)
+
+    def material(path):
+        private_directory(path)
+        result = {}
+        for field, name in (('certificateChain', 'server.pem'), ('privateKey', 'server.key'),
+                            ('certificateAuthority', 'ca.pem')):
+            file = path / name
+            fd = os.open(file, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            with os.fdopen(fd, 'r', encoding='utf-8') as stream:
+                info = os.fstat(stream.fileno())
+                if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
+                        or info.st_mode & 0o077 or info.st_size > 1024 * 1024):
+                    raise SetupError(unsafe)
+                result[field] = stream.read()
+        validate_key(result['certificateChain'], result['privateKey'])
+        verify_server_chain(result['certificateChain'], result['certificateAuthority'], domain)
+        return result
+
+    try:
+        parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        private_directory(parent)
+        if target.exists() or target.is_symlink():
+            try:
+                return target, material(target)
+            except (OSError, UnicodeError, SetupError):
+                raise SetupError(unsafe) from None
+        with tempfile.TemporaryDirectory(dir=parent) as temp:
+            workspace = Path(temp)
+            bundle = workspace / 'bundle'
+            bundle.mkdir(mode=0o700)
+            ca_key, csr, ext = (workspace / name for name in ('ca.key', 'server.csr', 'server.ext'))
+            ca, key, leaf = (bundle / name for name in ('ca.pem', 'server.key', 'server.pem'))
+            openssl(['req', '-x509', '-newkey', 'rsa:3072', '-nodes', '-days', '90', '-sha256',
+                     '-subj', '/CN=AutoMQ local test CA',
+                     '-addext', 'basicConstraints=critical,CA:TRUE',
+                     '-addext', 'keyUsage=critical,keyCertSign,cRLSign',
+                     '-keyout', str(ca_key), '-out', str(ca)], '', failure=failure)
+            openssl(['req', '-new', '-newkey', 'rsa:3072', '-nodes',
+                     '-subj', '/CN=AutoMQ local test server',
+                     '-keyout', str(key), '-out', str(csr)], '', failure=failure)
+            ext.write_text('basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature,keyEncipherment\n'
+                           'extendedKeyUsage=serverAuth\nsubjectAltName=DNS:*.' + domain + '\n')
+            openssl(['x509', '-req', '-in', str(csr), '-CA', str(ca), '-CAkey', str(ca_key),
+                     '-CAcreateserial', '-CAserial', str(workspace / 'serial'), '-days', '90', '-sha256',
+                     '-extfile', str(ext), '-out', str(leaf)], '', failure=failure)
+            for file in (ca, key, leaf):
+                file.chmod(0o600)
+            result = material(bundle)
+            # Reserve the final directory without overwriting an existing one.
+            target.mkdir(mode=0o700)
+            bundle.rename(target)
+        return target, result
+    except (OSError, UnicodeError):
+        raise SetupError(failure) from None
 
 
 def preparation(directory, domain):

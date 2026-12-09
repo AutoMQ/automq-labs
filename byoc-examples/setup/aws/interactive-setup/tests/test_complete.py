@@ -1558,6 +1558,78 @@ class FullAWSStories(unittest.TestCase):
                         self.assertIn('安装 EKS Console', (console_directory/'CONSOLE-INSTALL.md').read_text())
 
 class BoundaryTests(unittest.TestCase):
+    def test_local_test_tls_is_recommended_and_needs_no_file_input(self):
+        from certificates import local_test_tls, prepared_private_key_path, validate_key, verify_server_chain
+        from core import export
+        from deployment_files import local_test_ca_link
+        from deployment_layout import create_bundle
+
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp) / 'trial bundle'
+            output = create_bundle(root)
+            domain = 'demo.internal'
+            csr_key = prepared_private_key_path(output, domain)
+            csr_key.parent.mkdir(parents=True)
+            csr_key.write_text('existing separate CSR key fixture')
+            for mode in ('new', 'existing'):
+                for language in ('en', 'zh-CN'):
+                    with self.subTest(mode=mode, language=language), use_language(language):
+                        messages = []
+                        answers = iter([''])
+                        wizard = AWSWizard(output, UI(lambda _: next(answers), messages.append), resume=True)
+                        wizard.state = dict(fixture(), console_mode=mode, dns_mode='private',
+                                            transport=['tls'], auth=['sasl'])
+                        wizard.state['zone']['Name'] = domain
+                        wizard.certificate()
+                        self.assertTrue(wizard.state['local_test_tls'])
+                        self.assertFalse(wizard.node_enabled('private_key'))
+                        self.assertFalse(wizard.node_enabled('client_ca'))
+                        material = wizard.state['tls_material']
+                        validate_key(material['certificateChain'], material['privateKey'])
+                        verify_server_chain(material['certificateChain'], material['certificateAuthority'], domain)
+                        path, reused = local_test_tls(output, domain)
+                        self.assertEqual(material, reused)
+                        self.assertEqual({file.name for file in path.iterdir()}, {'ca.pem', 'server.pem', 'server.key'})
+                        self.assertTrue(all(file.stat().st_mode & 0o777 == 0o600 for file in path.iterdir()))
+                        self.assertIn(str(path / 'ca.pem'), '\n'.join(messages))
+                        self.assertNotIn(material['privateKey'], '\n'.join(messages))
+                        self.assertEqual(csr_key.read_text(), 'existing separate CSR key fixture')
+                        security = request_body(wizard.state)['features']['security']
+                        self.assertTrue(security['tlsHostnameValidationEnabled'])
+                        self.assertEqual(security['certificateAuthority'], material['certificateAuthority'])
+                        export(output, wizard.state)
+                        self.assertEqual((root / 'kafka-test-ca.pem').read_text(), material['certificateAuthority'])
+                        self.assertIn('[kafka-test-ca.pem](kafka-test-ca.pem)', local_test_ca_link(output))
+                        # Switching to the existing-file route restores the normal key and CA prompts.
+                        wizard.ui.read = lambda _: next(existing)
+                        existing = iter(['1', str(path / 'server.pem')])
+                        wizard.certificate()
+                        self.assertFalse(wizard.state.get('local_test_tls'))
+                        self.assertTrue(wizard.node_enabled('private_key'))
+                        self.assertTrue(wizard.node_enabled('client_ca'))
+
+    def test_local_test_tls_refuses_incomplete_bundle_and_preserves_mtls_options(self):
+        from certificates import local_test_tls
+
+        with tempfile.TemporaryDirectory() as temp:
+            output = Path(temp) / 'out'
+            path, _ = local_test_tls(output, 'demo.internal')
+            inode = (path / 'server.key').stat().st_ino
+            (path / 'ca.pem').unlink()
+            with self.assertRaisesRegex(SetupError, 'incomplete'):
+                local_test_tls(output, 'demo.internal')
+            self.assertEqual((path / 'server.key').stat().st_ino, inode)
+            wizard = AWSWizard(output, UI(show=lambda _: None))
+            wizard.state = dict(fixture(), dns_mode='private', transport=['tls'], auth=['mtls'],
+                                local_test_tls=True)
+            wizard.state['zone']['Name'] = 'demo.internal'
+            with patch.object(wizard, 'option', side_effect=Back()) as select:
+                with self.assertRaises(Back):
+                    wizard.certificate()
+            self.assertEqual([row[0] for row in select.call_args.args[1]], ['file', 'command'])
+            self.assertTrue(wizard.node_enabled('private_key'))
+            self.assertTrue(wizard.node_enabled('client_ca'))
+
     def test_certificate_preparation_reuses_csr_and_explains_unsigned_input(self):
         from certificates import certificate_info, openssl_binary, preparation, validate_key, verify_server_chain
 

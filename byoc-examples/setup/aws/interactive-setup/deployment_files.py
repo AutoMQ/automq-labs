@@ -189,6 +189,20 @@ def export_eks_rbac_review(directory):
     return None
 
 
+def local_test_ca_link(directory):
+    from certificates import LOCAL_TEST_CA_FILE
+
+    try:
+        review = json.loads((directory / 'review.json').read_text())
+        path = bundle_root(directory) / LOCAL_TEST_CA_FILE
+        if review.get('localTestCaFile') != LOCAL_TEST_CA_FILE or not path.is_file() or not path.stat().st_size:
+            return None
+    except (OSError, ValueError, AttributeError):
+        return None
+    return f'[{LOCAL_TEST_CA_FILE}]({LOCAL_TEST_CA_FILE}) · ' + tr(
+        'Test Kafka client CA certificate. Trust it only in test clients; do not add it to system-wide trust stores.')
+
+
 def write_deployment_files(directory, *, resume, open_console=None, cleanup=None, signed=None):
     directory = Path(directory).resolve()
     rbac_link = export_eks_rbac_review(directory)
@@ -227,6 +241,9 @@ def write_deployment_files(directory, *, resume, open_console=None, cleanup=None
              tr('If you move the deployment, run the wizard installed on that machine with --deploy-from and the new absolute path to the output directory.'), '']
     if rbac_link:
         lines += [rbac_link, '']
+    test_ca = local_test_ca_link(directory)
+    if test_ca:
+        lines += [test_ca, '']
     if (directory / 'terraform/main.tf.json').is_file():
         guide = directory / 'terraform/README.md'
         lines += ['## ' + tr('Deploy with Terraform'), '',
@@ -274,6 +291,9 @@ def write_bundle_readme(directory, resume, open_console, cleanup, signed, rbac_l
               f'[{tr("IAM administrator handoff")}](state/records/deployment-preparation/README.md)', '']
     if rbac_link:
         lines += [rbac_link, '']
+    test_ca = local_test_ca_link(directory)
+    if test_ca:
+        lines += [test_ca, '']
     checklist = directory / 'manual-verification' / 'README.md'
     try:
         has_checklist = checklist.is_file() and checklist.stat().st_size > 0
