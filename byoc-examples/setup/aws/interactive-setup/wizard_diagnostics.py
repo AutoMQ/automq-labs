@@ -297,7 +297,7 @@ def record_wait_progress(stage, progress):
     from readiness_wait import Progress, State
 
     if stage not in ('console_metadata', 'kafka_endpoints', 'kafka_nlb_address',
-                     'kafka_metadata_job', 'kafka_traffic_job') or not isinstance(progress, Progress):
+                     'kafka_metadata_job', 'kafka_traffic_job', 's3_route_propagation') or not isinstance(progress, Progress):
         return
     if not isinstance(progress.state, State):
         return

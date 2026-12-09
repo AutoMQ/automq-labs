@@ -263,7 +263,7 @@ def workload_preparation_permissions(plan):
 def export_workload_preparation(directory, plan):
     write_private(directory / WORKLOAD_PLAN, workload_preparation_plan(plan))
     write_private(directory / IDENTITY_EXECUTION_POLICY, workload_preparation_permissions(plan))
-    for name in ('deployment_preparation.py', 'deployment_operation.py'):
+    for name in ('deployment_preparation.py', 'deployment_operation.py', 'readiness_wait.py'):
         write_private(directory / name, (Path(__file__).parent / name).read_text())
     return script(directory, IDENTITY_PREPARATION, ['exec python3 deployment_preparation.py --kafka-identity'])
 

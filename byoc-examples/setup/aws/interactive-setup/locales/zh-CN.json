@@ -1,4 +1,6 @@
 {
+  "The S3 route status could not be confirmed within the waiting period.": "未能在等待时限内确认 S3 路由状态。",
+  "Recheck the selected VPC and subnet routes before continuing.": "继续前，请重新核对已选 VPC 和子网路由。",
   "Kafka traffic verification did not finish within {0} seconds in namespace {1}.": "命名空间 {1} 内的 Kafka 消息收发验证未在 {0} 秒内完成。",
   "Check access to EKS and the reviewed Service, then resume from the original deployment folder.": "请核对 EKS 访问以及本次部署的 Service，再从原部署目录继续。",
   "The Kafka load balancer address is unknown because the last Service read timed out.": "最后一次读取 Service 超时，尚无法确认 Kafka 负载均衡器是否已分配地址。",

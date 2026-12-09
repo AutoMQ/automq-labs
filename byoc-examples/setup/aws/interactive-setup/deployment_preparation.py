@@ -12,10 +12,10 @@ import shutil
 import subprocess
 import sys
 import tempfile
-import time
 from urllib.parse import unquote, urlsplit
 
 from deployment_operation import DeploymentBusy, LOCK_NAME, operation_lock
+from readiness_wait import Observation, Policy, State, stderr_progress, wait
 
 ADMIN_POLICY = 'arn:aws:eks::aws:cluster-access-policy/AmazonEKSClusterAdminPolicy'
 PLAN_FILE = 'preparation-plan.json'
@@ -452,11 +452,14 @@ def instance_profile_ready(call, role):
     if read_profile(found):
         return
     call('iam', 'add-role-to-instance-profile', *args, '--role-name', role['name'])
-    for attempt in range(6):
-        if attempt:
-            time.sleep(2)
-        if read_profile(call('iam', 'get-instance-profile', *args)):
-            return
+    def probe(budget):
+        ready = read_profile(call('iam', 'get-instance-profile', *args, timeout=budget.timeout()))
+        return Observation(State.READY if ready else State.PENDING)
+
+    result = wait(probe, Policy(90, 2, 15),
+                  on_progress=lambda progress: stderr_progress('IAM instance profile', progress))
+    if result.state is State.READY:
+        return
     raise PreparationError(f'IAM has not yet reported role {role["name"]} in instance profile {target}. '
                            'Retry preparation from the same directory to check the binding again.')
 
@@ -658,7 +661,7 @@ def prepare_eks_environment(plan, *, require_bindings=False):
     return env
 
 
-def reviewed_pod_associations(plan, *, require_present=False):
+def reviewed_pod_associations(plan, *, require_present=False, budget=None):
     """Read existing EKS associations for the reviewed service accounts before binding them."""
     region, account = plan['region'], plan['account']
     associations = []
@@ -690,7 +693,8 @@ def reviewed_pod_associations(plan, *, require_present=False):
         scope = {'clusterName': name, 'namespace': namespace, 'serviceAccount': service_account}
         common = ('--cluster-name', name, *AWS_CHECK_TIMEOUTS)
         listed = aws(region, 'eks', 'list-pod-identity-associations', *common, '--namespace', namespace,
-                     '--service-account', service_account, timeout=CHECK_PROCESS_TIMEOUT)
+                     '--service-account', service_account, timeout=(min(CHECK_PROCESS_TIMEOUT, budget.timeout())
+                                                                   if budget else CHECK_PROCESS_TIMEOUT))
         matches = listed.get('associations') if isinstance(listed, dict) else None
         message = (f'EKS did not return a verifiable Pod Identity association for {name} · {namespace}/{service_account}. '
                    'Retry deployment preparation to read the current association.')
@@ -708,7 +712,8 @@ def reviewed_pod_associations(plan, *, require_present=False):
         if not isinstance(association_id, str) or not re.fullmatch(r'[a-zA-Z0-9_-]+', association_id):
             raise PreparationError(message, category='aws_error')
         detail = aws(region, 'eks', 'describe-pod-identity-association', *common,
-                     '--association-id', association_id, timeout=CHECK_PROCESS_TIMEOUT)
+                     '--association-id', association_id, timeout=(min(CHECK_PROCESS_TIMEOUT, budget.timeout())
+                                                                   if budget else CHECK_PROCESS_TIMEOUT))
         association = detail.get('association') if isinstance(detail, dict) else None
         identity = {**scope, 'associationId': association_id}
         if not isinstance(association, dict) or any(association.get(k) != v for k, v in identity.items()):
@@ -1079,8 +1084,8 @@ def prepare_workload_identity(plan, directory):
     scope = ('--cluster-name', binding['cluster']['name'], '--namespace', namespace, '--service-account', service_account)
     pod = binding['method'] == 'pod'
 
-    def association():
-        current = reviewed_pod_associations(plan)
+    def association(budget=None):
+        current = reviewed_pod_associations(plan, budget=budget)
         if not current:
             return None
         expected, actual = current[0]
@@ -1130,10 +1135,16 @@ def prepare_workload_identity(plan, directory):
                        '--tags', json.dumps({'automq-deployment': plan['deployment']}))['association']
         association_id = created['associationId']
         save(role_id, association_id)
-        deadline = time.monotonic() + 30
-        while (bound := association()) is None and time.monotonic() < deadline:
-            time.sleep(2)
-        if bound is None or bound['associationId'] != association_id:
+        def probe(budget):
+            observed = association(budget)
+            if observed is None:
+                return Observation(State.PENDING)
+            # Same existing ID-matching requirement. A conflicting ID is terminal.
+            return Observation(State.READY if observed['associationId'] == association_id else State.FAILED)
+
+        result = wait(probe, Policy(90, 2, CHECK_PROCESS_TIMEOUT),
+                      on_progress=lambda progress: stderr_progress('EKS Pod Identity association', progress))
+        if result.state is not State.READY:
             raise PreparationError(f'The association for {namespace}/{service_account} is not yet visible. '
                                    'Check the association in Amazon EKS and retry preparation from the same folder.')
     save(role_id, association_id)

@@ -42,7 +42,7 @@ class ReportingAWS:
         self.client, self.show = client, show
         self.region = client.region
 
-    def read(self, service, action, *args):
+    def read(self, service, action, *args, timeout=None):
         # Never display arguments, response bodies or credentials in status lines.
         verb = tr('Searching') if action.startswith(('list-', 'describe-')) else tr('Checking')
         label = tr('{0}: {1} / {2}', verb, service, action)
@@ -51,7 +51,8 @@ class ReportingAWS:
         operation_name = action if action in AWS.ALLOWED.get(service, ()) else None
         with operation(self.show, label, stage='aws.read',
                        service=service if operation_name else None, action=operation_name):
-            return self.client.read(service, action, *args)
+            kwargs = {} if timeout is None else {'timeout': timeout}
+            return self.client.read(service, action, *args, **kwargs)
 
     def create_hosted_zone(self, state):
         with operation(self.show, tr('Creating the Route 53 private hosted zone'), stage='route53.create_private_zone'):

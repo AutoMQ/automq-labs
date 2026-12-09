@@ -6,6 +6,7 @@ arbitrary exceptions, retry mutations, or start background work.
 from dataclasses import dataclass
 from enum import Enum
 import math
+import sys
 import time
 from typing import Any, Optional
 
@@ -73,6 +74,13 @@ class Budget:
         if remaining <= 0:
             raise DeadlineReached()
         return min(self.limit, remaining)
+
+
+def stderr_progress(label, progress):
+    """Safe concise progress for standalone helpers whose stdout is a receipt."""
+    if progress.attempts == 1 or progress.state not in (State.PENDING, State.RETRYABLE):
+        print(f'{label}: {progress.state.value}; checks={progress.attempts}; '
+              f'elapsed={progress.elapsed:.1f}s; remaining={progress.remaining:.1f}s', file=sys.stderr)
 
 
 def wait(probe, policy, *, clock=None, sleep=None, cancelled=None, on_progress=None, deadline=None):

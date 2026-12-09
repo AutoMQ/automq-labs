@@ -234,10 +234,10 @@ class AWS:
     def __init__(self, region, runner=subprocess.run):
         self.region, self.runner = region, runner
 
-    def read(self, service, operation, *args):
+    def read(self, service, operation, *args, timeout=120):
         if operation not in self.ALLOWED.get(service, set()):
             raise SetupError(tr('Use a read-only operation for AWS resource discovery.'))
-        return self._run(service, operation, *args, error_type=AWSReadError)
+        return self._run(service, operation, *args, error_type=AWSReadError, timeout=timeout)
 
     def create_hosted_zone(self, state):
         return self._run('route53', 'create-hosted-zone', *private_zone_create_args(self.region, state),
@@ -247,12 +247,12 @@ class AWS:
         self._run('route53', 'change-tags-for-resource', '--resource-type', 'hostedzone',
                   '--resource-id', zone_id, '--add-tags', *private_zone_tags(name), error_type=AWSWriteError)
 
-    def _run(self, service, operation, *args, error_type):
+    def _run(self, service, operation, *args, error_type, timeout=120):
         # AWS CLI aggregates all service pages by default. UI paging is separate.
         cmd = ['aws', service, operation, '--region', self.region, '--output', 'json',
                '--no-cli-pager', '--cli-connect-timeout', '10', '--cli-read-timeout', '30', *args]
         try:
-            result = self.runner(cmd, capture_output=True, text=True, timeout=120,
+            result = self.runner(cmd, capture_output=True, text=True, timeout=timeout,
                                  env={**os.environ, 'AWS_PAGER': '', 'AWS_CLI_AUTO_PROMPT': 'off'})
         except OSError:
             raise SetupError(tr('{0}:{1} could not start. Run aws --version to check that the AWS CLI is on PATH, then retry.', service, operation)) from None
@@ -921,6 +921,7 @@ def export_preparation(directory, state, *, reviewed_policies=None, policy_prefi
                   (Path(__file__).parent / 'deployment_preparation.py').read_text())
     write_private(bundle / 'deployment_operation.py',
                   (Path(__file__).parent / 'deployment_operation.py').read_text())
+    write_private(bundle / 'readiness_wait.py', (Path(__file__).parent / 'readiness_wait.py').read_text())
     command = script(bundle, 'prepare-deployment.sh', [
         '# Review README.md and the role policy files before running this command.',
         '# The runner verifies the policy files and checks the AWS account first.',

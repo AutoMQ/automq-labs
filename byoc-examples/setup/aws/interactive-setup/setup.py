@@ -37,7 +37,9 @@ from deployment_layout import bundle_root, section_directory
 from manual_verification import VerificationCommand
 from option_details import option_guide
 from progress import ReportingAWS, operation
+from readiness_wait import Observation, Policy, State, wait
 import wizard_diagnostics as diagnostics
+from wizard_diagnostics import record_wait_progress
 
 
 PASTE_START = '\x1b[200~'
@@ -1784,16 +1786,16 @@ class Wizard:
         diagnostics = section_directory(self.directory, 'diagnostics')
         policy_file = diagnostics / 's3-endpoint-policy-review.json'
         target = self.ui.preparation_target
-        settling_checks = 0
+        settling = False
         local_failed = False
-        while True:
+
+        def observe(aws):
             result = None
-            command = None
             assessment = {'blockers': [], 'unverified': []}
             try:
-                result = inspect_endpoints(self.aws, vpc, subnet_ids, self.state)
+                result = inspect_endpoints(aws, vpc, subnet_ids, self.state)
                 if self.state.get('deploy_type') in ('IAAS', 'K8S'):
-                    assessment = inspect_required_network(self.aws, self.state, result)
+                    assessment = inspect_required_network(aws, self.state, result)
             except SetupError as error:
                 assessment['blockers'].append({
                     'message': error.summary if isinstance(error, AWSReadError) else str(error),
@@ -1801,13 +1803,54 @@ class Wizard:
                     'commands': [error.command] if isinstance(error, AWSReadError) and error.command else [],
                     'details': error.details[:1],
                 })
-            if settling_checks and result is not None and (
-                    result['s3MissingRouteTables'] or any(issue.get('pendingS3Route') for issue in assessment['blockers'])):
-                settling_checks -= 1
+                return result, assessment, False
+            return result, assessment, True
+
+        class BoundedReads:
+            # Only exposes the same read interface and scope as the existing checks.
+            def __init__(self, aws, budget):
+                self.aws, self.budget, self.region = aws, budget, aws.region
+
+            def read(self, service, action, *args):
+                return self.aws.read(service, action, *args, timeout=self.budget.timeout())
+
+        def probe(budget):
+            result, assessment, complete = observe(BoundedReads(self.aws, budget))
+            value = (result, assessment)
+            if not complete or result is None:
+                return Observation(State.UNKNOWN, value)
+            pending = result['s3MissingRouteTables'] or any(
+                issue.get('pendingS3Route') for issue in assessment['blockers'])
+            # An explicit unrelated blocker or an endpoint in a terminal or
+            # unknown state must not turn into a longer wait for a mutation.
+            if any(not issue.get('pendingS3Route') for issue in assessment['blockers']):
+                return Observation(State.FAILED, value)
+            if any(row.get('state') not in ('pending', 'pendingAcceptance') for row in result['s3Unready']):
+                return Observation(State.UNKNOWN, value)
+            return Observation(State.PENDING if pending else State.READY, value)
+
+        while True:
+            command = None
+            if settling:
                 with operation(self.ui.show, tr('Waiting for AWS to update S3 routing'), stage='network.s3_route_update'):
-                    time.sleep(2)
-                continue
-            settling_checks = 0
+                    outcome = wait(probe, Policy(90, 2, 15),
+                                   on_progress=lambda progress: record_wait_progress('s3_route_propagation', progress))
+                if outcome.last is not None and not (
+                        outcome.state is State.TIMED_OUT and outcome.last.state is State.READY):
+                    result, assessment = outcome.last.value
+                else:
+                    result = None
+                    assessment = {'blockers': [], 'unverified': []}
+                    assessment['blockers'].append({
+                        'message': tr('The S3 route status could not be confirmed within the waiting period.'),
+                        'recovery': tr('Recheck the selected VPC and subnet routes before continuing.'),
+                        'commands': [], 'details': [],
+                    })
+                if outcome.state is State.TIMED_OUT:
+                    self.ui.explain(tr('The S3 route status could not be confirmed within the waiting period.'))
+                settling = False
+            else:
+                result, assessment, _ = observe(self.aws)
             if result is None:
                 (diagnostics / 'prepare-s3-endpoint.sh').unlink(missing_ok=True)
                 policy_file.unlink(missing_ok=True)
@@ -1916,7 +1959,7 @@ class Wizard:
                     execution = self.ui.run_preparation_here(command, target)
                     if execution is not None:
                         local_failed = not execution
-                        settling_checks = 4 if execution else 0
+                        settling = bool(execution)
                         break
                     continue
                 if action == 'manual' and local_repair:

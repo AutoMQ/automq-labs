@@ -48,19 +48,22 @@ import subprocess
 import sys
 import time
 
+READINESS_WAIT_SOURCE
+
 region, account, vpc, name, cidr, public, tag_spec, *port_values = sys.argv[1:]
 ports = set(map(int, port_values))
 
 
-def aws(service, action, *args):
+def aws(service, action, *args, timeout=None):
+    kwargs = {'timeout': timeout} if timeout is not None else {}
     result = subprocess.run(['aws', service, action, '--region', region, '--no-cli-pager',
-                             '--output', 'json', *args], capture_output=True, text=True, check=True)
+                             '--output', 'json', *args], capture_output=True, text=True, check=True, **kwargs)
     return json.loads(result.stdout or '{}')
 
 
-def lookup():
+def lookup(timeout=None):
     matches = aws('ec2', 'describe-security-groups', '--filters', f'Name=vpc-id,Values={vpc}',
-                  f'Name=group-name,Values={name}')['SecurityGroups']
+                  f'Name=group-name,Values={name}', timeout=timeout)['SecurityGroups']
     if len(matches) > 1:
         raise ValueError('More than one security group matched the deployment plan.')
     return matches[0] if matches else None
@@ -100,13 +103,14 @@ try:
         except subprocess.CalledProcessError as error:
             if 'InvalidGroup.Duplicate' not in error.stderr:
                 raise
-        for _ in range(5):
-            group = lookup()
-            if group:
-                break
-            time.sleep(1)
-        if not group:
+        def observe_group(budget):
+            current = lookup(budget.timeout())
+            return Observation(State.READY, current) if current else Observation(State.PENDING)
+        result = wait(observe_group, Policy(60, 2, 15),
+                      on_progress=lambda value: stderr_progress('Console security group visibility', value))
+        if result.state is not State.READY:
             raise ValueError('AWS has not returned the security group yet. Retry from the same folder.')
+        group = result.last.value
     for port in sorted(ports - rules(group)):
         try:
             aws('ec2', 'authorize-security-group-ingress', '--group-id', group['GroupId'],
@@ -114,21 +118,30 @@ try:
         except subprocess.CalledProcessError as error:
             if 'InvalidPermission.Duplicate' not in error.stderr:
                 raise
-    for _ in range(5):
-        current = lookup()
+    def observe_rules(budget):
+        current = lookup(budget.timeout())
         if current and rules(current) == ports and current['GroupId'] == group['GroupId']:
-            print(current['GroupId'])
-            break
-        time.sleep(1)
-    else:
+            return Observation(State.READY, current['GroupId'])
+        return Observation(State.PENDING)
+
+    result = wait(observe_rules, Policy(60, 2, 15),
+                  on_progress=lambda value: stderr_progress('Console security group rule propagation', value))
+    if result.state is not State.READY:
         raise ValueError('AWS has not confirmed the planned inbound rules yet. Retry from the same folder.')
+    print(result.last.value)
+except subprocess.TimeoutExpired:
+    sys.exit('Could not prepare the Console security group. The read-only status check timed out. Retry from the same folder after checking AWS access.')
 except subprocess.CalledProcessError as error:
     sys.exit('Could not prepare the Console security group. ' + error.stderr.strip())
 except (OSError, ValueError, TypeError, KeyError) as error:
     sys.exit('Could not prepare the Console security group. ' + str(error))
 PY
 '''
-    write_private(directory / PREPARE_CONSOLE_GROUP, script.replace('ARGUMENTS', arguments))
+    # The generated helper remains self-contained for handoff. Reuse the exact
+    # pure polling implementation, without adding a runtime SDK dependency.
+    wait_source = Path(__file__).with_name('readiness_wait.py').read_text()
+    write_private(directory / PREPARE_CONSOLE_GROUP,
+                  script.replace('READINESS_WAIT_SOURCE', wait_source).replace('ARGUMENTS', arguments))
 
 
 def write_ssh_key_preparation(directory, region, account, name):
@@ -234,7 +247,7 @@ sudo systemctl reload nginx
 
 
 def generate_console(directory, state):
-    from templates.console_efs import PLAN, SCRIPT, SQLITE_JOURNAL
+    from templates.console_efs import PLAN, SCRIPT, SQLITE_JOURNAL, standalone_source
 
     directory = Path(directory)
     config = state['console_config']
@@ -269,7 +282,7 @@ def generate_console(directory, state):
     if efs:
         devices.pop()
         write_private(directory / PLAN, efs)
-        write_private(directory / SCRIPT, (TEMPLATES / 'console_efs.py').read_text())
+        write_private(directory / SCRIPT, standalone_source())
     else:
         for filename in (PLAN, SCRIPT):
             (directory / filename).unlink(missing_ok=True)

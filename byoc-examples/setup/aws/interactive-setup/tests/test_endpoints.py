@@ -19,7 +19,7 @@ class FakeAWS:
             {'RouteTableId': 'rtb-main', 'Associations': [{'Main': True}]},
             {'RouteTableId': 'rtb-explicit', 'Associations': [{'SubnetId': 'subnet-a'}]}]
 
-    def read(self, service, operation, *args):
+    def read(self, service, operation, *args, timeout=None):
         assert service == 'ec2'
         if operation == 'describe-subnets':
             assert args == ('--subnet-ids', 'subnet-b')
