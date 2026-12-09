@@ -11,7 +11,7 @@ import time
 from contextlib import contextmanager
 from pathlib import Path
 from textwrap import dedent
-from typing import NamedTuple
+from typing import NamedTuple, Optional
 from urllib.parse import unquote
 from i18n import tr
 from core import SetupError, aws_command, tags, write_private
@@ -1147,10 +1147,10 @@ def karpenter_cpu_limit(pool):
 
 class KarpenterCPUStatus(NamedTuple):
     limit: float
-    used: float | None
+    used: Optional[float]
     matching: dict[str, int]
-    additional_nodes: int | None
-    required_cpu: float | None
+    additional_nodes: Optional[int]
+    required_cpu: Optional[float]
 
 
 def karpenter_cpu_status(pool, nodes, zones, instance_type, instance_cpu, count):

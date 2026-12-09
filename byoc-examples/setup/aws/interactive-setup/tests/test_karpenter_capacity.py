@@ -2,11 +2,12 @@
 from pathlib import Path
 import tempfile
 import unittest
+from typing import Optional, get_type_hints
 from unittest.mock import Mock, patch
 
 from core import SetupError
 from deployment_preparation import PreparationError
-from eks import karpenter_cpu_status, check_karpenter_cpu_capacity
+from eks import KarpenterCPUStatus, karpenter_cpu_status, check_karpenter_cpu_capacity
 from flows import AWSWizard
 from setup import UI
 from software_deployment import SoftwareExecution, deploy_software, export_software, read_plan
@@ -38,6 +39,14 @@ def inventory(limit='12', used='12'):
 
 
 class KarpenterCapacityTests(unittest.TestCase):
+    def test_cpu_status_nullable_type_annotations_are_runtime_compatible(self):
+        hints = get_type_hints(KarpenterCPUStatus)
+        self.assertEqual(hints['used'], Optional[float])
+        self.assertEqual(hints['additional_nodes'], Optional[int])
+        self.assertEqual(hints['required_cpu'], Optional[float])
+        self.assertEqual(KarpenterCPUStatus(4.0, None, {}, None, None),
+                         (4.0, None, {}, None, None))
+
     def test_existing_allocations_in_other_zones_consume_global_pool_limit(self):
         pool, nodes = inventory()
         status = karpenter_cpu_status(pool, nodes, [ZONES[2]], TYPE, 4, 3)
