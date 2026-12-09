@@ -117,7 +117,7 @@ After verifying Kafka connectivity, the wizard prints an uninstall command at th
 python3 setup.py --cleanup-from /path/to/existing-output
 ```
 
-The wizard finds the Kafka creation receipt and connects to the saved Console. It opens a temporary port forward for an EKS Console that the wizard installed and accessed through a local tunnel. Review the targets, then type the Kafka cluster ID to confirm. The wizard waits for Kafka deletion, uninstalls the dedicated Console, and removes the deployment-owned resources listed in the preview.
+The wizard finds the Kafka creation receipt and connects to the saved Console. It opens a temporary port forward for an EKS Console that the wizard installed and accessed through a local tunnel. Review the targets, then type the Kafka cluster ID to confirm. The wizard waits for Kafka deletion, uninstalls the dedicated Console, and removes the deployment-owned resources listed in the preview. While waiting, the wizard retries temporary failures of the read-only Console status check within the deletion timeout (15 minutes by default). It does not resend the deletion request. If Console cannot confirm deletion, the wizard stops and shows how to check progress with the uninstall preview; it does not continue deleting Console or its resources.
 
 Add `--preview` to see the targets without deleting resources. Use `--cluster-only` to delete Kafka while keeping Console, including a Console that manages other clusters. If the saved Console address has changed, pass `--console-url` with a reachable address for that same Console. After an interruption, rerun the same command to check progress and resume.
 

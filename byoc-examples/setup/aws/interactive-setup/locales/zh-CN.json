@@ -2791,6 +2791,8 @@
   "Remove {0} after the Kafka cluster is absent.": "Kafka 集群删除后，将卸载 {0}。",
   "Console will be retained.": "保留 Console。",
   "Waiting for Console to finish deleting the Kafka cluster.": "正在等待 Console 删除 Kafka 集群。",
+  "Console has not confirmed deletion of Kafka cluster {0} within {1} seconds. Run uninstall preview from the original deployment folder to check its current state before continuing.": "等待 {1} 秒后，Console 仍未确认 Kafka 集群 {0} 已删除。请使用原部署目录运行卸载预览，核对当前状态后再继续。",
+  "Cleanup received no response from Console. Verify that this machine can reach this deployment's Console URL, then run the read-only preview again.": "未收到 Console 的响应。确认本机能连接此次部署的 Console 地址，然后重新运行只读卸载预览。",
   "Preview only. Rerun without --preview to uninstall.": "预览完成。确认范围后，去掉 --preview 重新运行即可卸载。",
   "Uninstalling {0}.": "正在卸载 {0}。",
   "Cleanup complete.": "卸载完成。",
