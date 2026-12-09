@@ -988,6 +988,7 @@
   "Keep the complete output folder and share only the files needed for the handoff. It may contain deployment credentials.": "请保留完整输出目录。目录可能含部署凭据，交接时只分享所需文件。",
   "Deployment paused. Check the saved state before continuing.": "部署已暂停。继续前请检查保存的状态。",
   "Deployment file guide was not found: {0}": "未找到部署文件指南：{0}",
+  "Deployment file guide is not a regular file: {0}": "部署文件指南不是普通文件：{0}",
   "Deployment file guide is empty: {0}": "部署文件指南为空：{0}",
   "Could not check the deployment file guide: {0}": "无法检查部署文件指南：{0}",
   "Manual deployment handoff": "手动部署交接",
