@@ -1335,9 +1335,9 @@ echo "$*" >> ssh-calls''')
                     wait_exit = 255 if failure == 'waiter' else 0
                     self.tool('aws', f'''case "$2" in
   get-caller-identity) echo 123456789012;;
-  wait) [[ "$3" == instance-running && " $* " == *" --instance-ids {launch['InstanceId']} "* ]]
+  wait) [[ "$*" == "ec2 wait --region us-east-1 --no-cli-pager instance-running --instance-ids {launch['InstanceId']}" ]] || exit 98
         echo wait >> install-events; exit {wait_exit};;
-  describe-instances) [[ " $* " == *" --instance-ids {launch['InstanceId']} "* ]]
+  describe-instances) [[ " $* " == *" --instance-ids {launch['InstanceId']} "* ]] || exit 98
         echo describe >> install-events; echo '{json.dumps(launch)}';;
   *) echo unexpected-aws >> install-events; exit 98;;
 esac''')
@@ -1348,10 +1348,11 @@ esac''')
                                'ready': '', 'delayed': ''}[failure]
                     address = launch['PublicIp' if public else 'PrivateIp']
                     check_options = '[[ " $* " == *" -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile=.console-known-hosts "* ]]' if public else '[[ "$*" != *StrictHostKeyChecking* ]]'
+                    check_options += ' || exit 98'
                     pending = (f'if [[ $(grep -c "^probe$" install-events) == 1 ]]; then echo "ssh: connect to host {address} port 22: Connection refused" >&2; exit 255; fi'
                                if failure == 'delayed' else ':')
                     ready = failure in ('ready', 'delayed')
-                    self.tool('ssh', f'''[[ " $* " == *" ec2-user@{address} "* && " $* " == *" -o ConnectTimeout=10 "* ]]
+                    self.tool('ssh', f'''[[ " $* " == *" ec2-user@{address} "* && " $* " == *" -o ConnectTimeout=10 "* ]] || exit 98
 {check_options}
 case "${{@: -1}}" in
   true) echo probe >> install-events
