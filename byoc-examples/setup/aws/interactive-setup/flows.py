@@ -2,6 +2,7 @@
 import ipaddress
 import json
 import math
+import os
 import re
 import shlex
 import unicodedata
@@ -333,8 +334,8 @@ class AWSWizard(SoftwareFlow, Wizard):
         record_named_choice(choice)
         return choice
 
-    def file(self, title):
-        return self.ui.file(title)
+    def file(self, title, current=None):
+        return self.ui.file(title, current)
 
     def secret(self, title):
         value = self.ui.secret(title)
@@ -1120,7 +1121,7 @@ class AWSWizard(SoftwareFlow, Wizard):
         self.state['zone'] = {'Id': result['hostedZoneId']}
 
     def certificate(self):
-        from certificates import certificate_info, preparation
+        from certificates import certificate_info, preparation, prepared_private_key_path
         domain = self.state['zone']['Name'].rstrip('.')
         self.ui.explain(tr('Use a PEM chain with the server certificate first and intermediate certificates after it. The server certificate needs DNS SAN *.{0}.', domain))
         self.ui.explain(tr('Get the issued server certificate chain from the certificate authority or the team that issues certificates for your Kafka domain.'))
@@ -1138,12 +1139,32 @@ class AWSWizard(SoftwareFlow, Wizard):
         certificate_info(pem, domain)
         self.state['tls_material'] = {'certificateChain': pem}
         self.state['certificate_path'] = str(path)
+        if choice == 'command':
+            self.state['prepared_private_key_path'] = str(prepared_private_key_path(self.directory, domain))
+        else:
+            self.state.pop('prepared_private_key_path', None)
 
     def private_key(self):
         from certificates import validate_key
-        self.ui.explain(tr('Enter the path to the matching unencrypted PEM private key. The file must be readable by the user running this guide.'))
-        self.ui.explain(tr('Use the key created with the certificate signing request. If you ran the guide’s certificate script, look for server.key in the output directory.'))
-        _, pem = self.file(tr('Private key file path'))
+        default = None
+        prepared = self.state.get('prepared_private_key_path')
+        if prepared:
+            try:
+                path = Path(prepared)
+                available = path.is_file() and not path.is_symlink() and os.access(path, os.R_OK)
+            except OSError:
+                available = False
+            if available:
+                self.ui.explain(tr('The wizard found the private key created for your certificate signing request. '
+                                   'Press Enter to use it, or enter another path.'))
+                default = prepared
+            else:
+                self.ui.explain(tr('The prepared private key is not available on this machine: {0}. '
+                                   'Enter the path to the matching private key.', prepared))
+        else:
+            self.ui.explain(tr('Enter the path to the matching unencrypted PEM private key. The file must be readable by the user running this guide.'))
+            self.ui.explain(tr('Use the key created with the certificate signing request. If you ran the guide’s certificate script, look for server.key in the output directory.'))
+        _, pem = self.file(tr('Private key file path'), current=default)
         validate_key(self.state['tls_material']['certificateChain'], pem)
         self.state['tls_material']['privateKey'] = pem
 

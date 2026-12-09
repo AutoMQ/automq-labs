@@ -1593,6 +1593,54 @@ class BoundaryTests(unittest.TestCase):
             validate_key(leaf.read_text(), key.read_text())
             verify_server_chain(leaf.read_text(), ca.read_text(), domain)
 
+            # The CSR path is already known after local preparation. Do not
+            # require the operator to type it again; Enter accepts the default.
+            for mode in ('new', 'existing'):
+                with self.subTest(mode=mode):
+                    messages = []
+                    answers = iter(['2', 'r', str(leaf), ''])
+                    wizard = AWSWizard(output, UI(lambda _: next(answers), messages.append), resume=True)
+                    wizard.state = dict(fixture(), console_mode=mode)
+                    wizard.state['zone']['Name'] = domain
+                    wizard.certificate()
+                    wizard.private_key()
+                    self.assertEqual(wizard.state['tls_material']['privateKey'], key.read_text())
+                    self.assertIn(str(key.resolve()), '\n'.join(messages))
+                    self.assertNotIn(key.read_text(), '\n'.join(messages))
+
+            # The known path cannot bypass key matching, and remains editable.
+            messages = []
+            answers = iter(['2', 'r', str(leaf), str(ca_key)])
+            wizard = AWSWizard(output, UI(lambda _: next(answers), messages.append), resume=True)
+            wizard.state = fixture()
+            wizard.state['zone']['Name'] = domain
+            wizard.certificate()
+            with self.assertRaisesRegex(SetupError, 'does not match'):
+                wizard.private_key()
+
+            # If the key is moved after issuing the certificate, manual entry
+            # is still required and works without a stale generated default.
+            moved = key.with_name('moved.key')
+            key.rename(moved)
+            messages.clear()
+            wizard.ui.read = lambda _: str(moved)
+            wizard.private_key()
+            self.assertEqual(wizard.state['tls_material']['privateKey'], moved.read_text())
+            self.assertNotIn('Current/default:', '\n'.join(messages))
+
+            # Selecting an existing chain after the CSR route must not offer a
+            # stale generated path, even if the old file becomes available again.
+            moved.rename(key)
+            messages.clear()
+            answers = iter(['1', str(leaf), str(key)])
+            wizard.ui.read = lambda _: next(answers)
+            wizard.certificate()
+            self.assertNotIn('prepared_private_key_path', wizard.state)
+            messages.clear()
+            wizard.private_key()
+            self.assertNotIn('Current/default:', '\n'.join(messages))
+            self.assertEqual(wizard.state['tls_material']['privateKey'], key.read_text())
+
     def test_real_pem_validation_and_wrong_key(self):
         from certificates import certificate_info,validate_key
         with tempfile.TemporaryDirectory() as temp:

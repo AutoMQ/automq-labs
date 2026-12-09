@@ -265,6 +265,23 @@ except SetupError as error:
         self.assertIn('Use an interactive terminal to enter a password or token securely.', completed.stdout)
         self.assertNotIn('pipe-fixture-42', completed.stdout + completed.stderr)
 
+    def test_file_prompt_accepts_known_default_in_plain_and_huh_forms(self):
+        from unittest.mock import Mock
+        from flows import AWSWizard
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'fixture cert.pem'
+            path.write_text('fixture')
+            for forms in (None, Mock()):
+                with self.subTest(forms=forms is not None):
+                    if forms is not None:
+                        forms.input.return_value = ''
+                    ui = UI(read=lambda _: '', show=lambda _: None, forms=forms)
+                    wizard = AWSWizard(Path(directory) / ('huh' if forms else 'plain'), ui)
+                    self.assertEqual(wizard.file('Certificate path', current=str(path)), (path, 'fixture'))
+                    if forms is not None:
+                        forms.input.assert_called_once_with('Certificate path', placeholder=str(path), initial='')
+
     def test_file_prompt_accepts_terminal_quoted_and_escaped_paths(self):
         from flows import AWSWizard
 

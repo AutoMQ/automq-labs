@@ -118,6 +118,11 @@ def verify_server_chain(chain, trust, domain):
             domain.rstrip('.')))
 
 
+def prepared_private_key_path(directory, domain):
+    directory = Path(directory).resolve()
+    return directory.with_name(directory.name + '-tls') / domain.rstrip('.') / 'server.key'
+
+
 def preparation(directory, domain):
     domain = domain.rstrip('.')
     if not supports_wildcard_zone(domain):

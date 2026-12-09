@@ -3697,6 +3697,8 @@
   "Find the AMP workspace ARN and endpoint": "查找 AMP 工作区的 ARN 和端点",
   "Get the issued server certificate chain from the certificate authority or the team that issues certificates for your Kafka domain.": "向负责 Kafka 域名证书的团队或证书颁发机构获取已签发的服务端证书链。",
   "Use the key created with the certificate signing request. If you ran the guide’s certificate script, look for server.key in the output directory.": "使用生成证书签名请求时创建的私钥。如果运行过向导生成的证书脚本，在输出目录查找 server.key。",
+  "The wizard found the private key created for your certificate signing request. Press Enter to use it, or enter another path.": "向导已找到为本次证书签名请求生成的私钥。按 Enter 使用该文件，或输入其他路径。",
+  "The prepared private key is not available on this machine: {0}. Enter the path to the matching private key.": "本机无法读取已准备的私钥文件：{0}。请输入与证书匹配的私钥文件路径。",
   "Get the root and any intermediate CA certificates from the team that manages your certificate authority.": "向管理证书颁发机构的团队索取根 CA 和所需的中间 CA 证书。",
   "In Amazon VPC → Subnets, switch to {0}, filter by VPC ID {1}, and open the subnet you plan to use.": "在 Amazon VPC → 子网中切换到 {0}，按 VPC ID {1} 筛选，再打开计划使用的子网。",
   "Copy the IDs of the subnets you plan to use and separate them with commas.": "复制计划使用的子网 ID，多个 ID 用逗号分隔。",

@@ -155,7 +155,7 @@ Show preparation command opens a dedicated view with the complete command and it
 
 Each numbered Step covers one decision. Subnet and instance type, and Console access source, security group, SSH key and password have separate Steps. Back returns to the previous applicable Step and clears later decisions. Resource preparation, refresh and required policy confirmation stay within their resource Step.
 
-With private DNS and TLS, use a Route 53 private hosted zone such as `kafka.example.internal`. The CSR preparation script saves the request and private key in a domain-specific directory beside the output folder. Run it as the same user as the guide. Send the CSR to your CA and continue with the issued PEM certificate chain and matching private key. Back preserves certificate material you prepared.
+With private DNS and TLS, use a Route 53 private hosted zone such as `kafka.example.internal`. The CSR preparation script saves the request and private key in a domain-specific directory beside the output folder. Run it as the same user as the guide. Send the CSR to your CA and enter the path to the issued PEM certificate chain. If the generated private key is still readable on this machine, press Enter to use its prefilled path; otherwise enter the path to the matching private key. The wizard checks that the key matches the certificate. Back preserves certificate material you prepared.
 
 The guide queries AWS to select resources. Public DNS selection calls Home after confirmation. A new Console bundle includes persistent storage installation and CMP API credentials. When reusing Console, fill in the private `cmp-credentials.json` before signing.
 
