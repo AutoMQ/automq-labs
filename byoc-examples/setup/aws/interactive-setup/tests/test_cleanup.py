@@ -11,7 +11,7 @@ from unittest.mock import Mock, patch
 import urllib.error
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from cleanup import (CMP, CleanupError, EC2Console, EKSConsole, cleanup, is_reviewed_public_http_console,
+from cleanup import (CMP, CMPRequestError, CleanupError, EC2Console, EKSConsole, cleanup, is_reviewed_public_http_console,
                      require_no_other_clusters, run_cleanup)
 from cleanup_owned_resources import OwnedResources
 from final_deployment import deployment_lock
@@ -42,7 +42,7 @@ class FakeDeployment:
         self.delete_error = None
         self.owner_tags = tags('console')
 
-    def request(self, method, path, missing_ok=False):
+    def request(self, method, path, missing_ok=False, timeout=30):
         self.events.append((method, path))
         if path == '/api/v1/system/metadata':
             return {'provider': 'aws', 'environmentId': ENVIRONMENT, 'scope': ACCOUNT, 'region': 'us-east-1',
@@ -584,6 +584,83 @@ class CleanupTests(unittest.TestCase):
         self.deployment.events.clear()
         self.run_cleanup()
         self.assertTrue(all(call[0] not in ('GET', 'DELETE') for call in self.deployment.events))
+
+    def test_transient_delete_status_reads_retry_without_resubmitting_delete(self):
+        self.args.apply = True
+        self.args.timeout = 60
+        path = '/api/v1/instances/' + CLUSTER
+        original = self.deployment.request
+        responses = iter([CMPRequestError('temporary no response', retryable=True),
+                          {'name': NAME, 'instanceId': CLUSTER, 'state': 'Deleting'}, None])
+
+        def request(method, target, **kwargs):
+            if method == 'GET' and target == path and ('DELETE', path) in self.deployment.events:
+                self.deployment.events.append((method, target))
+                result = next(responses)
+                if isinstance(result, Exception):
+                    raise result
+                return result
+            return original(method, target, **kwargs)
+
+        with patch.object(self.deployment, 'request', side_effect=request), patch('cleanup.time.sleep') as sleep:
+            output = self.run_cleanup()
+        self.assertIn('Retrying the read-only check', output)
+        self.assertIn('Cleanup complete', output)
+        events = self.deployment.events
+        self.assertEqual(events.count(('DELETE', path)), 1)
+        self.assertEqual(sleep.call_count, 2)
+        delete_at = events.index(('DELETE', path))
+        terminate_at = events.index(('ec2', 'terminate-instances'))
+        self.assertEqual(events[delete_at + 1:terminate_at].count(('GET', path)), 3)
+        self.assertTrue(self.checkpoint.is_file())
+
+    def test_unreachable_delete_status_stops_at_deadline_and_keeps_console(self):
+        self.args.apply = True
+        self.args.timeout = 12
+        path = '/api/v1/instances/' + CLUSTER
+        original = self.deployment.request
+        timeouts = []
+        clock = [100.0]
+
+        def request(method, target, **kwargs):
+            if method == 'GET' and target == path and ('DELETE', path) in self.deployment.events:
+                self.deployment.events.append((method, target))
+                timeouts.append(kwargs.get('timeout'))
+                raise CMPRequestError('temporary no response', retryable=True)
+            return original(method, target, **kwargs)
+
+        def sleep(seconds):
+            clock[0] += seconds
+
+        with patch.object(self.deployment, 'request', side_effect=request), \
+                patch('cleanup.time.monotonic', side_effect=lambda: clock[0]), \
+                patch('cleanup.time.sleep', side_effect=sleep), \
+                self.assertRaisesRegex(CleanupError, 'has not confirmed.*12 seconds'):
+            self.run_cleanup()
+        self.assertEqual(timeouts, [12, 7, 2])
+        self.assertEqual(clock[0], 112.0)
+        self.assertEqual(self.deployment.events.count(('DELETE', path)), 1)
+        self.assertFalse(self.checkpoint.exists())
+        self.assertNotIn(('ec2', 'terminate-instances'), self.deployment.events)
+
+    def test_nonretryable_delete_status_error_stops_without_repeating_delete(self):
+        self.args.apply = True
+        path = '/api/v1/instances/' + CLUSTER
+        original = self.deployment.request
+
+        def request(method, target, **kwargs):
+            if method == 'GET' and target == path and ('DELETE', path) in self.deployment.events:
+                self.deployment.events.append((method, target))
+                raise CMPRequestError('permission denied', retryable=False)
+            return original(method, target, **kwargs)
+
+        with patch.object(self.deployment, 'request', side_effect=request), \
+                patch('cleanup.time.sleep') as sleep, self.assertRaisesRegex(CleanupError, 'permission denied'):
+            self.run_cleanup()
+        sleep.assert_not_called()
+        self.assertEqual(self.deployment.events.count(('DELETE', path)), 1)
+        self.assertFalse(self.checkpoint.exists())
+        self.assertNotIn(('ec2', 'terminate-instances'), self.deployment.events)
 
     def test_ec2_resume_accepts_terminated_instance_without_ownership_fields(self):
         self.args.apply = True

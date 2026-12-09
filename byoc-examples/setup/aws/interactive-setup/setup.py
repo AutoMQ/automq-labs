@@ -557,8 +557,8 @@ class UI:
             self.remember_input('text', text, value)
         return value
 
-    def file(self, title):
-        value = self.prompt(title)
+    def file(self, title, current=None):
+        value = self.prompt(title, current)
         try:
             path = Path(value).expanduser()
             try:

@@ -183,7 +183,7 @@ def uninstall_deployment(ui, directory, *, preview=False, cluster_only=False, co
     except (CleanupError, OSError, SubprocessError, ValueError, KeyError, TypeError) as error:
         if isinstance(error, CleanupError):
             reason, _, detail = str(error).partition('\nTechnical details: ')
-            show_failure(tr('Could not finish this uninstall step'), SetupError(reason, details=(detail,) if detail else ()))
+            show_failure(tr('Could not finish this uninstall step'), SetupError(tr(reason), details=(detail,) if detail else ()))
             return 1
         elif isinstance(error, TimeoutExpired):
             command = shlex.join(error.cmd) if isinstance(error.cmd, (list, tuple)) else str(error.cmd)

@@ -3,6 +3,7 @@ from pathlib import Path
 import shlex
 
 from core import aws_command, write_private
+from endpoints import public_dns_egress_requirement
 from home import HOME_ORIGIN
 from i18n import tr
 
@@ -75,6 +76,13 @@ def _workload_checks(lines, state, region, vpc_id):
     console_commands.append(_https_check(HOME_ORIGIN))
     _commands(lines, console_commands)
     lines.extend([tr('If HTTPS times out, check the workload egress rules, endpoint TCP 443 ingress, network ACLs and the effective route table.'), ''])
+    if state.get('dns_mode') == 'public':
+        lines.extend(['### ' + tr('Public DNS internet access from Kafka'), '',
+                      public_dns_egress_requirement(),
+                      tr('Run the following HTTPS check from a test instance or Pod in each selected Kafka subnet. '
+                         'An HTTP response verifies reachability of this endpoint only; confirm the other required '
+                         'public services with your network administrator.')])
+        _commands(lines, [_https_check(HOME_ORIGIN)])
     if state.get('console_mode') == 'new' and state.get('home', {}).get('image', '').startswith('automq.azurecr.io/automq/'):
         lines.extend(['### ' + tr('From the Console image pull network'), '',
                       tr('Run this HTTPS check from the EKS nodes or Console instance that pulls the image. An HTTP response such as 401 confirms HTTPS reachability. Verify image pull credentials separately.')])

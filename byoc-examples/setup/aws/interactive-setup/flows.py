@@ -2,6 +2,7 @@
 import ipaddress
 import json
 import math
+import os
 import re
 import shlex
 import unicodedata
@@ -333,8 +334,8 @@ class AWSWizard(SoftwareFlow, Wizard):
         record_named_choice(choice)
         return choice
 
-    def file(self, title):
-        return self.ui.file(title)
+    def file(self, title, current=None):
+        return self.ui.file(title, current)
 
     def secret(self, title):
         value = self.ui.secret(title)
@@ -1009,8 +1010,11 @@ class AWSWizard(SoftwareFlow, Wizard):
         for row in self.state['listeners']: self.ui.show(tr('{0}: TCP {1}', row["protocol"], row["port"]))
 
     def dns_mode(self):
+        from endpoints import public_dns_egress_requirement
+
         self.ui.explain(tr('Private DNS uses a Route 53 private hosted zone you manage. Clients resolve Kafka names from a VPC associated with that zone or through private DNS forwarding.'))
         self.ui.explain(tr('Public DNS uses a domain managed by AutoMQ Cloud. Clients can resolve Kafka names through public DNS.'))
+        self.ui.explain(public_dns_egress_requirement())
         self.ui.explain(tr('In either mode, client connections depend on network routes and security rules.'))
         tls = 'tls' in self.state.get('transport', [])
         if tls:
@@ -1120,7 +1124,7 @@ class AWSWizard(SoftwareFlow, Wizard):
         self.state['zone'] = {'Id': result['hostedZoneId']}
 
     def certificate(self):
-        from certificates import certificate_info, preparation
+        from certificates import certificate_info, preparation, prepared_private_key_path
         domain = self.state['zone']['Name'].rstrip('.')
         self.ui.explain(tr('Use a PEM chain with the server certificate first and intermediate certificates after it. The server certificate needs DNS SAN *.{0}.', domain))
         self.ui.explain(tr('Get the issued server certificate chain from the certificate authority or the team that issues certificates for your Kafka domain.'))
@@ -1138,12 +1142,32 @@ class AWSWizard(SoftwareFlow, Wizard):
         certificate_info(pem, domain)
         self.state['tls_material'] = {'certificateChain': pem}
         self.state['certificate_path'] = str(path)
+        if choice == 'command':
+            self.state['prepared_private_key_path'] = str(prepared_private_key_path(self.directory, domain))
+        else:
+            self.state.pop('prepared_private_key_path', None)
 
     def private_key(self):
         from certificates import validate_key
-        self.ui.explain(tr('Enter the path to the matching unencrypted PEM private key. The file must be readable by the user running this guide.'))
-        self.ui.explain(tr('Use the key created with the certificate signing request. If you ran the guide’s certificate script, look for server.key in the output directory.'))
-        _, pem = self.file(tr('Private key file path'))
+        default = None
+        prepared = self.state.get('prepared_private_key_path')
+        if prepared:
+            try:
+                path = Path(prepared)
+                available = path.is_file() and not path.is_symlink() and os.access(path, os.R_OK)
+            except OSError:
+                available = False
+            if available:
+                self.ui.explain(tr('The wizard found the private key created for your certificate signing request. '
+                                   'Press Enter to use it, or enter another path.'))
+                default = prepared
+            else:
+                self.ui.explain(tr('The prepared private key is not available on this machine: {0}. '
+                                   'Enter the path to the matching private key.', prepared))
+        else:
+            self.ui.explain(tr('Enter the path to the matching unencrypted PEM private key. The file must be readable by the user running this guide.'))
+            self.ui.explain(tr('Use the key created with the certificate signing request. If you ran the guide’s certificate script, look for server.key in the output directory.'))
+        _, pem = self.file(tr('Private key file path'), current=default)
         validate_key(self.state['tls_material']['certificateChain'], pem)
         self.state['tls_material']['privateKey'] = pem
 
@@ -2062,6 +2086,7 @@ class AWSWizard(SoftwareFlow, Wizard):
                       lambda: self.manual_service_access(subnet_ids))
 
     def manual_service_access(self, subnet_ids):
+        from endpoints import public_dns_egress_requirement
         from manual_verification import network_runtime_checks
 
         region = self.state['home']['region']
@@ -2071,10 +2096,15 @@ class AWSWizard(SoftwareFlow, Wizard):
             tr('In Amazon VPC, open Route tables and Endpoints for {0}. Check S3 and EC2 access from these workload subnets: {1}.',
                vpc, ', '.join(subnet_ids)),
         ]
+        if self.state.get('dns_mode') == 'public':
+            checks.append(public_dns_egress_requirement())
         eks = self.state.get('deploy_type') == 'K8S'
         routes = tr('Find each subnet under Associations[].SubnetId. If it has no explicit association, use the table with Associations[].Main set to true. Under Routes, look for an active DestinationPrefixListId route whose GatewayId matches the S3 endpoint ID.')
         if eks:
             routes += ' ' + tr('Each workload table also needs an active 0.0.0.0/0 route with a NatGatewayId.')
+        elif self.state.get('dns_mode') == 'public':
+            routes += ' ' + tr('For Public DNS, check the active IPv4 default route for every Kafka workload subnet '
+                               'and confirm that its target provides outbound internet access.')
         if self.state.get('console_web_access', {}).get('mode') in PUBLIC_EC2_MODES:
             routes += ' ' + tr('For Console subnet {0}, check for an active 0.0.0.0/0 route to an Internet Gateway (igw-…).',
                                self.state['console_subnet']['SubnetId'])

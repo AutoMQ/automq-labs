@@ -34,6 +34,7 @@ class ResourceInventory:
         self.roles = [] if new else ['existing-broker', 'existing-console']
         self.endpoint_routes = ['rtb-main'] if new else ['rtb-main', 'rtb-c']
         self.public_subnet = None
+        self.outbound_route = False
         self.applied = []
 
     @staticmethod
@@ -61,7 +62,11 @@ class ResourceInventory:
         if operation not in AWS.ALLOWED[service]:
             raise AssertionError(f'Wizard attempted {service} {operation}')
         def s3_routes(table_id):
-            return [{'DestinationPrefixListId': 'pl-s3', 'GatewayId': 'vpce-existing', 'State': 'active'}] if table_id in self.endpoint_routes else []
+            routes = [{'DestinationPrefixListId': 'pl-s3', 'GatewayId': 'vpce-existing', 'State': 'active'}] if table_id in self.endpoint_routes else []
+            if self.outbound_route:
+                routes.append({'DestinationCidrBlock': '0.0.0.0/0',
+                               'NatGatewayId': 'nat-test', 'State': 'active'})
+            return routes
 
         if operation == 'describe-security-groups' and '--group-ids' in args:
             return {'SecurityGroups': [self.group('endpoint', [443])]}
@@ -251,6 +256,10 @@ class EC2ResourceStories(unittest.TestCase):
 
     def run_scenario(self, new=False, managed=False, public_console=False):
         inventory = ResourceInventory(new)
+        # The successful Public DNS journey must represent a standard outbound
+        # route in each Kafka subnet; isolated subnets are covered by the new
+        # network-preflight rejection tests.
+        inventory.outbound_route = managed
         if public_console:
             inventory.public_subnet = 'subnet-b'
             inventory.endpoint_routes.append('rtb-public')
@@ -333,6 +342,9 @@ class EC2ResourceStories(unittest.TestCase):
                 ])
                 self.assertNotIn('securityGroups', spec['fileSystemForFsWal'])
                 home_dns.assert_called_once()
+                report = (output / 'network-preflight.md').read_text()
+                self.assertIn('Public DNS internet access from Kafka', report)
+                self.assertIn('does not prove outbound internet access', report)
             else:
                 self.assertEqual(spec['dnsZone'], inventory.zone)
                 self.assertEqual(spec['dataBuckets'], [{'bucketName': inventory.bucket}])
