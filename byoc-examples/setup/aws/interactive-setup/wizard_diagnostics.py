@@ -66,6 +66,7 @@ DEPLOYMENT_CHECK_CODES = {
     'karpenter-cpu-capacity', 'helm-readiness-timeout',
     'console-install-unknown', 'console-install-unconfirmed', 'console-ec2-startup',
     'console-ec2-launch-record', 'console-ssh-refused', 'console-ssh-network',
+    'console-ssh-readiness-timeout', 'console-ssh-readiness-unknown', 'console-ssh-readiness-cancelled',
     'console-ssh-initialization', 'console-ssh-copy', 'console-remote-install',
     'console-ssh-host-key', 'console-ssh-authentication', 'console-ssh-key-registration',
     'console-ssh-key-mismatch', 'console-security-group', 'console-efs-preparation',

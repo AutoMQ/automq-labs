@@ -1011,6 +1011,8 @@ def install_console(ui, directory, review, *, start_local=False):
             key = ui.prompt(tr('SSH private key file (press Enter to use your SSH agent or SSH configuration)'))
             if key:
                 args.append(str(Path(key).expanduser().resolve()))
+        if not helm and 'AUTOMQ_SSH_READINESS' in (directory / installer).read_text():
+            ui.explain(tr('After EC2 starts, the installer waits up to 3 minutes for SSH before installing Console. Press Ctrl+C to stop waiting.'))
         try:
             with operation(ui.show, tr('Installing AutoMQ Console'), stage='deploy.console_install'):
                 run(args, timeout=None, env=local_eks_route(target) if helm else None)
@@ -1063,7 +1065,7 @@ def install_console(ui, directory, review, *, start_local=False):
                 code = 'console-tool-missing'
                 reason = tr('An installation tool is missing.')
                 recovery = tr('Install the tools listed in the Console installation guide, or choose the handoff option and give the archive to an operator who has those tools.')
-            elif 'permission denied (publickey' in report:
+            elif 'permission denied (publickey' in report or 'console ssh readiness failed: ssh authentication rejected' in report:
                 code = 'console-ssh-authentication'
                 reason = tr('The EC2 instance rejected the SSH login.')
                 recovery = (tr('Retry from the original installation folder. Confirm the instance was launched with the planned key pair and that SSH for ec2-user is enabled.') if generated_key

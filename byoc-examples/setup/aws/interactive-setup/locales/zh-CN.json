@@ -1,4 +1,11 @@
 {
+  "SSH readiness checking was cancelled. Console installation did not start in this attempt.": "已取消 SSH 就绪检查。本次尚未开始安装 Console。",
+  "Keep the original deployment folder and continue when you are ready.": "请保留原部署目录，准备好后继续。",
+  "SSH on the recorded Console instance did not become reachable within 3 minutes. Console installation did not start in this attempt.": "3 分钟内未能连接到此次部署的 Console 实例的 SSH 服务。本次尚未开始安装 Console。",
+  "Check the recorded instance and the network route from this machine. After SSH is reachable, continue from the original deployment folder.": "请核对已记录的实例及本机到实例的网络连接。SSH 可以连接后，从原部署目录继续。",
+  "The SSH readiness check stopped with an unknown error. Console installation did not start in this attempt.": "SSH 就绪检查因未知错误停止。本次尚未开始安装 Console。",
+  "Verify SSH access to the recorded instance using the original connection configuration before continuing from the same folder.": "请使用原连接配置核对已记录实例的 SSH 访问，确认后从原部署目录继续。",
+  "After EC2 starts, the installer waits up to 3 minutes for SSH before installing Console. Press Ctrl+C to stop waiting.": "EC2 启动后，安装程序最多等待 3 分钟，确认 SSH 就绪后才安装 Console。按 Ctrl+C 可停止等待。",
   "The S3 route status could not be confirmed within the waiting period.": "未能在等待时限内确认 S3 路由状态。",
   "Recheck the selected VPC and subnet routes before continuing.": "继续前，请重新核对已选 VPC 和子网路由。",
   "Kafka traffic verification did not finish within {0} seconds in namespace {1}.": "命名空间 {1} 内的 Kafka 消息收发验证未在 {0} 秒内完成。",

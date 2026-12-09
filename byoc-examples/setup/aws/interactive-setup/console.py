@@ -432,6 +432,11 @@ target=$(python3 -c 'import ipaddress,json; print(ipaddress.IPv4Address(json.loa
 volume=$(python3 -c 'import json; print(json.load(open("console-launch.json"))["DataVolumeId"])' 2>/dev/null) || volume=
 [[ "$volume" =~ ^vol-[a-f0-9]+$ ]] || { echo "The launch receipt has no valid EBS data volume ID. Check the /dev/sdf attachment of the recorded EC2 instance before retrying." >&2; exit 1; }
 target="ec2-user@$target"
+# Wait only on this exact existing SSH configuration. No installer command is retried.
+python3 - "$target" "${ssh_args[@]}" <<'AUTOMQ_SSH_READINESS'
+SSH_READINESS_SOURCE
+raise SystemExit(main(sys.argv[1], sys.argv[2:]))
+AUTOMQ_SSH_READINESS
 remote_dir=$(ssh "${ssh_args[@]}" "$target" 'umask 077; mktemp -d automq-install.XXXXXXXX') || {
   status=$?
   echo "The SSH step could not prepare a private installation directory on $target. Verify TCP 22 and the ec2-user key from this machine, then retry from the same deployment directory." >&2
@@ -488,6 +493,11 @@ ACCESS_RESULT
     elif http:
         result = shlex.join(['printf', 'http://%s:8080/auth/login\\n']) + ' "${target#ec2-user@}"'
     commands = commands.replace('ACCESS_RESULT', result)
+    # Self-contained for operator handoff, using the same bounded wait implementation.
+    source = Path(__file__).with_name('ssh_readiness.py').read_text()
+    wait_source = Path(__file__).with_name('readiness_wait.py').read_text()
+    source = source.replace('from readiness_wait import Observation, Policy, State, wait', wait_source, 1)
+    commands = commands.replace('SSH_READINESS_SOURCE', source)
     write_private(path, commands.replace('WAIT_COMMAND', wait).replace('DESCRIBE_COMMAND', describe))
     return path
 

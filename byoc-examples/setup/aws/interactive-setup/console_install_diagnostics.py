@@ -41,6 +41,19 @@ def diagnose_stage(report, *, helm, public):
                              tr('Restore the reviewed chart and values from this deployment folder before retrying.'))
         return None
 
+    if 'console ssh readiness cancelled' in report:
+        return Diagnosis('console-ssh-readiness-cancelled',
+                         tr('SSH readiness checking was cancelled. Console installation did not start in this attempt.'),
+                         tr('Keep the original deployment folder and continue when you are ready.'))
+    if 'console ssh readiness deadline elapsed' in report:
+        return Diagnosis('console-ssh-readiness-timeout',
+                         tr('SSH on the recorded Console instance did not become reachable within 3 minutes. Console installation did not start in this attempt.'),
+                         tr('Check the recorded instance and the network route from this machine. After SSH is reachable, continue from the original deployment folder.'))
+    if 'console ssh readiness could not be confirmed' in report:
+        return Diagnosis('console-ssh-readiness-unknown',
+                         tr('The SSH readiness check stopped with an unknown error. Console installation did not start in this attempt.'),
+                         tr('Verify SSH access to the recorded instance using the original connection configuration before continuing from the same folder.'))
+
     if 'ec2 has not confirmed that the' in report and 'instance is running' in report:
         return Diagnosis('console-ec2-startup',
                          tr('EC2 did not confirm that the recorded Console instance is running.'),
