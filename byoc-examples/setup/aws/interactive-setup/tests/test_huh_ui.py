@@ -174,6 +174,46 @@ with use_language('zh-CN'), TemporaryDirectory() as temp:
         expect('VERIFICATION=configuration-checked')
         self.assertEqual(process.wait(timeout=5), 0)
 
+    def test_invalid_saved_planning_choice_requires_huh_selection(self):
+        code = '''
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import sys
+
+from flows import AWSWizard
+from huh_ui import HuhForms
+from i18n import use_language
+from setup import UI
+
+with TemporaryDirectory() as directory, use_language(sys.argv[1]):
+    wizard = AWSWizard(Path(directory) / 'out', UI(forms=HuhForms.for_terminal('huh')))
+    wizard.state['_choices'] = {'fixture.display': 'removed'}
+    value = wizard.option('Display preference', [('compact', 'Compact'), ('detailed', 'Detailed')],
+                          option_id='fixture.display')
+    print('CHOICE=' + value, flush=True)
+    print('SAVED=' + wizard.state['_choices']['fixture.display'], flush=True)
+'''
+        for language, notice in (
+                ('en', 'Your saved selection is no longer available.'),
+                ('zh-CN', '此前保存的选项已不可用。')):
+            with self.subTest(language=language):
+                process, expect, send, output = self.terminal(
+                    ['-c', code, language], columns=100, no_color=True)
+                expect(notice)
+                expect('Display preference')
+                expect('Compact')
+                expect('Detailed')
+                self.assertIsNone(process.poll())
+                self.assertNotIn(b'CHOICE=', output)
+                self.assertNotIn(b'SAVED=', output)
+
+                send(b'\x1b[B')
+                expect('> Detailed')
+                send(b'\r')
+                expect('CHOICE=detailed')
+                expect('SAVED=detailed')
+                self.assertEqual(process.wait(timeout=5), 0)
+
     def test_option_details_show_current_options_and_preserve_selection(self):
         code = '''
 from huh_ui import HuhForms
