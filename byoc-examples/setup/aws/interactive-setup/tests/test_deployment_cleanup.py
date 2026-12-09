@@ -9,6 +9,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
+from cleanup import CMPRequestError
 from cleanup_eks_access import RECORD
 from deployment_preparation import PreparationError, receipt_for
 from eks_endpoint_access import EndpointAccessProposal
@@ -231,6 +232,40 @@ class DeploymentCleanupTests(unittest.TestCase):
         self.assertIn(self.context, '\n'.join(self.messages))
         self.assertFalse(any(event[0] in ('DELETE', 'helm') for event in self.events))
         self.assertEqual(self.events[-1], ('tunnel', 'stop'))
+
+    def test_delete_status_retry_is_localized_and_not_a_second_delete(self):
+        path = '/api/v1/instances/' + self.cluster_id
+        original = self.cmp_request
+        failed = False
+
+        def request(method, target, **kwargs):
+            nonlocal failed
+            if method == 'GET' and target == path and not self.kafka_running and not failed:
+                failed = True
+                self.events.append((method, target))
+                raise CMPRequestError('temporary no response', retryable=True)
+            return original(method, target, **kwargs)
+
+        with patch.object(self, 'cmp_request', side_effect=request), patch('cleanup.time.sleep'):
+            code, _ = self.invoke('--lang', 'zh-CN', answers=(self.cluster_id,))
+        self.assertEqual(code, 0)
+        self.assertTrue(failed)
+        self.assertIn('本次 Console 状态查询未完成，正在重新执行只读查询。', '\n'.join(self.messages))
+        self.assertEqual(self.events.count(('DELETE', path)), 1)
+
+    def test_no_console_response_preview_message_is_localized(self):
+        error = CMPRequestError(
+            "Cleanup received no response from Console. Verify that this machine can reach this "
+            "deployment's Console URL, then run the read-only preview again.\n"
+            "Technical details: CMP GET /api/v1/system/metadata did not complete.",
+            retryable=True)
+        with patch.object(self, 'cmp_request', side_effect=error):
+            code, _ = self.invoke('--preview', '--lang', 'zh-CN')
+        self.assertEqual(code, 1)
+        output = '\n'.join(self.messages)
+        self.assertIn('未收到 Console 的响应。确认本机能连接此次部署的 Console 地址，然后重新运行只读卸载预览。', output)
+        self.assertNotIn('Cleanup received no response from Console', output)
+        self.assertFalse(any(event[0] == 'DELETE' for event in self.events))
 
     def test_correct_confirmation_deletes_kafka_before_helm_and_can_resume(self):
         code, origin = self.invoke(answers=(self.cluster_id,))

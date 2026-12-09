@@ -524,11 +524,26 @@ def cleanup(args, *, connect=None, emit=print, confirm=None, translate=str.forma
                     cmp.request('DELETE', path, missing_ok=True)
                 deadline = time.monotonic() + args.timeout
                 emit(translate('Waiting for Console to finish deleting the Kafka cluster.'))
-                while cmp.request('GET', path, missing_ok=True) is not None:
-                    require(time.monotonic() < deadline,
-                            f'Console has not finished deleting Kafka cluster {instance_id}. Use the original '
-                            'cleanup preview to check progress before resuming.')
-                    time.sleep(5)
+                while True:
+                    remaining = deadline - time.monotonic()
+                    require(remaining > 0, translate(
+                        'Console has not confirmed deletion of Kafka cluster {0} within {1} seconds. '
+                        'Run uninstall preview from the original deployment folder to check its current state before continuing.',
+                        instance_id, args.timeout))
+                    try:
+                        current = cmp.request('GET', path, missing_ok=True, timeout=min(30, remaining))
+                    except CMPRequestError as error:
+                        if not error.retryable:
+                            raise
+                        # A temporary read failure is not proof that the
+                        # cluster is gone. Retry only the status query.
+                        emit(translate('The Console status check did not complete. Retrying the read-only check.'))
+                    else:
+                        if current is None:
+                            break
+                    remaining = deadline - time.monotonic()
+                    if remaining > 0:
+                        time.sleep(min(5, remaining))
                 emit(translate('Console confirmed that Kafka cluster {0} ({1}) is gone.', review['name'], instance_id))
             if console:
                 require(require_no_other_clusters(cmp, instance_id), 'CMP still lists the cluster. Run cleanup again after it disappears.')
