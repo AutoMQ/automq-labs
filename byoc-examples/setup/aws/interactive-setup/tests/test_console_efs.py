@@ -204,7 +204,7 @@ class ConsoleStorageTests(unittest.TestCase):
         filesystem, access_point = {}, {}
         count = {'mounts': 0}
 
-        def aws(service, operation, *args, acceptable=()):
+        def aws(service, operation, *args, acceptable=(), timeout=None):
             if operation == 'describe-security-groups':
                 return {'SecurityGroups': groups}
             if operation in ('create-security-group', 'authorize-security-group-ingress'):

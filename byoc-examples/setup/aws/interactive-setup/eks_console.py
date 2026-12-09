@@ -11,7 +11,7 @@ from core import TEMPLATES, SetupError, aws_command, write_private, tags
 from resources import script
 from eks import kubectl, kubeconfig_name, update_kubeconfig
 from i18n import tr
-from templates.console_efs import PLAN, PV, SCRIPT, SQLITE_JOURNAL
+from templates.console_efs import PLAN, PV, SCRIPT, SQLITE_JOURNAL, standalone_source
 
 
 def efs_volume_name(namespace, deployment):
@@ -175,7 +175,7 @@ def generate_eks_console(directory,state):
     if efs:
         (directory/'console-storageclass.json').unlink(missing_ok=True)
         write_private(directory/PLAN, efs)
-        write_private(directory/SCRIPT, (TEMPLATES/'console_efs.py').read_text())
+        write_private(directory/SCRIPT, standalone_source())
     else:
         for filename in (PLAN, SCRIPT):
             (directory / filename).unlink(missing_ok=True)

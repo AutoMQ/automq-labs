@@ -22,6 +22,7 @@ from cluster_readiness import WAIT_SECONDS, follow_cluster, kafka_cli_check, sav
 from cmp_sign import METADATA_PATH, console_origin, console_requirements, creation_instance_id, generate_bundle, service_credentials
 from console import (CONSOLE_HTTPS_FILES, CONSOLE_SSH_KEY, PREPARE_CONSOLE_GROUP, PREPARE_SSH_KEY, PUBLIC_EC2_MODES,
                      ec2_install_entry, public_console_tunnel)
+from console_install_diagnostics import diagnose_stage
 from core import Back, RetryNode, SetupError, aws_command, received_script_command, write_private
 from deployment_operation import child_options
 from eks_console import eks_install_entry, submission_port_forward
@@ -34,8 +35,9 @@ from deployment_preparation import (DNS_CHECK_PREFIX, DNS_CHECK_REASONS, DNS_CHE
 from handoff import show_deployment_handoff
 from i18n import current_language, tr
 from progress import operation
+from readiness_wait import Observation, Policy, State, wait
 from step_info import EKS_ENDPOINT
-from wizard_diagnostics import fail_operation, mark_completed, mark_prepared, pause
+from wizard_diagnostics import fail_operation, mark_completed, mark_prepared, pause, record_wait_progress
 from templates.console_efs import ACCESS_POINT, FILE_SYSTEM, PLAN as CONSOLE_EFS_PLAN, PV as CONSOLE_EFS_PV, RECEIPT as CONSOLE_EFS_RECEIPT, SCRIPT as CONSOLE_EFS_SCRIPT
 
 
@@ -1009,6 +1011,8 @@ def install_console(ui, directory, review, *, start_local=False):
             key = ui.prompt(tr('SSH private key file (press Enter to use your SSH agent or SSH configuration)'))
             if key:
                 args.append(str(Path(key).expanduser().resolve()))
+        if not helm and 'AUTOMQ_SSH_READINESS' in (directory / installer).read_text():
+            ui.explain(tr('After EC2 starts, the installer waits up to 3 minutes for SSH before installing Console. Press Ctrl+C to stop waiting.'))
         try:
             with operation(ui.show, tr('Installing AutoMQ Console'), stage='deploy.console_install'):
                 run(args, timeout=None, env=local_eks_route(target) if helm else None)
@@ -1016,6 +1020,7 @@ def install_console(ui, directory, review, *, start_local=False):
                 marker = 'console-eks.uid' if helm else 'console-installed.json'
                 ui.show_error(tr('Console installation could not be verified'),
                               SetupError(tr('The installer exited without the completion record {0}.', directory / marker),
+                                         diagnostic_code='console-install-unconfirmed',
                                          recovery=(tr('Check the installation on the target and recover its completion record in this folder before continuing to Kafka setup.'),)),
                               expand=False)
                 fail_operation()
@@ -1025,51 +1030,77 @@ def install_console(ui, directory, review, *, start_local=False):
         except PreparationError as exc:
             # Installers may pass Kubernetes Secrets or environment files. Avoid echoing manifests.
             report = str(exc).lower()
+            code = 'console-install-unknown'
+            stage = diagnose_stage(report, helm=helm, public=public)
             if efs and 'console efs:' in report:
+                code = 'console-efs-preparation'
                 reason = tr('Console EFS preparation failed.')
                 recovery = tr('Check the EFS plan, AWS permissions and mount targets in the selected zones. Then retry from the original deployment folder.')
             elif generated_group and 'could not prepare the console security group' in report:
+                code = 'console-security-group'
                 reason = tr('The installer could not confirm the planned Console security group or its inbound rules.')
                 recovery = tr('Use the installation AWS identity to check the planned group. If AWS denied the operation, ask the administrator for ec2:DescribeSecurityGroups, ec2:CreateSecurityGroup, ec2:CreateTags and ec2:AuthorizeSecurityGroupIngress. If the group has other rules or ownership tags, review those differences before retrying.')
             elif generated_key and any(detail in report for detail in (
                     'could not read the console ec2 key pair', 'could not import the console ssh public key')):
+                code = 'console-ssh-key-registration'
                 reason = tr('The installer could not find or register the Console SSH public key in AWS.')
                 recovery = tr('Check that the AWS CLI is signed in to the reviewed account and can use ec2:DescribeKeyPairs and ec2:ImportKeyPair in this Region. Then retry from the same installation folder.')
             elif generated_key and ('console ssh private key' in report or 'different public key' in report):
+                code = 'console-ssh-key-mismatch'
                 reason = tr('The installer could not match the local SSH private key to this deployment.')
                 recovery = tr('Retry on the original installation machine with {0} in the same folder. If you moved the folder, restore the original private key there before retrying.', CONSOLE_SSH_KEY)
-            elif public and any(detail in report for detail in ('connection timed out', 'no valid public ipv4 address', 'no route to host')):
-                reason = tr('The installer could not reach the Console EC2 instance over its public IPv4 address.')
-                recovery = tr('Verify that the instance has a public IPv4 address and that the installation machine is on the approved source IPv4. Check the subnet route to the Internet Gateway and the inbound SSH rule, then retry from the same folder.')
             elif 'host key verification failed' in report:
+                code = 'console-ssh-host-key'
                 reason = tr('SSH could not verify the EC2 host key.')
                 recovery = tr('Ask your platform team to verify the instance fingerprint and add it to your SSH known_hosts before retrying.')
             elif 'the current aws profile points to another eks cluster' in report:
+                code = 'console-target-mismatch'
                 reason = tr('The active AWS CLI identity or Region does not match the reviewed EKS cluster.')
                 recovery = tr('Use the profile for the target cluster and resume from the original folder.')
             elif 'use the aws profile for the reviewed account' in report:
+                code = 'console-target-mismatch'
                 reason = tr('The active AWS CLI identity is in a different account.')
                 recovery = tr('Use the profile for the reviewed AWS account and resume from the original folder.')
             elif exc.unavailable or 'command not found' in report or 'ssh-keygen is missing' in report:
+                code = 'console-tool-missing'
                 reason = tr('An installation tool is missing.')
                 recovery = tr('Install the tools listed in the Console installation guide, or choose the handoff option and give the archive to an operator who has those tools.')
-            elif 'permission denied (publickey' in report:
+            elif 'permission denied (publickey' in report or 'console ssh readiness failed: ssh authentication rejected' in report:
+                code = 'console-ssh-authentication'
                 reason = tr('The EC2 instance rejected the SSH login.')
                 recovery = (tr('Retry from the original installation folder. Confirm the instance was launched with the planned key pair and that SSH for ec2-user is enabled.') if generated_key
                             else tr('Load the key for ec2-user into your SSH agent or provide its file path when you retry.'))
             elif any(value in report for value in ('forbidden', 'accessdenied', 'permission denied')):
+                code = 'console-install-denied'
                 reason = tr('An installation operation was denied.')
                 recovery = tr('Ask the operator who manages the target to check the deployment permissions in the installation guide, or choose the handoff option.')
             elif 'could not verify the ebs csi driver' in report:
+                code = 'console-eks-storage-driver'
                 reason = tr('The installer could not verify the EBS CSI driver that provisions Console storage.')
                 recovery = tr('Ask the EKS administrator to confirm the EBS CSI driver is installed and readable, then rerun the installer from this deployment folder.')
             elif 'could not verify the automq-console service account' in report:
+                code = 'console-eks-service-account'
                 reason = tr('The installer could not verify the Kubernetes service account that Console uses to access AWS.')
                 recovery = tr('Complete the prepared role binding and verify the automq-console service account in the {0} namespace, then rerun the installer from this deployment folder.', namespace)
+            elif stage:
+                code, reason, recovery = stage
             else:
-                reason = tr('The installation command stopped before the wizard could confirm that Console is running.')
+                reason = tr('The installation command stopped before the wizard could confirm that Console is running. The exact cause is unknown.')
                 recovery = tr('Review the target using the diagnostic commands. Retry the installer from this deployment folder or give the same installation package to an administrator.')
-            ui.show_error(title, SetupError(reason, recovery=(
+            impact = None
+            recorded_id = None
+            launch = directory / 'console-launch.json'
+            if not helm and launch.is_file() and not launch.is_symlink():
+                try:
+                    recorded = read_json(launch)
+                    recorded_id = recorded.get('InstanceId')
+                    if isinstance(recorded_id, str) and re.fullmatch(r'i-[0-9a-f]{8}(?:[0-9a-f]{9})?', recorded_id):
+                        impact = tr('An EC2 instance ID is saved in console-launch.json. This is a launch record, not proof that SSH or Console is ready.')
+                    else:
+                        recorded_id = None
+                except (OSError, ValueError, AttributeError):
+                    pass
+            ui.show_error(title, SetupError(reason, impact=impact, diagnostic_code=code, recovery=(
                 tr('Kafka submission is paused. Keep this deployment folder so the same installer can check resources from this attempt.'),
                 recovery,
             )))
@@ -1090,6 +1121,12 @@ def install_console(ui, directory, review, *, start_local=False):
                     tr('Use InstanceId and PrivateIp to identify the target EC2 instance. This launch receipt records the instance and does not confirm the Console service.'),
                     installed_check,
                 ])
+                if recorded_id:
+                    checks.extend([
+                        aws_command(review['region'], 'ec2', 'describe-instance-status', '--instance-ids',
+                                    recorded_id, '--include-all-instances', '--output', 'table'),
+                        tr('Look for instance state running and healthy system and instance status checks. These checks do not establish that SSH or Console is ready.'),
+                    ])
             else:
                 checks.append('aws sts get-caller-identity --output table')
                 checks.append(tr('The Account field must match AWS account {0}. If it differs, switch to the installation profile, then retry the installer from this folder.', review['account']))
@@ -1302,36 +1339,46 @@ def wait_for_console_metadata(ui, url, credentials, requirements, *, new_console
     from cleanup import CMP, CMPRequestError
 
     client = CMP(url, credentials, direct=direct)
-    deadline = time.monotonic() + CONSOLE_READY_SECONDS
-    with operation(ui.show, tr('Waiting for AutoMQ Console to be ready'), stage='deploy.console_readiness'):
-        while True:
-            remaining = max(1, deadline - time.monotonic())
-            try:
-                metadata = client.request('GET', METADATA_PATH, timeout=min(10, remaining))
-            except CMPRequestError as error:
-                http = re.search(r'\bHTTP (\d{3})\b', str(error))
-                status = int(http[1]) if http else None
-                retry = error.retryable or (new_console and status == 401)
-                if status in (401, 403):
-                    reason = tr('Console did not accept the service account for the read-only check (HTTP {0}).', status)
-                    recovery = tr('Verify that the service account belongs to this Console and can read its metadata, then resume using the saved deployment folder.')
-                else:
-                    reason = (tr('Console returned HTTP {0} during the readiness check.', status) if status else
-                              tr('The read-only Console request did not return usable metadata.'))
-                    recovery = tr('Check whether the Console service has finished starting and is reachable from this machine, then resume using the saved deployment folder.')
+    def probe(budget):
+        try:
+            metadata = client.request('GET', METADATA_PATH, timeout=budget.timeout())
+        except CMPRequestError as error:
+            http = re.search(r'\bHTTP (\d{3})\b', str(error))
+            status = int(http[1]) if http else None
+            retry = error.retryable or (new_console and status == 401)
+            if status in (401, 403):
+                reason = tr('Console did not accept the service account for the read-only check (HTTP {0}).', status)
+                recovery = tr('Verify that the service account belongs to this Console and can read its metadata, then resume using the saved deployment folder.')
             else:
-                different = [key for key, value in requirements.items() if metadata.get(key) not in (None, '', value)]
-                missing = [key for key in requirements if metadata.get(key) in (None, '')]
-                if not different and not missing:
-                    return
-                retry = new_console and not different
-                reason = (tr('Console metadata differs from the reviewed deployment in: {0}.', ', '.join(different))
-                          if different else tr('Console has not reported these deployment fields: {0}.', ', '.join(missing)))
-                recovery = tr('Check the saved Console target and its deployment metadata, then resume using the saved deployment folder.')
-            remaining = deadline - time.monotonic()
-            if not retry or remaining <= 0:
-                raise SetupError(reason, recovery=(recovery,))
-            time.sleep(min(5, remaining))
+                reason = (tr('Console returned HTTP {0} during the readiness check.', status) if status else
+                          tr('The read-only Console request did not return usable metadata.'))
+                recovery = tr('Check whether the Console service has finished starting and is reachable from this machine, then resume using the saved deployment folder.')
+        else:
+            different = [key for key, value in requirements.items() if metadata.get(key) not in (None, '', value)]
+            missing = [key for key in requirements if metadata.get(key) in (None, '')]
+            if not different and not missing:
+                return Observation(State.READY)
+            retry = new_console and not different
+            reason = (tr('Console metadata differs from the reviewed deployment in: {0}.', ', '.join(different))
+                      if different else tr('Console has not reported these deployment fields: {0}.', ', '.join(missing)))
+            recovery = tr('Check the saved Console target and its deployment metadata, then resume using the saved deployment folder.')
+        return Observation(State.PENDING if retry else State.FAILED,
+                           SetupError(reason, recovery=(recovery,)))
+
+    ui.explain(tr('Checking Console metadata for up to {0} seconds. Press Ctrl+C to stop waiting.', CONSOLE_READY_SECONDS))
+    with operation(ui.show, tr('Waiting for AutoMQ Console to be ready'), stage='deploy.console_readiness'):
+        result = wait(probe, Policy(CONSOLE_READY_SECONDS, 5, 10),
+                      on_progress=lambda progress: record_wait_progress('console_metadata', progress))
+        if result.state is State.READY:
+            return
+        if result.last is not None and isinstance(result.last.value, SetupError):
+            error = result.last.value
+            if result.state is State.TIMED_OUT:
+                raise SetupError(tr('Console readiness did not complete within {0} seconds. Last observation: {1}',
+                                     CONSOLE_READY_SECONDS, error.message), recovery=error.recovery)
+            raise error
+        raise SetupError(tr('The read-only Console request did not return usable metadata.'),
+                         recovery=(tr('Check whether the Console service has finished starting and is reachable from this machine, then resume using the saved deployment folder.'),))
 
 
 def subscription_rejected(signed):

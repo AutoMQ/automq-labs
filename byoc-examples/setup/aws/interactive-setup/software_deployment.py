@@ -24,8 +24,9 @@ from eks import (EBS_CSI_DRIVER, SERVICE_ACCOUNT_YAML, chart_affinities, ebs_sto
 from handoff import show_deployment_handoff
 from i18n import tr
 from model import supports_direct_helm_version
-from wizard_diagnostics import mark_completed, mark_prepared, pause, record_event, safe_choices
+from wizard_diagnostics import mark_completed, mark_prepared, pause, record_event, record_wait_progress, safe_choices
 from progress import operation
+from readiness_wait import Observation, Policy, State, wait
 from resources import bucket_command, script
 from templates import console_efs as efs
 
@@ -262,7 +263,7 @@ def workload_preparation_permissions(plan):
 def export_workload_preparation(directory, plan):
     write_private(directory / WORKLOAD_PLAN, workload_preparation_plan(plan))
     write_private(directory / IDENTITY_EXECUTION_POLICY, workload_preparation_permissions(plan))
-    for name in ('deployment_preparation.py', 'deployment_operation.py'):
+    for name in ('deployment_preparation.py', 'deployment_operation.py', 'readiness_wait.py'):
         write_private(directory / name, (Path(__file__).parent / name).read_text())
     return script(directory, IDENTITY_PREPARATION, ['exec python3 deployment_preparation.py --kafka-identity'])
 
@@ -817,9 +818,10 @@ class SoftwareExecution:
         if self.aws.read('sts', 'get-caller-identity').get('Account') != plan['account']:
             raise SetupError(tr('Switch to the AWS account in the reviewed deployment plan.'))
 
-    def get(self, resource, name, *, namespaced=True, optional=False):
+    def get(self, resource, name, *, namespaced=True, optional=False, timeout=None):
+        kwargs = {'timeout': timeout} if timeout is not None else {}
         return get_kubernetes(self.kube, self.env, self.namespace, resource, name,
-                              namespaced=namespaced, optional=optional)
+                              namespaced=namespaced, optional=optional, **kwargs)
 
     def delete_owned_object(self, kind, name, uid, *, timeout):
         from cleanup import kube_delete_request, run_command
@@ -1135,12 +1137,26 @@ class SoftwareExecution:
         if self.plan['access'] == 'nlb':
             manifest = nlb_manifest(self.plan)
             self.create_once(manifest, 'service', create_missing=create_access)
-            deadline = time.monotonic() + 180
-            while time.monotonic() < deadline:
-                service = self.get('service', manifest['metadata']['name'])
+            def probe(budget):
+                try:
+                    service = self.get('service', manifest['metadata']['name'], timeout=budget.timeout())
+                except PreparationError as error:
+                    if not error.timed_out:
+                        raise
+                    return Observation(State.RETRYABLE)
                 if address := load_balancer_bootstrap(service):
-                    return address
-                time.sleep(5)
+                    return Observation(State.READY, address)
+                return Observation(State.PENDING)
+
+            # Provisioning a load balancer can take several minutes. Observe
+            # only the Service already chosen/prepared by the existing flow.
+            result = wait(probe, Policy(600, 5, 30),
+                          on_progress=lambda progress: record_wait_progress('kafka_nlb_address', progress))
+            if result.state is State.READY:
+                return result.last.value
+            if result.last and result.last.state is State.RETRYABLE:
+                raise SetupError(tr('The Kafka load balancer address is unknown because the last Service read timed out.'),
+                                 recovery=(tr('Check access to EKS and the reviewed Service, then resume from the original deployment folder.'),))
             raise SetupError(tr('The internal Kafka NLB has no assigned address yet. Check the Service and resume after AWS provisions it.'))
         service = self.get('service', f'{self.plan["workloadName"]}-controller-headless')
         return f'{service["metadata"]["name"]}.{self.namespace}.svc:{PORT}'
@@ -1461,6 +1477,8 @@ def execute_software_action(ui, directory, plan, choice, labels, show_resume, sh
                 write_private(result, {'instance': plan['instance'], 'verifiedFromEks': False})
             endpoint = None
             try:
+                if plan.get('access') == 'nlb':
+                    ui.explain(tr('Checking the internal Kafka load balancer address for up to 10 minutes. Press Ctrl+C to stop waiting.'))
                 with operation(ui.show, tr('Checking the Kafka access address from EKS'), stage='deploy.kafka_access'):
                     endpoint = execution.bootstrap(create_access=not verify_only)
                 if plan.get('generateTestSecurity'):

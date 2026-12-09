@@ -62,7 +62,18 @@ OPTION_KEYS = {
 }
 VERIFY_CODES = {'bootstrap-dns', 'bootstrap-tcp', 'wal', 'create-topic', 'produce', 'consume', 'access-service-missing',
                 'test-cleanup', 'job-cleanup'}
-DEPLOYMENT_CHECK_CODES = {'karpenter-cpu-capacity', 'helm-readiness-timeout'}
+DEPLOYMENT_CHECK_CODES = {
+    'karpenter-cpu-capacity', 'helm-readiness-timeout',
+    'console-install-unknown', 'console-install-unconfirmed', 'console-ec2-startup',
+    'console-ec2-launch-record', 'console-ssh-refused', 'console-ssh-network',
+    'console-ssh-readiness-timeout', 'console-ssh-readiness-unknown', 'console-ssh-readiness-cancelled',
+    'console-ssh-initialization', 'console-ssh-copy', 'console-remote-install',
+    'console-ssh-host-key', 'console-ssh-authentication', 'console-ssh-key-registration',
+    'console-ssh-key-mismatch', 'console-security-group', 'console-efs-preparation',
+    'console-target-mismatch', 'console-tool-missing', 'console-install-denied',
+    'console-eks-storage-driver', 'console-eks-service-account',
+    'console-eks-readiness', 'console-eks-install', 'console-eks-render', 'console-eks-resource-unconfirmed',
+}
 ERROR_CATEGORIES = {
     'aws_error', 'aws_access', 'aws_auth', 'aws_network', 'aws_timeout', 'aws_credentials',
     'kube_access', 'kube_network', 'kube_error', 'kube_login', 'kube_tls',
@@ -280,6 +291,20 @@ def complete_step(state):
 def record_event(event, **fields):
     if report := ACTIVE.get():
         report.event(event, **fields)
+
+
+def record_wait_progress(stage, progress):
+    """Record only bounded readiness observations, never probe payloads."""
+    from readiness_wait import Progress, State
+
+    if stage not in ('console_metadata', 'kafka_endpoints', 'kafka_nlb_address',
+                     'kafka_metadata_job', 'kafka_traffic_job', 's3_route_propagation') or not isinstance(progress, Progress):
+        return
+    if not isinstance(progress.state, State):
+        return
+    record_event('readiness_wait', stage=stage, outcome=progress.state.value,
+                 attempts=progress.attempts, elapsed_ms=round(progress.elapsed * 1000),
+                 remaining_ms=round(progress.remaining * 1000))
 
 
 def record_choice(rows, selected, current):

@@ -8,7 +8,7 @@ import re
 import subprocess
 import sys
 import tempfile
-import time
+from readiness_wait import Observation, Policy, State, stderr_progress, wait
 
 
 PLAN = 'console-efs-plan.json'
@@ -46,15 +46,25 @@ def save(path, value):
             tmp.unlink(missing_ok=True)
 
 
-def wait_for(read, message):
-    until = time.monotonic() + 480
-    while True:
-        result = read()
-        if result is not None:
-            return result
-        require(time.monotonic() < until, message)
-        time.sleep(5)
+def standalone_source():
+    # Keep the exported helper self-contained for handoff, using the same
+    # polling implementation as the in-process EFS workflow.
+    source = Path(__file__).read_text()
+    wait_source = Path(__file__).parents[1].joinpath('readiness_wait.py').read_text()
+    return source.replace('from readiness_wait import Observation, Policy, State, stderr_progress, wait', wait_source, 1)
 
+
+def wait_for(call, read, message):
+    def probe(budget):
+        def bounded(service, action, *args):
+            return call(service, action, *args, timeout=budget.timeout())
+        result = read(bounded)
+        return Observation(State.PENDING) if result is None else Observation(State.READY, result)
+
+    outcome = wait(probe, Policy(480, 5, 30),
+                   on_progress=lambda value: stderr_progress('EFS readiness', value))
+    require(outcome.state is State.READY, message)
+    return outcome.last.value
 
 def encrypted_regional_file_system(fs, account):
     return (fs.get('OwnerId') == account and fs.get('Encrypted')
@@ -157,11 +167,11 @@ def access_point_path(plan):
 
 
 def cli(region):
-    def call(service, action, *arguments, acceptable=()):
+    def call(service, action, *arguments, acceptable=(), timeout=80):
         result = subprocess.run(
             ['aws', service, action, '--region', region, '--output', 'json', '--no-cli-pager',
              '--cli-connect-timeout', '10', '--cli-read-timeout', '30', *arguments],
-            text=True, capture_output=True, timeout=80, env={**os.environ, 'AWS_CLI_AUTO_PROMPT': 'off'},
+            text=True, capture_output=True, timeout=timeout, env={**os.environ, 'AWS_CLI_AUTO_PROMPT': 'off'},
         )
         if result.returncode:
             code = re.search(r'\(([A-Za-z0-9._-]+)\) when calling', result.stderr)
@@ -207,7 +217,7 @@ def create(plan, call, digest, source):
         require(len(rows) == 1, 'Could not identify the Console EFS file system for this deployment.')
         fs, = rows
     identifier = fs['FileSystemId']
-    wait_for(lambda: same_fs(plan, call, identifier, pending=True, token=token),
+    wait_for(call, lambda read: same_fs(plan, read, identifier, pending=True, token=token),
              'The Console EFS file system is still being prepared. Rerun the same installation to resume.')
     rows = targets(call, identifier)
     if rows:
@@ -217,7 +227,7 @@ def create(plan, call, digest, source):
         if subnet['zone'] not in existing:
             call('efs', 'create-mount-target', '--file-system-id', identifier, '--subnet-id', subnet['id'],
                  '--security-groups', group, acceptable=('MountTargetConflict',))
-    wait_for(lambda: check_targets(plan, targets(call, identifier), group=group, read=call, pending=True),
+    wait_for(call, lambda read: check_targets(plan, targets(read, identifier), group=group, read=read, pending=True),
              'The Console EFS mount targets are still being prepared. Rerun the same installation to resume.')
     path = access_point_path(plan)
     point = call('efs', 'create-access-point', '--file-system-id', identifier, '--client-token', token,
@@ -230,7 +240,7 @@ def create(plan, call, digest, source):
         require(len(matches) == 1, 'Could not identify the EFS Access Point for this Console deployment.')
         point, = matches
     point_id = point['AccessPointId']
-    wait_for(lambda: same_access_point(call, point_id, identifier, pending=True, owned_path=path, plan=plan),
+    wait_for(call, lambda read: same_access_point(read, point_id, identifier, pending=True, owned_path=path, plan=plan),
              'The Console EFS Access Point is still being prepared. Rerun installation to resume.')
     return identifier, point_id
 

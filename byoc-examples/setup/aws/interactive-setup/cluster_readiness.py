@@ -19,6 +19,8 @@ from core import SetupError
 from eks import KafkaJobCleanupError
 from eks_kafka_probe import check_from_eks, saved_kafka_eks_target
 from progress import operation
+from readiness_wait import Observation, Policy, State, wait
+from wizard_diagnostics import record_wait_progress
 
 
 WAIT_SECONDS = 20 * 60
@@ -85,27 +87,24 @@ def wait_for_endpoints(ui, client, response, timeout):
 
 def _poll_endpoints(ui, client, instance_id, name, deadline, report):
     path = CREATE_PATH + '/' + instance_id
-    while True:
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            break
+    def probe(budget):
         try:
-            cluster = client.request('GET', path, missing_ok=True, timeout=min(30, remaining))
+            cluster = client.request('GET', path, missing_ok=True, timeout=budget.timeout())
             if cluster is None:
                 status = tr('Waiting for Console to report the new cluster')
             elif not isinstance(cluster, dict) or cluster.get('instanceId') != instance_id or cluster.get('name') != name:
                 ui.explain(tr('The Console response does not match the receipt for Kafka cluster {0} ({1}). The status check stopped. Open the Console that accepted this request, confirm the cluster name and ID, then resume from the original deployment folder.', name, instance_id))
-                return
+                return Observation(State.FAILED)
             else:
-                status = cluster.get('state') or tr('Unknown state')
+                raw_state = cluster.get('state')
+                status = raw_state if raw_state in (
+                    'Creating', 'Pending', 'Running', 'Updating', 'Starting', 'Abnormal', 'Deleting', 'Error', 'Failed'
+                ) else tr('Unknown state')
                 if status in ('Abnormal', 'Deleting', 'Error', 'Failed'):
                     ui.explain(tr('Console reports Kafka cluster {0} in state {1}. The wizard stopped waiting for its Kafka address. Open this cluster’s deployment task in Console to find the failed or pending operation. Keep the existing receipt for the next status check.', instance_id, status))
-                    return
+                    return Observation(State.FAILED)
                 if status == 'Running':
-                    remaining = deadline - time.monotonic()
-                    if remaining <= 0:
-                        break
-                    result = client.request('GET', path + '/endpoints', missing_ok=True, timeout=min(30, remaining))
+                    result = client.request('GET', path + '/endpoints', missing_ok=True, timeout=budget.timeout())
                     rows = (result or {}).get('list', [])
                     endpoints = [dict(protocol=r['protocol'], bootstrapServers=r['bootstrapServers'])
                                  for r in (rows if isinstance(rows, list) else [])
@@ -113,10 +112,10 @@ def _poll_endpoints(ui, client, instance_id, name, deadline, report):
                                  and r['bootstrapServers'].strip()
                                  and r.get('protocol') in PROTOCOLS]
                     if endpoints:
-                        return cluster, endpoints
+                        return Observation(State.READY, (cluster, endpoints))
                     if not isinstance(rows, list) or rows:
                         ui.explain(tr('Console reports Kafka cluster {0} as Running but returned a listener list the wizard cannot read. Keep the creation receipt, check the cluster’s listeners in the target Console, then resume from the original deployment folder.', instance_id))
-                        return
+                        return Observation(State.UNKNOWN)
                     status = tr('Running; waiting for Kafka endpoints')
         except CMPRequestError as error:
             if not error.retryable:
@@ -124,10 +123,20 @@ def _poll_endpoints(ui, client, instance_id, name, deadline, report):
                     ui.explain(tr('Console rejected the read-only status check for Kafka cluster {0}. The creation receipt is saved. Ask the Console administrator to check that the service account in cmp-credentials.json can read this cluster and its endpoints. Then resume from the original folder.', instance_id))
                 else:
                     ui.explain(tr('Console could not return the status or endpoints for Kafka cluster {0}. The creation receipt is saved. Open the target Console and check this cluster by ID, then verify the Console URL and resume using the same receipt.', instance_id))
-                return
-            status = tr('The Console status check did not complete. Retrying the read-only check.')
+                return Observation(State.FAILED)
+            report(tr('The Console status check did not complete. Retrying the read-only check.'))
+            return Observation(State.RETRYABLE)
         report(status)
-        time.sleep(max(0, min(POLL_SECONDS, deadline - time.monotonic())))
+        return Observation(State.PENDING)
+
+    remaining = deadline - time.monotonic()
+    if remaining > 0:
+        result = wait(probe, Policy(remaining, POLL_SECONDS, 30), deadline=deadline,
+                      on_progress=lambda progress: record_wait_progress('kafka_endpoints', progress))
+        if result.state == State.READY:
+            return result.last.value
+        if result.state != State.TIMED_OUT:
+            return
     ui.explain(tr('The wait timed out before the wizard obtained Kafka addresses for {0}. The creation receipt is saved. Check the cluster’s task in Console, or resume from the original folder to keep checking the same cluster. The wizard continues when Console reports Running and returns an address.', instance_id))
 
 

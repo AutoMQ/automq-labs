@@ -849,6 +849,67 @@ printf 201""")
             self.deploy('later')
         self.assertNotIn('installed', dict(menus.call_args.args[2]))
 
+    def test_install_failure_reports_safe_stage_and_launch_record_without_rerunning(self):
+        from final_deployment import install_console
+        from i18n import tr
+        from wizard_diagnostics import diagnostic_session
+
+        cases = (
+            ('ssh: connect to host fixture port 22: Connection refused\n'
+             'The SSH step could not prepare a private installation directory on fixture.', 'console-ssh-refused'),
+            ('ssh: connect to host fixture port 22: Connection timed out', 'console-ssh-network'),
+            ('Host key verification failed.', 'console-ssh-host-key'),
+            ('Permission denied (publickey).', 'console-ssh-authentication'),
+            ('Console SSH readiness failed: SSH authentication rejected.', 'console-ssh-authentication'),
+            ('Console SSH readiness deadline elapsed.', 'console-ssh-readiness-timeout'),
+            ('Console SSH readiness cancelled.', 'console-ssh-readiness-cancelled'),
+            ('Console SSH readiness could not be confirmed; unknown connection failure.', 'console-ssh-readiness-unknown'),
+            ('EC2 has not confirmed that the recorded Console instance is running.', 'console-ec2-startup'),
+            ('The SSH step could not prepare a private installation directory on fixture.', 'console-ssh-initialization'),
+            ('Copying the installation files did not complete.', 'console-ssh-copy'),
+            ('Connection refused by application\nConsole installation on fixture did not finish.', 'console-remote-install'),
+            ('Unknown synthetic failure', 'console-install-unknown'),
+        )
+        self.review.update(consoleMode='new', consoleDeploy='IAAS',
+                           consoleAccess={'mode': 'public-ssh', 'sourceCidr': '192.0.2.1/32'},
+                           configurationSummary={'consoleKeyPairGenerated': True})
+        (self.root / 'console-launch.json').write_text(json.dumps({'InstanceId': 'i-01234567'}))
+        for language in ('en', 'zh-CN'):
+            for message, code in cases:
+                with self.subTest(language=language, code=code), use_language(language), diagnostic_session() as report:
+                    report.start(self.root, 'fixture')
+                    lines = []
+                    ui = UI(lambda _: 'later', lines.append)
+                    with patch('final_deployment.run', side_effect=PreparationError(message + '\nPRIVATE_SYNTHETIC_DATA')) as run:
+                        self.assertFalse(install_console(ui, self.root, self.review, start_local=True))
+                    run.assert_called_once()
+                    output = '\n'.join(lines)
+                    self.assertIn(tr('Diagnostic code: {0}', code), output)
+                    self.assertIn(tr('An EC2 instance ID is saved in console-launch.json. This is a launch record, not proof that SSH or Console is ready.'), output)
+                    self.assertNotIn('PRIVATE_SYNTHETIC_DATA', output)
+        log = (self.root / 'automq-diagnostics.jsonl').read_text()
+        self.assertNotIn('PRIVATE_SYNTHETIC_DATA', log)
+        for _, code in cases:
+            self.assertIn(code, log)
+
+    def test_eks_install_readiness_does_not_claim_release_failed_or_retry(self):
+        from final_deployment import install_console
+
+        self.eks()
+        for message, code in (
+            ('Helm did not confirm that Console is ready.', 'console-eks-readiness'),
+            ('The Console StatefulSet rollout did not finish.', 'console-eks-readiness'),
+            ('Helm could not install the reviewed Console release.', 'console-eks-install'),
+        ):
+            with self.subTest(code=code):
+                lines = []
+                with patch('final_deployment.run', side_effect=PreparationError(message + ' PRIVATE_SYNTHETIC_DATA')) as run, \
+                     patch('final_deployment.local_eks_route', return_value=None):
+                    self.assertFalse(install_console(UI(lambda _: 'later', lines.append), self.root, self.review, start_local=True))
+                run.assert_called_once()
+                self.assertIn('Diagnostic code: ' + code, '\n'.join(lines))
+                self.assertNotIn('PRIVATE_SYNTHETIC_DATA', '\n'.join(lines))
+
     def test_local_installer_exit_zero_without_completion_receipt_cannot_continue(self):
         from final_deployment import install_console
         self.eks()
@@ -1256,6 +1317,72 @@ echo "$*" >> ssh-calls''')
         self.deploy('later')
         self.assertIn('How will you create Kafka cluster demo?', self.messages)
         self.assertNotIn('How will you install AutoMQ Console?', self.messages)
+
+    def test_ec2_installer_waits_for_ssh_before_installing_and_stops_on_terminal_errors(self):
+        # Exercise the real generated entry with local stub tools only.
+        for public in (False, True):
+            for failure in ('waiter', 'unknown', 'authentication', 'host-key', 'ready', 'delayed'):
+                with self.subTest(public=public, failure=failure):
+                    launch = {'InstanceId': 'i-0123456789abcdef0',
+                              'PrivateIp': '10.1.2.3', 'PublicIp': '192.0.2.44',
+                              'DataVolumeId': 'vol-0123456789abcdef0'}
+                    receipt = self.root / 'console-launch.json'
+                    receipt.write_text(json.dumps(launch))
+                    installed = self.root / 'console-installed.json'
+                    installed.unlink(missing_ok=True)
+                    events = self.root / 'install-events'
+                    events.write_text('')
+                    wait_exit = 255 if failure == 'waiter' else 0
+                    self.tool('aws', f'''case "$2" in
+  get-caller-identity) echo 123456789012;;
+  wait) [[ "$*" == "ec2 wait --region us-east-1 --no-cli-pager instance-running --instance-ids {launch['InstanceId']}" ]] || exit 98
+        echo wait >> install-events; exit {wait_exit};;
+  describe-instances) [[ " $* " == *" --instance-ids {launch['InstanceId']} "* ]] || exit 98
+        echo describe >> install-events; echo '{json.dumps(launch)}';;
+  *) echo unexpected-aws >> install-events; exit 98;;
+esac''')
+                    message = {'waiter': 'unexpected SSH call',
+                               'unknown': 'unclassified PRIVATE_SYNTHETIC_DATA',
+                               'authentication': 'Permission denied (publickey). PRIVATE_SYNTHETIC_DATA',
+                               'host-key': 'Host key verification failed. PRIVATE_SYNTHETIC_DATA',
+                               'ready': '', 'delayed': ''}[failure]
+                    address = launch['PublicIp' if public else 'PrivateIp']
+                    check_options = '[[ " $* " == *" -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile=.console-known-hosts "* ]]' if public else '[[ "$*" != *StrictHostKeyChecking* ]]'
+                    check_options += ' || exit 98'
+                    pending = (f'if [[ $(grep -c "^probe$" install-events) == 1 ]]; then echo "ssh: connect to host {address} port 22: Connection refused" >&2; exit 255; fi'
+                               if failure == 'delayed' else ':')
+                    ready = failure in ('ready', 'delayed')
+                    self.tool('ssh', f'''[[ " $* " == *" ec2-user@{address} "* && " $* " == *" -o ConnectTimeout=10 "* ]] || exit 98
+{check_options}
+case "${{@: -1}}" in
+  true) echo probe >> install-events
+        {pending}
+        echo {shlex.quote(message)} >&2; exit {0 if ready else 255};;
+  *mktemp*) echo mkdir >> install-events; echo automq-install.ABC123;;
+  *install-console.sh*) echo install >> install-events;;
+  *) echo unexpected-ssh >> install-events; exit 98;;
+esac''')
+                    self.tool('scp', 'echo copy >> install-events')
+                    installer = ec2_install_entry(self.root, 'us-east-1', '123456789012', public=public)
+                    result = subprocess.run(['bash', str(installer)], text=True, capture_output=True, timeout=10)
+                    self.assertEqual(result.returncode, 0 if ready else 255 if failure == 'waiter' else 1, result.stderr)
+                    expected = ['wait'] if failure == 'waiter' else ['wait', 'describe', 'probe']
+                    if failure == 'delayed':
+                        expected.append('probe')
+                    if ready:
+                        expected += ['mkdir', 'copy', 'install']
+                    self.assertEqual(events.read_text().splitlines(), expected)
+                    self.assertEqual(json.loads(receipt.read_text()), launch)
+                    self.assertEqual(installed.exists(), ready)
+                    self.assertNotIn('PRIVATE_SYNTHETIC_DATA', result.stderr)
+                    if failure == 'waiter':
+                        self.assertIn('instance is running', result.stderr)
+                    elif failure == 'unknown':
+                        self.assertIn('unknown connection failure', result.stderr)
+                    elif failure == 'authentication':
+                        self.assertIn('SSH authentication rejected', result.stderr)
+                    elif failure == 'host-key':
+                        self.assertIn('host key verification failed', result.stderr)
 
     def test_ec2_install_stops_on_an_invalid_launch_receipt(self):
         launch = self.root / 'console-launch.json'
