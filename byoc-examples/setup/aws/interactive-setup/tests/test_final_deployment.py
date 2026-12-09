@@ -1314,6 +1314,51 @@ echo "$*" >> ssh-calls''')
         self.assertIn('How will you create Kafka cluster demo?', self.messages)
         self.assertNotIn('How will you install AutoMQ Console?', self.messages)
 
+    def test_ec2_installer_does_not_equate_running_with_ssh_ready_or_retry_failures(self):
+        # Exercise the actual generated entry, with every external tool replaced
+        # by a local fixture. No new readiness probe or remote retry is implied.
+        for public in (False, True):
+            for failure in ('waiter', 'refused', 'authentication', 'host-key'):
+                with self.subTest(public=public, failure=failure):
+                    launch = {'InstanceId': 'i-0123456789abcdef0',
+                              'PrivateIp': '10.1.2.3', 'PublicIp': '192.0.2.44',
+                              'DataVolumeId': 'vol-0123456789abcdef0'}
+                    receipt = self.root / 'console-launch.json'
+                    receipt.write_text(json.dumps(launch))
+                    events = self.root / 'install-events'
+                    events.write_text('')
+                    wait_exit = 255 if failure == 'waiter' else 0
+                    self.tool('aws', f'''case "$2" in
+  get-caller-identity) echo 123456789012;;
+  wait) [[ "$3" == instance-running && " $* " == *" --instance-ids {launch['InstanceId']} "* ]]
+        echo wait >> install-events; exit {wait_exit};;
+  describe-instances) [[ " $* " == *" --instance-ids {launch['InstanceId']} "* ]]
+        echo describe >> install-events; echo '{json.dumps(launch)}';;
+  *) echo unexpected-aws >> install-events; exit 98;;
+esac''')
+                    message = {'waiter': 'unexpected SSH call',
+                               'refused': 'ssh: connect to host fixture port 22: Connection refused',
+                               'authentication': 'Permission denied (publickey).',
+                               'host-key': 'Host key verification failed.'}[failure]
+                    address = launch['PublicIp' if public else 'PrivateIp']
+                    self.tool('ssh', f'''echo ssh >> install-events
+[[ " $* " == *" ec2-user@{address} "* && "$*" == *mktemp* ]]
+echo {shlex.quote(message)} >&2
+exit 255''')
+                    self.tool('scp', 'echo unexpected-copy >> install-events; exit 98')
+                    installer = ec2_install_entry(self.root, 'us-east-1', '123456789012', public=public)
+                    result = subprocess.run(['bash', str(installer)], text=True, capture_output=True, timeout=10)
+                    self.assertEqual(result.returncode, 255, result.stderr)
+                    expected = ['wait'] if failure == 'waiter' else ['wait', 'describe', 'ssh']
+                    self.assertEqual(events.read_text().splitlines(), expected)
+                    self.assertEqual(json.loads(receipt.read_text()), launch)
+                    self.assertFalse((self.root / 'console-installed.json').exists())
+                    if failure == 'waiter':
+                        self.assertIn('instance is running', result.stderr)
+                    else:
+                        self.assertIn(message, result.stderr)
+                        self.assertIn('could not prepare a private installation directory', result.stderr)
+
     def test_ec2_install_stops_on_an_invalid_launch_receipt(self):
         launch = self.root / 'console-launch.json'
         raw = 'private-fixture-detail'
