@@ -23,6 +23,36 @@ from test_setup import fixture
 
 
 class DeploymentFilesTests(unittest.TestCase):
+    def test_local_test_ca_is_linked_only_for_current_export_in_both_layouts(self):
+        for organized in (False, True):
+            for lang in ('en', 'zh-CN'):
+                with self.subTest(organized=organized, lang=lang), tempfile.TemporaryDirectory() as tmp, use_language(lang):
+                    root = Path(tmp).resolve() / 'deployment'
+                    records = create_bundle(root) if organized else root
+                    records.mkdir(parents=True, exist_ok=True)
+                    state = dict(fixture(), dns_mode='private', transport=['tls'], auth=['sasl'],
+                                 local_test_tls=True,
+                                 tls_material={'certificateChain': 'test leaf', 'privateKey': 'test key',
+                                               'certificateAuthority': 'test public CA'})
+                    export(records, state)
+                    if organized:
+                        for key in ('cluster_role', 'console_role'):
+                            state[key]['AssumeRolePolicyDocument'] = {'Version': '2012-10-17', 'Statement': []}
+                        export_preparation(records, state)
+                    guide = write_deployment_files(records, resume=resume_command(records))
+                    self.assertEqual((root / 'kafka-test-ca.pem').read_text(), 'test public CA')
+                    self.assertIn('[kafka-test-ca.pem](kafka-test-ca.pem)', guide.read_text())
+                    self.assertNotIn('test key', guide.read_text())
+                    (root / 'kafka-test-ca.pem').unlink()
+                    self.assertNotIn('(kafka-test-ca.pem)', write_deployment_files(
+                        records, resume=resume_command(records)).read_text())
+                    # A previous test CA on disk does not describe an enterprise certificate.
+                    (root / 'kafka-test-ca.pem').write_text('old CA')
+                    state.pop('local_test_tls')
+                    export(records, state)
+                    self.assertNotIn('(kafka-test-ca.pem)', write_deployment_files(
+                        records, resume=resume_command(records)).read_text())
+
     def test_eks_export_lists_rbac_by_identity_and_scope(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp) / 'deployment'

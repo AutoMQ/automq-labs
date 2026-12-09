@@ -14,6 +14,7 @@ from urllib.parse import urlparse
 from console import CONSOLE_EC2_INSTANCE_TYPE, PUBLIC_EC2_MODES
 from handoff import show_deployment_handoff
 from i18n import tr
+from option_details import recommendation_label
 from deployment_layout import bundle_root, section_directory
 from setup import Wizard
 from core import AWSReadError, Back, ManualEntry, RetryNode, SetupError, aws_command, name_of, write_private, validate_network
@@ -238,7 +239,9 @@ class AWSWizard(SoftwareFlow, Wizard):
     })
 
     def console_choice(self):
-        options = [('new', tr('Install a new Console')), ('existing', tr('Use an existing Console'))]
+        # Keep these labels compact so all three choices remain visible even on a narrow terminal.
+        options = [('new', tr('Install a new Console (recommended if none)')),
+                   ('existing', tr('Use an existing Console (recommended if ready)'))]
         if 'software_target' in self.nodes:
             options.append(('software', tr('Deploy to EKS without Console')))
         else:
@@ -283,13 +286,14 @@ class AWSWizard(SoftwareFlow, Wizard):
             return self.software_step_enabled(node)
         eks = s.get('deploy_type') == 'K8S'
         new = s.get('console_mode') == 'new'
+        local_test_tls = s.get('local_test_tls') and 'mtls' not in s.get('auth', [])
         rules = {'peak': s.get('sizing_mode') == 'plan', 'read_peak': s.get('sizing_mode') == 'plan',
                  'fs_type': s.get('wal') == 'FSWAL', 'fs_subnets': s.get('wal') == 'FSWAL' and s.get('filesystem', {}).get('fileSystemType') == 'EFS_PROVISIONED',
                  'fs_sg': s.get('wal') == 'FSWAL', 'instance_type': not eks, 'client_network': not eks,
                  'certificate': s.get('dns_mode') == 'private' and 'tls' in s.get('transport', []),
-                 'private_key': s.get('dns_mode') == 'private' and 'tls' in s.get('transport', []),
+                 'private_key': not local_test_tls and s.get('dns_mode') == 'private' and 'tls' in s.get('transport', []),
                  'client_ca': 'mtls' in s.get('auth', []) or
-                              (s.get('dns_mode') == 'private' and 'tls' in s.get('transport', [])),
+                              (not local_test_tls and s.get('dns_mode') == 'private' and 'tls' in s.get('transport', [])),
                  'metrics_target': s.get('metrics_auth') != 'off',
                  'console_eks': new and eks, 'console_eks_subnets': new and eks,
                  'console_subnet': not (new and eks),
@@ -559,12 +563,14 @@ class AWSWizard(SoftwareFlow, Wizard):
             self.ui.explain(tr('The wizard submits the Kafka creation request through the existing Console OpenAPI. '
                                'Choose where Kafka will run.'))
             title = tr('Choose the deployment platform for Kafka')
-            options = [('IAAS', tr('Run Kafka on EC2')), ('K8S', tr('Run Kafka on an existing EKS cluster'))]
+            options = [('IAAS', recommendation_label('Run Kafka on EC2', tr('you do not have suitable EKS infrastructure'))),
+                       ('K8S', recommendation_label('Run Kafka on an existing EKS cluster', tr('your team has suitable EKS infrastructure')))]
         else:
             self.ui.explain(tr('Kafka and Console use the same deployment platform. Choose EC2 for both, '
                                'or run both on the same EKS cluster.'))
             title = tr('Choose the deployment platform for Kafka and Console')
-            options = [('IAAS', tr('EC2 for Kafka and Console')), ('K8S', tr('One EKS cluster for Kafka and Console'))]
+            options = [('IAAS', recommendation_label('EC2 for Kafka and Console', tr('you do not have suitable EKS infrastructure'))),
+                       ('K8S', recommendation_label('One EKS cluster for Kafka and Console', tr('your team has suitable EKS infrastructure')))]
         platform = self.option(title, options, self.state.get('deploy_type'))
         self.state['deploy_type'] = platform
         if self.state['console_mode'] == 'new':
@@ -574,7 +580,8 @@ class AWSWizard(SoftwareFlow, Wizard):
 
     def layout(self):
         self.ui.explain(tr('One availability zone is suitable for a trial when you can tolerate a zone outage. Choose three to spread the Kafka nodes across zones. The WAL choice also affects how writes are protected.'))
-        options = [('1', tr('Single AZ')), ('3', tr('Three AZs'))]
+        options = [('1', recommendation_label('Single AZ', tr('a trial can tolerate a zone outage'))),
+                   ('3', recommendation_label('Three AZs', tr('you need zone diversity and have three suitable subnets')))]
         self.state['az_count'] = int(self.option(tr('How many availability zones should the Kafka cluster run in?'),
                                                 options, str(self.state.get('az_count', 1)),
                                                 option_id='kafka.availability_zones',
@@ -641,7 +648,10 @@ class AWSWizard(SoftwareFlow, Wizard):
 
     def sizing(self):
         mode = self.option(tr('How do you want to size Kafka?'),
-                           [('quick', 'Quick start with three nodes'), ('plan', 'Plan capacity from workload')],
+                           [('quick', recommendation_label('Quick start with three nodes',
+                                                         tr('a trial has no workload estimates'))),
+                            ('plan', recommendation_label('Plan capacity from workload',
+                                                          tr('you have workload estimates')))],
                            option_id='kafka.sizing', legacy_titles=('How do you want to size Kafka?',))
         self.state.update(sizing_mode=mode, node_count=3)
 
@@ -686,6 +696,11 @@ class AWSWizard(SoftwareFlow, Wizard):
         else:
             self.ui.explain(tr('File system WAL requires multiple availability zones. To use it, go back to Kafka cluster availability zones and select Three AZs.'))
         default_wal = 'S3WAL' if self.state.get('sizing_mode') == 'quick' else None
+        # Retain the existing quick-start default; this is a planning recommendation,
+        # not a claim about regional availability, capacity or cost.
+        if default_wal == 'S3WAL':
+            options = [(key, recommendation_label(label, tr('you want a quick start without dedicated WAL disks or a shared file system'))
+                        if key == default_wal else label) for key, label in options]
         self.state['wal'] = self.option(tr('WAL storage'), options, self.state.get('wal', default_wal),
                                         option_id='kafka.console.wal', legacy_titles=('WAL storage',))
 
@@ -886,7 +901,7 @@ class AWSWizard(SoftwareFlow, Wizard):
             label = tr('{0} nodes × {1} · {2} vCPU, {3} GiB per node · {4}',
                        count, item['type'], item['cpu'], item['memoryGiB'], architecture)
             if index == 0:
-                label = tr('{0} · Recommended', label)
+                label = tr('{0} · Recommended by sizing model (verify availability)', label)
             choices.append((item['type'], label))
         by_type = {item['type']: (item, count) for item, count in plans}
         return by_type, choices
@@ -1124,13 +1139,29 @@ class AWSWizard(SoftwareFlow, Wizard):
         self.state['zone'] = {'Id': result['hostedZoneId']}
 
     def certificate(self):
-        from certificates import certificate_info, preparation, prepared_private_key_path
+        from certificates import certificate_info, local_test_tls, preparation, prepared_private_key_path
         domain = self.state['zone']['Name'].rstrip('.')
         self.ui.explain(tr('Use a PEM chain with the server certificate first and intermediate certificates after it. The server certificate needs DNS SAN *.{0}.', domain))
-        self.ui.explain(tr('Get the issued server certificate chain from the certificate authority or the team that issues certificates for your Kafka domain.'))
         self.ui.explain(tr('If you supply a CA bundle, it must verify the server chain through 30 days from now.'))
-        choice = self.option(tr('TLS server certificate'), [('file', tr('Use existing certificate files')),
-                                                          ('command', tr('Generate a private key and CSR on this machine'))])
+        options = [('file', tr('Use existing certificate files')),
+                   ('command', tr('Generate a private key and CSR on this machine'))]
+        if 'mtls' not in self.state.get('auth', []):
+            options.append(('test', tr('Generate a local test TLS certificate (test only)')))
+            self.ui.explain(tr('For a trial, the wizard can generate and validate the certificate, private key and test CA on this machine. No certificate files need to be entered.'))
+        choice = self.option(tr('TLS server certificate'), options,
+                             current='file',
+                             option_id='kafka.tls_server_certificate', legacy_titles=('TLS server certificate',))
+        if choice == 'test':
+            path, material = local_test_tls(self.directory, domain)
+            self.state['tls_material'] = material
+            self.state['local_test_tls'] = True
+            self.state['certificate_path'] = str(path / 'server.pem')
+            self.state.pop('prepared_private_key_path', None)
+            self.ui.explain(tr('Local test certificates are ready. They are valid for up to 90 days and are not publicly trusted. Use them only for evaluation.'))
+            self.ui.explain(tr('Kafka client CA certificate: {0}. Trust this CA only in the test clients. Keep server.key private.', path / 'ca.pem'))
+            return
+        if choice == 'file':
+            self.ui.explain(tr('Get the issued server certificate chain from the certificate authority or the team that issues certificates for your Kafka domain.'))
         if choice == 'command':
             self.ui.explain(tr('Have your CA sign the CSR for server authentication. The preparation script creates the CSR and private key. Run it as the same user who started the guide, without sudo.'))
             self.ui.explain(tr('Send only server.csr to your CA. Keep server.key local. After signing, return to the guide with the issued PEM chain and server.key.'))
@@ -1141,6 +1172,7 @@ class AWSWizard(SoftwareFlow, Wizard):
         path, pem = self.file(tr('Certificate chain file path'))
         certificate_info(pem, domain)
         self.state['tls_material'] = {'certificateChain': pem}
+        self.state.pop('local_test_tls', None)
         self.state['certificate_path'] = str(path)
         if choice == 'command':
             self.state['prepared_private_key_path'] = str(prepared_private_key_path(self.directory, domain))
@@ -1191,14 +1223,18 @@ class AWSWizard(SoftwareFlow, Wizard):
         self.state.setdefault('tls_material', {})['certificateAuthority'] = pem
 
     def schema(self):
-        self.state['schema'] = self.option(tr('Schema Registry'), [('off', tr('Disabled')), ('on', tr('Enabled'))],
+        self.ui.explain(tr('Leave this disabled unless your applications need AutoMQ to manage message schemas.'))
+        self.state['schema'] = self.option(tr('Schema Registry'),
+                                           [('off', recommendation_label('Disabled', tr('your applications do not need a schema registry'))),
+                                            ('on', tr('Enabled'))], current='off',
                                            option_id='kafka.schema_registry', legacy_titles=('Schema Registry',)) == 'on'
 
     def metrics_mode(self):
         self.ui.explain(tr('Choose where Kafka sends operational metrics. Use AMP with AWS authentication, choose a method your own endpoint accepts, or leave export disabled.'))
-        options = [('off', tr('Disabled')), ('sigv4', tr('Amazon Managed Service for Prometheus (AMP)')),
+        self.ui.explain(tr('Leave metrics export disabled unless you have a destination for Kafka metrics.'))
+        options = [('off', recommendation_label('Disabled', tr('you do not need an external metrics destination'))), ('sigv4', tr('Amazon Managed Service for Prometheus (AMP)')),
                    ('basic', tr('Basic authentication')), ('bearer', tr('Bearer token')), ('noauth', tr('No authentication'))]
-        self.state['metrics_auth'] = self.option(tr('Prometheus Remote Write'), options)
+        self.state['metrics_auth'] = self.option(tr('Prometheus Remote Write'), options, current='off')
 
     def metrics_target(self):
         auth = self.state['metrics_auth']; result = {'enabled': True, 'authType': auth}
@@ -1558,7 +1594,7 @@ class AWSWizard(SoftwareFlow, Wizard):
             self.ui.explain(tr('The suggested Kafka subnet is {0} in {1}. Its recorded free IPv4 addresses cover the planned nodes in this Availability Zone and one Console instance.',
                                default['SubnetId'], default['AvailabilityZone']))
             choice = self.option(tr('Where should the EC2 Console run?'), [
-                ('reuse', 'Reuse the suggested Kafka subnet'),
+                ('reuse', recommendation_label('Reuse the suggested Kafka subnet', tr('your network team allows both workloads in one subnet'))),
                 ('separate', 'Choose a different subnet in the deployment VPC'),
             ], 'separate' if previous_id and previous_id != default['SubnetId'] else 'reuse')
             if choice == 'reuse':
@@ -1729,11 +1765,11 @@ class AWSWizard(SoftwareFlow, Wizard):
         if private_settings:
             self.state.update(private_settings)
         eks = self.state.get('console_deploy') == 'K8S'
-        options = [('url', 'Use an existing HTTPS address')]
+        options = [('url', recommendation_label('Use an existing HTTPS address', tr('you already have a reachable HTTPS address')))]
         if eks:
             self.ui.explain(tr('For a short trial on one computer, choose a temporary connection. For regular team access, reuse an HTTPS address or set up a private entry.'))
             options.extend([('ingress', 'Create a private HTTPS entry on EKS'),
-                            ('local', 'Open a temporary Console connection with EKS port forwarding')])
+                            ('local', recommendation_label('Open a temporary Console connection with EKS port forwarding', tr('a trial uses one machine with EKS port-forward access')))])
         else:
             self.ui.explain(tr('Use the private EC2 address for a short trial from the private network. Use a stable HTTPS address for regular team access.'))
             options.append(('private', 'Use the private EC2 address'))
@@ -1772,7 +1808,7 @@ class AWSWizard(SoftwareFlow, Wizard):
 
         previous = self.state.get('console_efs', {})
         mode = self.option(tr('Where should Console store its data?'), [
-            ('ebs', 'Use the default EBS data volume'),
+            ('ebs', recommendation_label('Use the default EBS data volume', tr('you do not need shared Console storage'))),
             ('create', 'Let the wizard create dedicated Console EFS and a mount target security group at deployment'),
             ('existing', 'Use an existing EFS file system and Access Point'),
         ], previous.get('source', 'ebs'))
@@ -2464,7 +2500,8 @@ class AWSWizard(SoftwareFlow, Wizard):
 
     def choose_eks_capacity_mode(self):
         return self.option(tr('Choose where Kafka gets its nodes'),
-                           [('managed', tr('AWS managed node group')), ('karpenter', 'Karpenter NodePool')])
+                           [('managed', recommendation_label('AWS managed node group', tr('you have a compatible managed node group with enough nodes'))),
+                            ('karpenter', recommendation_label('Karpenter NodePool', tr('you have a compatible Karpenter NodePool')))])
 
     def eks_capacity(self):
         mode = self.state.get('subnet_capacity_mode') or self.choose_eks_capacity_mode()
@@ -2700,7 +2737,7 @@ class AWSWizard(SoftwareFlow, Wizard):
         artifact = kafka_scheduling_artifact(self.state, helm=direct_helm)
         if direct_helm:
             self.complete_software_efs_source_group()
-        choices = [('continue', tr('Continue with the generated configuration')),
+        choices = [('continue', recommendation_label('Continue with the generated configuration', tr('the generated placement matches your plan'))),
                    ('view', tr('View Kafka scheduling YAML'))]
         self.ui.show_planned_file(artifact.path(self.directory))
         while True:
@@ -2822,7 +2859,9 @@ class AWSWizard(SoftwareFlow, Wizard):
             self.ui.explain(tr('Cannot reuse Kafka node subnets {0} for the load balancer. Each subnet needs at least {1} free IP addresses.',
                                ', '.join(low_ip_subnets), min_ips))
         else:
-            mode = self.option(tr('Kafka NLB subnets'), [('reuse', tr('Reuse the Kafka node subnets')), ('select', tr('Select other existing subnets'))])
+            mode = self.option(tr('Kafka NLB subnets'), [
+                ('reuse', recommendation_label('Reuse the Kafka node subnets', tr('the network team allows shared subnets'))),
+                ('select', tr('Select other existing subnets'))])
             if mode == 'reuse':
                 if self.manual_enabled('network'):
                     region = self.state['home']['region']
@@ -2849,8 +2888,10 @@ class AWSWizard(SoftwareFlow, Wizard):
         path = evidence_command(section_directory(self.directory, 'diagnostics'), self.state, cluster, purpose)
         output = path.with_name(f'{purpose}-evidence.json')
         options = [
-            ('local', tr('Query nodes and add-ons in {0} from this machine', cluster['name'])),
-            ('copy', tr('Show the command to run on another machine')),
+            ('local', recommendation_label(tr('Query nodes and add-ons in {0} from this machine', cluster['name']),
+                                           tr('this machine can reach EKS and has read access'))),
+            ('copy', recommendation_label('Show the command to run on another machine',
+                                          tr('another machine has EKS read access'))),
             ('import', tr('Import an existing EKS results file')),
         ]
         current = options[1] if self.state.get('eks_access_handoff') == cluster['arn'] else options[0]

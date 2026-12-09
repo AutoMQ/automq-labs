@@ -532,6 +532,10 @@ GUIDES = {
                 'the Kafka broker names.',
                 'The wizard asks for the certificate chain and its matching unencrypted PEM private key.',
             ),
+            'test': (
+                'Choose this for a short-lived trial without a certificate authority (CA) of your own.',
+                'The wizard generates and validates all server TLS files locally. Only test clients should trust the generated CA.',
+            ),
             'command': (
                 'Choose this when you still need a certificate signing request to send to your CA.',
                 'Run the generated script on this computer. Send only the CSR for signing, then return with the '

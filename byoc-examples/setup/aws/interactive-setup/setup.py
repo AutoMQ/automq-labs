@@ -1033,9 +1033,13 @@ class Wizard:
         self.aws = OfflineAWS(region) if self.state.get('configuration_mode') == 'manual' else self.aws_factory(region)
 
     def configuration_mode(self):
+        from option_details import recommendation_label
+
         options = [
-            ('automatic', tr('Discover and check AWS resources using this machine')),
-            ('manual', tr('Plan manually and export (no cloud permissions required)')),
+            ('automatic', recommendation_label('Discover and check AWS resources using this machine',
+                                               tr('this machine has AWS read access'))),
+            ('manual', recommendation_label('Plan manually and export (no cloud permissions required)',
+                                            tr('you cannot grant access on this machine'))),
         ]
         self.ui.explain(tr('Automatic discovery uses your current AWS CLI identity to list resources and check their settings. The wizard provides a read-only IAM policy and checks access before discovery.'))
         self.ui.explain(tr('Manual entry only checks input formats. You verify the resources using AWS Console or the supplied commands and confirm the results. You can export the deployment files without AWS credentials, AWS CLI or kubectl.'))

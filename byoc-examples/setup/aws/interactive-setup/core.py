@@ -752,6 +752,14 @@ def export(directory, state):
     from saved_summary import extra_summary_settings
     cluster, console = policies(state)
     request = request_body(state)
+    security = request['features']['security']
+    test_ca_file = None
+    if (state.get('local_test_tls') and state.get('dns_mode') == 'private'
+            and 'tls' in state.get('transport', []) and 'mtls' not in state.get('auth', [])):
+        from certificates import LOCAL_TEST_CA_FILE
+
+        test_ca_file = LOCAL_TEST_CA_FILE
+        write_private(bundle_root(directory) / test_ca_file, security['certificateAuthority'])
     write_private(section_directory(directory, 'cluster') / 'cluster-request.json', request)
     if request['spec'].get('scheduleSpec'):
         from eks import kafka_scheduling_artifact
@@ -775,6 +783,7 @@ def export(directory, state):
         'clusterRole': state['cluster_role']['Arn'], 'consoleRole': state['console_role']['Arn'],
         'consoleMode': state.get('console_mode'), 'consoleDeploy': state.get('console_deploy'),
         'configurationSummary': extra_summary_settings(state),
+        **({'localTestCaFile': test_ca_file} if test_ca_file else {}),
         'consoleEksArn': state.get('console_eks', {}).get('arn'),
         **({'consoleAccess': state['console_web_access']} if 'console_web_access' in state else {}),
         **({'consoleStorage': state['console_efs']} if 'console_efs' in state else {}),
