@@ -6,7 +6,7 @@ import unittest
 from unittest.mock import Mock, patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from core import Back, SetupError
-from endpoints import egress_impact, inspect_endpoints, s3_command, unrestricted_s3_policy
+from endpoints import egress_impact, inspect_endpoints, inspect_required_network, s3_command, unrestricted_s3_policy
 from setup import UI, Wizard
 
 
@@ -322,6 +322,92 @@ class EndpointTests(unittest.TestCase):
             self.assertNotIn('Fix manually', output)
             self.assertNotIn('Confirm and continue', output)
             self.assertNotIn('service_access', wizard.state)
+
+    def test_public_dns_checks_each_ec2_kafka_subnet_not_console_only(self):
+        state = {'deploy_type': 'IAAS', 'dns_mode': 'public', 'vpc': {'VpcId': 'vpc-test'},
+                 'subnets': [{'SubnetId': 'subnet-nat'}, {'SubnetId': 'subnet-isolated'}],
+                 'console_subnet': {'SubnetId': 'subnet-console'}}
+        result = {'subnetRouteTables': {'subnet-nat': 'rtb-nat', 'subnet-isolated': 'rtb-isolated',
+                                        'subnet-console': 'rtb-console'},
+                  'defaultIpv4Routes': {'rtb-nat': {'kind': 'nat', 'target': 'nat-test'},
+                                        'rtb-isolated': {'kind': 'none', 'target': ''},
+                                        'rtb-console': {'kind': 'none', 'target': ''}}}
+        aws = Mock(region='us-east-1')
+        with patch('endpoints._check_active_s3_routes'), patch('endpoints._check_ec2_interface'):
+            assessment = inspect_required_network(aws, state, result)
+            self.assertEqual(len(assessment['blockers']), 1)
+            self.assertEqual(assessment['blockers'][0]['subnetIds'], ['subnet-isolated'])
+            self.assertIn('Public DNS requires outbound internet access', assessment['blockers'][0]['message'])
+            self.assertIn('describe-route-tables', assessment['blockers'][0]['commands'][0])
+            self.assertEqual(len(assessment['unverified']), 1)
+            self.assertEqual(assessment['unverified'][0]['subnetIds'], ['subnet-nat'])
+            self.assertIn('does not prove', assessment['unverified'][0]['message'])
+            state['dns_mode'] = 'private'
+            self.assertEqual(inspect_required_network(aws, state, result), {'blockers': [], 'unverified': []})
+        aws.read.assert_not_called()
+
+    def test_public_dns_igw_and_custom_routes_are_not_connectivity_proof(self):
+        state = {'deploy_type': 'IAAS', 'dns_mode': 'public', 'vpc': {'VpcId': 'vpc-test'},
+                 'subnets': [{'SubnetId': 'subnet-igw'}, {'SubnetId': 'subnet-custom'}]}
+        result = {'subnetRouteTables': {'subnet-igw': 'rtb-igw', 'subnet-custom': 'rtb-custom'},
+                  'defaultIpv4Routes': {'rtb-igw': {'kind': 'igw', 'target': 'igw-test'},
+                                        'rtb-custom': {'kind': 'custom', 'target': 'tgw-test'}}}
+        aws = Mock(region='us-east-1')
+        with patch('endpoints._check_active_s3_routes'), patch('endpoints._check_ec2_interface'):
+            assessment = inspect_required_network(aws, state, result)
+        self.assertEqual(assessment['blockers'], [])
+        self.assertEqual({item['subnetIds'][0] for item in assessment['unverified']},
+                         {'subnet-igw', 'subnet-custom'})
+        self.assertTrue(all('does not prove' in item['message'] for item in assessment['unverified']))
+        aws.read.assert_not_called()
+
+    def test_public_dns_isolated_ec2_reaches_existing_network_blocker_and_report(self):
+        interface = gateway(VpcEndpointId='vpce-ec2', VpcEndpointType='Interface',
+                            ServiceName='com.amazonaws.us-east-1.ec2', PrivateDnsEnabled=True,
+                            SubnetIds=['subnet-b'], Groups=[{'GroupId': 'sg-ec2'}])
+        aws = FakeAWS([gateway(), interface])
+        aws.tables[0]['Routes'] = [
+            {'DestinationPrefixListId': 'pl-s3', 'GatewayId': 'vpce-test', 'State': 'active'},
+        ]
+        with tempfile.TemporaryDirectory() as temp:
+            messages = []
+            wizard = Wizard(Path(temp) / 'bundle', UI(lambda _: 'b', messages.append))
+            wizard.aws = aws
+            wizard.state.update(home={'region': 'us-east-1'}, name='test',
+                                vpc={'VpcId': 'vpc-test'}, deploy_type='IAAS', dns_mode='public',
+                                subnet={'SubnetId': 'subnet-b', 'AvailabilityZone': 'us-east-1a',
+                                        'CidrBlock': '10.0.1.0/24'})
+            with self.assertRaises(Back):
+                wizard.check_service_access(['subnet-b'])
+            output = '\n'.join(messages)
+            self.assertIn('Public DNS requires outbound internet access from Kafka subnet subnet-b', output)
+            self.assertNotIn('service_access', wizard.state)
+            report = (wizard.directory / 'network-preflight.md').read_text()
+            self.assertIn('Public DNS internet access from Kafka', report)
+            self.assertIn('curl', report)
+            self.assertIn('An HTTP response verifies reachability of this endpoint only', report)
+
+    def test_public_dns_requirement_visible_and_manual_handoff_retains_it(self):
+        from flows import AWSWizard
+        from i18n import use_language
+
+        for language, expected in (
+                ('en', 'Public DNS requires outbound internet access'),
+                ('zh-CN', '公共 DNS 要求 Kafka 工作负载子网能够访问公网')):
+            with self.subTest(language=language), tempfile.TemporaryDirectory() as temp, use_language(language):
+                messages = []
+                wizard = AWSWizard(Path(temp) / 'bundle', UI(show=messages.append))
+                wizard.aws = Mock(region='us-east-1')
+                wizard.state.update(home={'region': 'us-east-1'}, vpc={'VpcId': 'vpc-test'},
+                                    deploy_type='IAAS', transport=['plaintext'])
+                with patch.object(wizard, 'option', return_value='public'):
+                    wizard.dns_mode()
+                self.assertIn(expected, '\n'.join(messages))
+                with patch.object(wizard, 'manual_fields') as fields:
+                    wizard.manual_service_access(['subnet-a'])
+                checks = '\n'.join(fields.call_args.args[2])
+                self.assertIn(expected, checks)
+                wizard.aws.read.assert_not_called()
 
     def test_route_impact_reports_mixed_and_inactive_routes_conservatively(self):
         aws = FakeAWS()

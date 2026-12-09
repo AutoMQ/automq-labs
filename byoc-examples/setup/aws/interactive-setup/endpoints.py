@@ -352,6 +352,38 @@ def _check_eks_nat(aws, vpc_id, result, blockers):
                 command, route_command, subnets=subnets))
 
 
+def public_dns_egress_requirement():
+    return tr('Public DNS requires outbound internet access from every Kafka workload subnet. '
+              'An S3 or other private VPC endpoint alone does not provide internet access. '
+              'Kafka does not need to accept inbound internet traffic for this requirement.')
+
+
+def _check_public_dns_egress(aws, state, result, blockers, unverified):
+    """Report the existing route-table evidence; it cannot prove workload reachability."""
+    kafka_subnets = state.get('subnets') or [state.get('subnet', {})]
+    for subnet_id in sorted({subnet['SubnetId'] for subnet in kafka_subnets if subnet.get('SubnetId')}):
+        table_id = result['subnetRouteTables'].get(subnet_id)
+        route = result['defaultIpv4Routes'].get(table_id, {'kind': 'none', 'target': ''})
+        command = (aws_command(aws.region, 'ec2', 'describe-route-tables', '--route-table-ids', table_id)
+                   if table_id else aws_command(aws.region, 'ec2', 'describe-route-tables',
+                                                '--filters', f'Name=vpc-id,Values={state["vpc"]["VpcId"]}'))
+        if route['kind'] == 'none':
+            blockers.append(_issue(
+                tr('Public DNS requires outbound internet access from Kafka subnet {0}. '
+                   'No active IPv4 default route was found for that subnet.', subnet_id),
+                tr('Choose a Kafka subnet with a supported outbound internet path, or go back and select Private DNS. '
+                   'Ask your network administrator to verify any organization-specific egress path.'),
+                command, subnets=[subnet_id]))
+        else:
+            unverified.append(_issue(
+                tr('Kafka subnet {0} has an active default route to {1}, but the route alone does not prove '
+                   'outbound internet access required by Public DNS.', subnet_id, route['target']),
+                tr('Verify outbound internet access from the actual Kafka network. '
+                   'For NAT, confirm the public NAT gateway is available; an Internet Gateway route alone needs '
+                   'a usable public address or approved egress path. Review custom routes with your network administrator.'),
+                command, subnets=[subnet_id]))
+
+
 def inspect_required_network(aws, state, result):
     """Check the documented network baseline without claiming workload connectivity."""
     blockers, unverified = [], []
@@ -368,6 +400,8 @@ def inspect_required_network(aws, state, result):
                             f'Name=vpc-id,Values={state["vpc"]["VpcId"]}')))
     if state.get('deploy_type') == 'K8S' or state.get('console_deploy') == 'K8S':
         _check_eks_nat(aws, state['vpc']['VpcId'], result, blockers)
+    if state.get('deploy_type') == 'IAAS' and state.get('dns_mode') == 'public':
+        _check_public_dns_egress(aws, state, result, blockers, unverified)
     return {'blockers': blockers, 'unverified': unverified}
 
 
