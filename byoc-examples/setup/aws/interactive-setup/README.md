@@ -4,7 +4,7 @@ last_updated: 2026-12-09
 
 # Deploy AutoMQ on AWS with the setup wizard
 
-Use the wizard to plan a Kafka deployment in your AWS account. Tell it where Kafka will run and what workload you expect. The wizard recommends a starting configuration, checks the resources it can access, and saves the commands and permissions for this deployment. You can have it deploy after you approve the changes, or hand the files to an administrator.
+Use the wizard to plan an AutoMQ Kafka deployment in your AWS account. AutoMQ Console is the web interface for creating and managing Kafka clusters. Tell it where Kafka will run and what workload you expect. The wizard recommends a starting configuration, checks the resources it can access, and saves the commands and permissions for this deployment. You can have it deploy after you approve the changes, or hand the files to an administrator.
 
 ## 1. Choose how to deploy
 
@@ -14,7 +14,17 @@ Use the wizard to plan a Kafka deployment in your AWS account. Tell it where Kaf
 | **Use an existing Console** | Kafka runs on EC2 or EKS and is managed through a compatible AutoMQ Console you already operate. | Use this when your team already has a Console for the target environment. |
 | **Deploy to EKS without Console** | Kafka runs in an existing EKS cluster. The wizard deploys it with Helm and supports S3, EFS, and FSx for NetApp ONTAP for the write-ahead log (WAL). | Use this if your team needs extensive control over how Kafka is deployed and managed, and already operates Kubernetes workloads. Your team owns upgrades, scaling, monitoring, and access governance. |
 
-The wizard starts with an existing AWS virtual private cloud (VPC) and subnets. For EKS, bring an existing cluster and identify where the Kafka Pods can run. The wizard helps you estimate capacity, check compatibility, and prepare deployment-specific resources. Treat the capacity recommendation as a starting point for your workload.
+The wizard starts with an existing AWS virtual private cloud (VPC) and subnets. Amazon EC2 provides virtual machines; Amazon EKS is AWS’s managed Kubernetes service. Helm packages and installs Kubernetes applications. For EKS, bring an existing cluster and identify where the Kafka Pods can run. The wizard helps you estimate capacity, check compatibility, and prepare deployment-specific resources. Treat the capacity recommendation as a starting point for your workload.
+
+### What you can plan and deploy
+
+| Deployment mode | Planning without cloud permissions | Actual deployment | Files to review |
+| --- | --- | --- | --- |
+| New Console | Plan Console and Kafka in the target network; provide the Console environment installation information. | Install Console, then create Kafka through Console. | Generated deployment README and Console installation files. |
+| Existing Console | Plan Kafka for the environment and provide the existing Console information. | Create Kafka through the existing Console; no new Console installation. | Generated deployment README and Kafka creation files. |
+| Direct EKS | Plan Kafka for an existing EKS cluster, including capacity, storage and client access. | Install Kafka with Helm and verify message traffic from EKS. | Generated deployment README and Helm settings. |
+
+Planning does not require access to AWS or Kubernetes. You still need accurate information about the target environment. Actual deployment requires an authorized operator and connectivity to the target services. When manual verification is required, review the recorded checks before deployment.
 
 **Choose how the wizard uses your permissions**
 
@@ -24,7 +34,7 @@ The wizard starts with an existing AWS virtual private cloud (VPC) and subnets. 
 | You can read some AWS or Kubernetes resources. | Let the wizard use your current access. If a check is denied, use the supplied command with an administrator, request the missing permission, or enter and verify the resource manually where the wizard offers that option. |
 | You have the permissions to deploy. | Use automatic discovery and review the changes before allowing local execution. Read-only discovery, deployment actions, and the runtime permissions of Kafka and Console serve different purposes. Review the generated policies for the identity that will perform each action. |
 
-**Planning and deployment are separate.** You can finish planning on a machine without AWS or Kubernetes credentials. To deploy, use a machine with network access and the permissions required by the reviewed deployment. Saving the files does not create or verify a Kafka cluster.
+Saving the files does not create or verify a Kafka cluster.
 
 ## 2. Prepare and start the wizard
 
@@ -74,12 +84,12 @@ The README in the **output folder** describes this specific deployment. Start th
 | File or directory | What it is for |
 | --- | --- |
 | `README.md` | Deployment, handoff, resume, and cleanup commands for the reviewed configuration. |
-| `iam/` and, for EKS, `EKS-RBAC.md` | AWS IAM policies for the relevant identities, and the EKS permissions review showing what is needed within a namespace and across the cluster. |
+| `iam/` and, for EKS, `EKS-RBAC.md` | AWS Identity and Access Management (IAM) policies, and the EKS role-based access control (RBAC) review showing what is needed within a namespace and across the cluster. |
 | `aws-cli/` and `terraform/` for Console deployments, or `helm/values.json` for direct EKS | Deployment entry points or the Helm settings prepared for the Kafka release. The generated README lists the files available for your mode. |
 | `manual-verification/`, when generated | Read-only commands and expected results for checking resources you entered manually. |
 | `state/` and `automq-diagnostics.jsonl` | Records used to resume, verify, or uninstall this deployment, and the shareable diagnostic log at the root of the output folder. |
 
-For a Console deployment that delegates only permission preparation, send `state/records/deployment-preparation/` to the administrator. They follow that directory’s README with the deployment identity and return `preparation-result.json` for you to import. For direct EKS deployment or other delegated steps, follow the handoff in the generated README. It identifies the script, the files the operator needs, and any results to return.
+For either Console mode, when delegating only permission preparation, send `state/records/deployment-preparation/` to the administrator. They follow that directory’s README with the deployment identity and return `preparation-result.json` for you to import. For direct EKS deployment or other delegated steps, follow the handoff in the generated README. It identifies the available files and the order of operations for the operator. Review the recorded manual checks where present before actual deployment.
 
 Keep the original output folder for resume and cleanup. Share only the files required for the handoff. The folder can contain credentials, keys, and resource details. [Deployment files and handoff](OPERATIONS.md#deployment-files-and-handoff)
 
@@ -106,14 +116,16 @@ Keep using the original deployment folder. Prefer the complete resume command pr
 
 | What happened | What to check before continuing |
 | --- | --- |
+| **You saved the deployment files without deploying.** | Keep the original folder. Continue from it when the required checks and deployment prerequisites are ready, or use the generated README to hand off the deployment. |
 | **You paused during configuration.** | Resume from the same folder. The wizard restores confirmed inputs and returns to the unfinished step. |
 | **AWS denied a resource check.** | Use the read-only command shown by the wizard with the same AWS CLI identity. Check the target account and ask for the specific permission, or use the manual option when available. |
 | **The wizard could not check EKS.** | Use the displayed read-only checks from the deployment machine. A connection timeout points to network access. An authentication or permission error calls for checking the AWS identity and its Kubernetes access. Retry when the check returns the expected result, or run it from a machine that can reach the cluster. |
 | **Direct EKS Helm installation stopped.** | Resume to check the recorded target and live Helm status. Use **View read-only EKS and Helm check commands** if the state is unclear. When Helm reports a failed release, address the cause and use the installation retry offered by the wizard. |
+| **Helm installed Kafka, but its access Service is missing.** | Resume from the original folder. The wizard checks the installed release and offers the next applicable action for access and verification. |
 | **Helm installed Kafka, but the message test failed.** | Use the Kubernetes command shown with the error to inspect the verification Job. Resume and select **Retry verification for installed Kafka**. The wizard checks the existing release and runs a new temporary test. |
 | **Console accepted the request, but Kafka is still starting.** | Resume from the same folder to follow the saved cluster. If the creation result is unknown, check the task in Console before submitting again. |
 
-A nonzero exit status indicates a failure or interruption. A zero exit status does not necessarily mean Kafka is deployed: you may have saved the deployment files or paused. Look at the displayed result before connecting clients.
+A nonzero exit status indicates a failure or interruption. A zero exit status does not necessarily mean Kafka is deployed: you may have saved the deployment files or paused. Look at the displayed result before connecting clients. A saved plan is not a deployed cluster; a completed installation is not necessarily a successful client connection test.
 
 When an error stops the wizard, it shows the full path to `automq-diagnostics.jsonl` in the output folder. The log records the steps, checks, error categories, and durations. Resuming adds a session to the same file. If you need help, review and attach that file with the failure message and the action you were trying. Keep the rest of the deployment folder private. [AutoMQ Slack community](https://go.automq.com/slack) · [support@automq.com](mailto:support@automq.com)
 
