@@ -18,6 +18,7 @@ import unicodedata
 import uuid
 import warnings
 
+from error_presentation import ErrorPresentation
 from i18n import LANGUAGES, tr, use_language
 from core import (AWS, AWSReadError, AWSWriteError, Back, HOME_IMAGE_PATTERN, ManualEntry, RetryNode, SetupError, export, name_of, parse_home, policies,
                   private_zone_name, private_zone_reference,
@@ -451,33 +452,12 @@ class UI:
         diagnostics.record_error(error)
         fields = diagnostics.error_fields(error)
         code = fields.get('verification_phase') or fields.get('aws_code') or fields.get('category')
-        # Error cards (including expanded panels) display only the user-facing
-        # reason, recovery guidance, and allowlisted diagnostic codes.
-        diagnostic = tr('Diagnostic code: {0}', code) if code else None
-        reason = error.message if error.message.strip() else tr('The cause is unknown.')
+        presentation = ErrorPresentation.create(
+            title, reason=error.message, impact=error.impact,
+            recovery=(*error.recovery, *recovery), code=code)
         if hasattr(self.show, 'error_card'):
             from huh_ui import HuhForms
-            reasons = reason.splitlines()
-            actions = list(dict.fromkeys((*error.recovery, *recovery)))
-            lead = [error.impact] if error.impact else []
-            # Keep the first recovery action visible together with any safety-critical status.
-            summary = '\n'.join((*lead, *actions[:1]))
-            safe_details = (*reasons[1:], *((diagnostic,) if diagnostic else ()))
-            reason_detail = '\n'.join(safe_details)
-            notice = {
-                'title': title,
-                'sections': [
-                    {'heading': '• ' + tr('What caused it'), 'summary': reasons[0], 'detail': reason_detail,
-                     'plainDetail': reason_detail},
-                    {'heading': '→ ' + tr('How to continue'), 'summary': summary, 'detail': '\n'.join(actions[1:]),
-                     'plainDetail': '\n'.join(actions[1:])},
-                ],
-                'expandLabel': tr('▸ Expand'), 'collapseLabel': tr('▾ Collapse'),
-                'focusHint': tr('Tab  Focus error details'),
-                'keysHint': tr('Tab  Switch section · Enter  Expand or collapse · Esc  Return'),
-                'pageHint': tr('↑/↓ Scroll · PgUp/PgDn Page'),
-                'pageLabel': tr('Page {0} of {1}', '{page}', '{pages}'),
-            }
+            notice = presentation.card()
             interactive = expand and self.show.interactive and (
                 field_input or any(part['detail'] for part in notice['sections']))
             plain_field = (field_input and self.forms is None and self.read is _read_visible_line
@@ -490,17 +470,7 @@ class UI:
             if self.error_notice is None and not inline_form:
                 self.show.error_card(notice, expandable=False)
             return
-        self.notice_heading(title, 'error')
-        self.notice_heading(tr('What caused it'), 'reason')
-        self.explain(reason)
-        if diagnostic:
-            self.explain(diagnostic)
-        self.notice_heading(tr('How to continue'), 'recovery')
-        if error.impact:
-            self.explain(error.impact)
-        for action in dict.fromkeys((*error.recovery, *recovery)):
-            self.explain(action)
-        self.show('')
+        presentation.show_plain(self)
 
     def step_overview(self, text, *, supplementary=False):
         title = tr('Step overview')
