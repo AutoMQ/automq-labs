@@ -143,7 +143,10 @@ elif 'json' in args:
         print(os.environ['SETUP_TEST_KUBECTL_ERROR'], file=sys.stderr)
         raise SystemExit(1)
     name, status = {
-        'nodes': ('worker-a', {'conditions': [{'type': 'Ready', 'status': 'True'}]}),
+        'nodes': ('worker-a', {'conditions': [{'type': 'Ready', 'status': 'True'}],
+                               'capacity': {'cpu': '4', 'memory': 'fixture-secret'}}),
+        'nodepools.karpenter.sh': ('test-pool', {'resources': {'cpu': '4000m', 'memory': 'fixture-secret'}}),
+        'ec2nodeclasses.karpenter.k8s.aws': ('test-class', {'subnets': []}),
         'daemonsets': ('aws-node', {'numberReady': 1, 'desiredNumberScheduled': 1}),
         'deployments': ('aws-load-balancer-controller', {'availableReplicas': 1}),
         'csidrivers': ('ebs.csi.aws.com', {}),
@@ -154,6 +157,9 @@ elif 'json' in args:
         items[0]['metadata']['labels'] = {'node.kubernetes.io/instance-type': 'm7g.xlarge'}
         items[0]['spec'].update(taints=[{'key': 'dedicated', 'value': 'kafka', 'effect': 'NoSchedule'}],
                                 unschedulable=True)
+    if 'nodepools.karpenter.sh' in args:
+        items[0]['spec'].update(limits={'cpu': '12'}, template={'spec': {
+            'nodeClassRef': {'name': 'test-class'}, 'requirements': []}})
     if 'deployments' in args:
         items.append({'metadata': {'name': 'ebs-csi-controller'}, 'status': {'availableReplicas': 1}})
     print(json.dumps({'items': items}))
@@ -207,6 +213,15 @@ elif 'jsonpath={.metadata.annotations.eks\\\\.amazonaws\\\\.com/role-arn}' in ar
         self.assertTrue(node['spec']['unschedulable'])
         self.assertEqual(node['spec']['taints'][0]['effect'], 'NoSchedule')
         self.assertEqual(len(list(self.root.glob('*-evidence.json'))), 1)
+
+    def test_karpenter_evidence_includes_only_cpu_accounting_fields(self):
+        state = dict(fixture(), capacity_mode='karpenter')
+        self.assertEqual(self.run_script(evidence_command(self.root, state, cluster(), 'automq-eks')).returncode, 0)
+        output = (self.root / 'automq-eks-evidence.json').read_text()
+        data = json.loads(output)
+        self.assertEqual(data['nodepools']['items'][0]['status'], {'resources': {'cpu': '4000m'}})
+        self.assertEqual(data['nodes']['items'][0]['status']['capacity'], {'cpu': '4'})
+        self.assertNotIn('fixture-secret', output)
 
     def test_role_filter_checks_service_principal_and_service_account(self):
         state, target = fixture(), cluster()

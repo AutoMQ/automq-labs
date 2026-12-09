@@ -274,6 +274,14 @@ def write_bundle_readme(directory, resume, open_console, cleanup, signed, rbac_l
               f'[{tr("IAM administrator handoff")}](state/records/deployment-preparation/README.md)', '']
     if rbac_link:
         lines += [rbac_link, '']
+    checklist = directory / 'manual-verification' / 'README.md'
+    try:
+        has_checklist = checklist.is_file() and checklist.stat().st_size > 0
+    except OSError:
+        has_checklist = False
+    if has_checklist:
+        lines += [f'[{tr("Manual resource verification")}]({checklist.relative_to(root).as_posix()}) · '
+                  + tr('Check the AWS and Kubernetes settings entered manually.'), '']
     if (root / KAFKA_SCHEDULING_YAML).is_file():
         lines += [f'[{tr("Kafka scheduling YAML")}]({KAFKA_SCHEDULING_YAML}) · '
                   + tr('Review the placement rules included in the Kafka creation request.'), '']

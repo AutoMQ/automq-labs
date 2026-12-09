@@ -35,3 +35,9 @@ def current_language():
 def tr(message, *values):
     template = catalog(_language.get()).get(message, message)
     return template.format(*values) if values else template
+
+
+def setup_language_guidance():
+    return tr('Choose the interface language with --lang before starting. '
+              'You cannot switch languages while the wizard is running. '
+              'To use another language, start a new setup in a new output folder.')

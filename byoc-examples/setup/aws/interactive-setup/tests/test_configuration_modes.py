@@ -8,8 +8,10 @@ from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import Mock, patch
 
+from configuration_checkpoint import ConfigurationCheckpoint
 from core import AWSReadError, Back, ManualEntry
 from flows import AWSWizard
+from i18n import tr, use_language
 from setup import UI
 
 
@@ -96,6 +98,114 @@ class ManualJourneyUI(UI):
 
 
 class ConfigurationModeTests(unittest.TestCase):
+    def test_stable_option_id_keeps_legacy_choice_across_title_changes(self):
+        with TemporaryDirectory() as temp:
+            wizard = AWSWizard(Path(temp) / 'output', UI(show=lambda _: None))
+            with use_language('zh-CN'):
+                legacy_title = tr('How do you want to size Kafka?')
+            wizard.state['_choices'] = {legacy_title: 'plan'}
+            options = [('quick', 'Quick start'), ('plan', 'Plan capacity')]
+            with patch.object(wizard.ui, 'choose', side_effect=lambda title, fetch, label, identity, current, **kw: current):
+                self.assertEqual(wizard.option('Renamed sizing question', options,
+                                               option_id='kafka.sizing',
+                                               legacy_titles=('How do you want to size Kafka?',)), 'plan')
+                self.assertEqual(wizard.option('Another title', options, option_id='kafka.sizing'), 'plan')
+            self.assertEqual(wizard.state['_choices']['kafka.sizing'], 'plan')
+
+    def test_stable_option_precedence_and_invalid_value_after_checkpoint_restore(self):
+        title = 'How do you want to size Kafka?'
+        with use_language('zh-CN'):
+            translated = tr(title)
+        key = 'kafka.sizing'
+        options = [('plan', 'Plan capacity'), ('quick', 'Quick start')]
+        cases = [
+            ({title: 'quick'}, {}, 'quick'),
+            ({translated: 'quick'}, {}, 'quick'),
+            ({title: 'plan', key: 'quick'}, {('option', title): 'plan'}, 'quick'),
+            ({key: 'quick'}, {('option', key): 'plan'}, 'plan'),
+            ({title: 'quick'}, {('option', title): 'plan'}, 'plan'),
+            ({title: 'quick', key: 'removed'}, {}, None),
+        ]
+        for saved, draft, expected in cases:
+            with self.subTest(saved=saved, draft=draft), TemporaryDirectory() as temp:
+                folder = Path(temp) / 'output'
+                before = AWSWizard(folder, UI(show=lambda _: None))
+                before.nodes = ['sizing']
+                initial = {'_choices': saved.copy()}
+                before.state = initial.copy()
+                scope = before.input_scope('sizing', initial)
+                before.input_drafts[scope] = draft.copy()
+                checkpoint = ConfigurationCheckpoint(folder)
+                with use_language('zh-CN'):
+                    checkpoint.save(before, initial, 0)
+                lines = []
+                after = AWSWizard(folder, UI(show=lines.append), resume=True)
+                after.nodes = before.nodes[:]
+                _, index = checkpoint.restore(after)
+                self.assertEqual(index, 0)
+                after.ui.step_inputs = after.input_drafts[scope]
+                def select(label, fetch, format_row, identity, current, **kwargs):
+                    self.assertEqual(current[0] if current else None, expected)
+                    # The menu always requires a selection, even for an invalid old value.
+                    return next(row for row in fetch() if row[0] == 'quick')
+                with patch.object(after.ui, 'choose', side_effect=select) as choose:
+                    self.assertEqual(after.option('Renamed question', options,
+                                                  option_id=key, legacy_titles=(title,)), 'quick')
+                    choose.assert_called_once()
+                self.assertEqual(after.state['_choices'][key], 'quick')
+                for alias, value in saved.items():
+                    if alias != key:
+                        self.assertEqual(after.state['_choices'][alias], value)
+                if expected is None:
+                    self.assertTrue(any('no longer available' in line for line in lines))
+
+    def test_invalid_stable_option_requires_an_explicit_plain_menu_selection(self):
+        for language in ('en', 'zh-CN'):
+            with self.subTest(language=language), TemporaryDirectory() as temp, use_language(language):
+                answers = iter(['', '2'])
+                lines = []
+                ui = UI(read=lambda _: next(answers), show=lines.append)
+                wizard = AWSWizard(Path(temp) / 'output', ui, aws_factory=unexpected)
+                wizard.state['_choices'] = {'kafka.sizing': 'removed'}
+                selected = wizard.option(tr('How do you want to size Kafka?'),
+                                         [('plan', 'Plan capacity'), ('quick', 'Quick start')],
+                                         option_id='kafka.sizing')
+                self.assertEqual(selected, 'quick')
+                self.assertEqual(wizard.state['_choices']['kafka.sizing'], 'quick')
+                self.assertTrue(any(tr('Your saved selection is no longer available. Choose an available option to continue.')
+                                    in line for line in lines))
+
+    def test_stable_draft_does_not_read_legacy_titles(self):
+        with TemporaryDirectory() as temp:
+            wizard = AWSWizard(Path(temp) / 'output', UI(show=lambda _: None))
+            wizard.state['_choices'] = {'kafka.sizing': 'quick', 'Old title': 'plan'}
+            with patch.object(wizard.ui, 'remembered_input', wraps=wizard.ui.remembered_input) as remember, \
+                 patch.object(wizard.ui, 'choose', side_effect=lambda title, fetch, label, identity, current, **kw: current):
+                self.assertEqual(wizard.option('New title', [('plan', 'Plan'), ('quick', 'Quick')],
+                                               option_id='kafka.sizing', legacy_titles=('Old title',)), 'quick')
+                self.assertEqual([call.args[1] for call in remember.call_args_list], ['kafka.sizing'])
+
+    def test_migrated_planning_steps_store_stable_ids_in_all_modes(self):
+        for mode in ('new', 'existing', 'software'):
+            with self.subTest(mode=mode), TemporaryDirectory() as temp:
+                wizard = AWSWizard(Path(temp) / 'output', UI(show=lambda _: None), aws_factory=unexpected)
+                wizard.state.update(console_mode=mode, deploy_type='K8S')
+                with patch.object(wizard.ui, 'choose', side_effect=lambda title, fetch, label, identity, current, **kw: current):
+                    wizard.layout()
+                    wizard.sizing()
+                    if mode == 'software':
+                        wizard.software_wal()
+                        wal_key = 'kafka.direct_eks.wal'
+                    else:
+                        wizard.wal()
+                        wizard.schema()
+                        wal_key = 'kafka.console.wal'
+                saved = wizard.state['_choices']
+                self.assertEqual(saved['kafka.availability_zones'], '1')
+                self.assertEqual(saved['kafka.sizing'], 'quick')
+                self.assertIn(wal_key, saved)
+                self.assertEqual(saved.get('kafka.schema_registry'), 'off' if mode != 'software' else None)
+
     def test_revisited_steps_offer_previous_values_without_reusing_confirmation(self):
         for vpc_changes in (False, True):
             with self.subTest(vpc_changes=vpc_changes), TemporaryDirectory() as temp:
@@ -267,6 +377,10 @@ exit 254
                 self.assertEqual(state['deploy_type'], platform)
                 summary = '\n'.join(ui.messages)
                 self.assertNotRegex(summary, r'[\u3400-\u4dbf\u4e00-\u9fff]')
+                self.assertIn('Manual deployment handoff', summary)
+                self.assertIn('Deployment and verification are not confirmed by this handoff.', summary)
+                self.assertIn('Deployment file guide:', summary)
+                self.assertIn('--deploy-from', summary)
                 if console_mode == 'existing':
                     self.assertIn('The wizard submits the Kafka creation request through the existing Console OpenAPI.', summary)
                 else:
@@ -298,11 +412,13 @@ exit 254
                     self.assertEqual('instanceProfile' in plan['roles'][1], console_mode == 'new')
 
     def test_manual_direct_eks_exports_without_aws_credentials_or_tools(self):
-        for wal in ('s3', 'efs', 'fsx'):
+        for wal in ('s3', 'ebs', 'efs', 'fsx'):
             with self.subTest(wal=wal), TemporaryDirectory() as temp:
                 self.check_offline_direct_export(temp, wal)
+        with TemporaryDirectory() as temp:
+            self.check_offline_direct_export(temp, 'fsx', security_source='prepare')
 
-    def check_offline_direct_export(self, temp, wal):
+    def check_offline_direct_export(self, temp, wal, security_source='auto'):
         folder = Path(temp) / 'output'
         class Journey(ManualJourneyUI):
             def prompt(self, title, current=None, **kwargs):
@@ -320,15 +436,18 @@ exit 254
                     return 'sg-0123456789abcdef0'
                 if title == 'Peak Kafka write rate in MiB/s':
                     return '5'
+                if title == 'Kafka node instance type' and wal == 'ebs':
+                    return 'r6i.large'
                 return super().prompt(title, current, **kwargs)
 
         ui = Journey('K8S', 'software')
         ui.selections['Kafka WAL storage'] = wal
         ui.selections['How should Kafka’s metadata disk be configured?'] = 'manual'
-        if wal != 's3':
+        if wal in ('efs', 'fsx'):
             ui.selections['How many availability zones should the Kafka cluster run in?'] = '3'
         if wal == 'fsx':
             ui.selections['Kafka client security'] = 'SASL_SSL'
+            ui.selections['How should Kafka’s client security files be prepared?'] = security_source
         wizard = AWSWizard(folder, ui=ui, aws_factory=unexpected, home_reader=unexpected, organized=True)
         wizard.enable_configuration_modes()
 
@@ -347,6 +466,18 @@ exit 254
         self.assertTrue((folder / 'EKS-RBAC.md').is_file())
         plan = json.loads((folder / 'state' / 'records' / 'software-plan.json').read_text())
         self.assertEqual(plan['wal'], wal)
+        if wal == 'ebs':
+            values = json.loads((folder / 'helm' / 'values.json').read_text())
+            self.assertEqual(len(plan['placement']['zones']), 1)
+            self.assertEqual(plan['placement']['instanceType'], 'r6i.large')
+            self.assertIn('s3.wal.path=0@block:///dev/wal', values['global']['config'])
+            self.assertTrue(values['controller']['persistence']['wal']['enabled'])
+            self.assertTrue(values['broker']['persistence']['wal']['enabled'])
+            self.assertNotIn('extraVolumes', values)
+        if wal == 'fsx':
+            self.assertEqual(bool(plan.get('generateTestSecurity')), security_source == 'auto')
+            guide = (folder / 'kafka-client-security.md').read_text()
+            self.assertIn('test-only option' if security_source == 'auto' else 'create secret generic', guide)
         self.assertTrue(plan['createRole'])
         self.assertTrue(plan['manualChecksPending'])
         self.assertTrue((folder / 'iam' / 'prepare-kafka-identity.sh').is_file())
@@ -359,6 +490,9 @@ exit 254
         self.assertIn('--deploy-from', guide)
         summary = '\n'.join(ui.messages)
         self.assertNotRegex(guide + summary, r'[\u3400-\u4dbf\u4e00-\u9fff]')
+        self.assertIn('Manual deployment handoff', summary)
+        self.assertIn('Deployment and verification are not confirmed by this handoff.', summary)
+        self.assertIn(f'Deployment file guide: {folder.resolve() / "README.md"}', summary)
         self.assertIn('Kafka Pods run on worker nodes in the selected EKS cluster.', summary)
         self.assertNotIn('Console deploys Kafka Pods', summary)
         self.assertNotIn('Checking the wizard’s read-only AWS access', summary)
@@ -455,6 +589,31 @@ exit 254
                 self.assertNotIn('Choose optional discovery permissions', text)
                 probe.assert_called_once()
                 self.assertTrue((wizard.directory / 'discovery-read-policy.json').is_file())
+
+    def test_configuration_and_preflight_describe_distinct_decisions_without_skipping_options(self):
+        for mode in ('new', 'existing', 'software'):
+            with self.subTest(mode=mode), TemporaryDirectory() as temp:
+                answers = iter(['automatic', 'manual', ACCOUNT])
+                messages = []
+                wizard = AWSWizard(Path(temp) / 'output', ui=UI(read=lambda _: next(answers), show=messages.append))
+                wizard.configuration_mode()
+                self.assertEqual(wizard.state['configuration_mode'], 'automatic')
+                before = '\n'.join(messages)
+                self.assertIn('Manual entry only checks input formats.', before)
+                messages.clear()
+                wizard.state.update(home={'region': REGION}, deploy_type='K8S', console_mode=mode)
+                aws = Mock(region=REGION)
+                wizard.aws = aws
+                with patch('discovery_permissions.run_discovery_preflight', side_effect=unexpected):
+                    wizard.discovery_preflight()
+                after = '\n'.join(messages)
+                self.assertIn('You chose automatic discovery.', after)
+                self.assertIn('You can plan without AWS or Kubernetes permissions.', after)
+                self.assertNotIn('to export deployment files and IAM policies for an operator with access', after)
+                self.assertIn('Plan manually and export (no cloud permissions required)', after)
+                self.assertEqual(wizard.state['configuration_mode'], 'manual')
+                self.assertEqual(wizard.state['account'], ACCOUNT)
+                aws.read.assert_not_called()
 
     def test_preflight_can_switch_to_manual_planning_before_any_aws_checks(self):
         with TemporaryDirectory() as temp:

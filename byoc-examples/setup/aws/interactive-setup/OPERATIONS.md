@@ -1,10 +1,10 @@
 ---
-last_updated: 2026-12-08
+last_updated: 2026-12-09
 ---
 
 # AWS setup operations guide
 
-Use the [Quick Start](README.md) to launch the wizard. This guide covers manual configuration, handoff, access, and cleanup.
+Use the [setup wizard README](README.md) to choose a deployment mode and launch the wizard. This guide covers manual configuration, handoff, access, and cleanup.
 
 ## Terminal controls
 
@@ -18,7 +18,15 @@ Use `--ui plain` to keep numbered prompts or `--ui huh` to require interactive f
 
 ## Deployment files and handoff
 
-Open the generated deployment folder’s `README.md` for commands and handoff instructions. Review `iam/README.md` for the configure and create, run and maintain, and delete and uninstall policy groups. The default preparation attaches all reviewed policies so operators can continue to create and delete Kafka clusters through Console.
+Open the generated deployment folder’s `README.md` for commands and handoff instructions. The generated files reflect the choices you made for this deployment; they are not evidence that the resources have been created.
+
+| Mode | Handoff and continuation |
+| --- | --- |
+| New Console | Review the generated permission preparation and installation files, then the Kafka creation instructions. Keep installation and creation results in the original deployment folder for continuation. |
+| Existing Console | Review permission preparation and Kafka creation instructions. Skip Console installation. Keep the returned creation result for continuation. |
+| Direct EKS | Review Helm settings and the generated README. Complete any recorded manual checks with the appropriate operator before installation. Resume from the original folder to check the existing Helm release and choose the next verification or installation action. |
+
+For each handoff, distinguish the person preparing the deployment from the person executing it. Give the operator only the relevant generated files, and retain the original folder. For Console deployments, review `iam/README.md` for the configure and create, run and maintain, and delete and uninstall policy groups. The default preparation attaches all reviewed policies so operators can continue to create and delete Kafka clusters through Console.
 
 Keep the output folder outside the Git checkout. It can contain Console and AutoMQ Cloud credentials, TLS private keys, SSH keys, kubeconfig files and deployment records. Keep the original output for resume and uninstall. Share only the specific files needed for a handoff.
 
@@ -26,7 +34,7 @@ Newly generated `cleanup.sh` scripts use the wizard's uninstall preview and owne
 
 Use one terminal at a time for changes to the same deployment folder. The wizard, current uninstall entry point, and generated IAM preparation runner share a local lock. A new signed creation package uses the same lock when run from its original deployment folder. A copied preparation folder has its own lock, and a copied signed creation package keeps its own submission record. Return that record before continuing in the wizard.
 
-The output includes AWS CLI scripts and a Terraform configuration. Choose one entry point for the same reviewed deployment. Run `terraform -chdir=terraform init`, `terraform -chdir=terraform plan` and `terraform -chdir=terraform apply` from the output directory to use Terraform. Terraform calls the setup wizard for permission preparation, Console installation and Kafka creation through the Console OpenAPI. Keep the wizard available on the execution machine. `terraform/README.md` describes how to transfer the output and select the wizard executable. Terraform state records execution only. Use the setup wizard to uninstall the cloud resources.
+For Console deployments, the output can include AWS CLI scripts and a Terraform configuration. Choose one entry point for the same reviewed deployment. Run `terraform -chdir=terraform init`, `terraform -chdir=terraform plan` and `terraform -chdir=terraform apply` from the output directory to use Terraform. Terraform calls the setup wizard for permission preparation, Console installation and Kafka creation through the Console OpenAPI. Keep the wizard available on the execution machine. `terraform/README.md` describes how to transfer the output and select the wizard executable. Terraform state records execution only. Use the setup wizard to uninstall the cloud resources.
 
 ### Provide AWS resources
 
@@ -35,7 +43,7 @@ The output includes AWS CLI scripts and a Terraform configuration. Choose one en
 
 During configuration, go back to change an earlier choice. When you return to a step, press Enter to accept the previous input if it still applies to the current resources. The wizard asks you to confirm the checks again.
 
-Press Ctrl+C at a configuration prompt to pause. The wizard prints the unfinished step and a command with the full output path. Rerun that command, or repeat the original `--output` command on this machine. The wizard restores confirmed values and uses the language selected by the current command. The printed resume command includes the language option. To use a changed certificate or other input file, return to its step and select the file again.
+Press Ctrl+C at a configuration prompt to pause. The wizard prints the unfinished step and a command with the full output path. Rerun that command, or repeat the original `--output` command on this machine. The wizard restores confirmed values. Reuse the printed resume command, including its language option, to keep recorded check descriptions consistent. To use a changed certificate or other input file, return to its step and select the file again.
 
 The output directory is private to your user. During configuration, `.configuration-resume.private.json` contains the confirmed settings, including credentials already supplied. Keep this recovery file on this machine. The wizard removes it once the deployment files are ready to hand off. Older versions can resume from completed deployment files. An unfinished directory made by an older version has no configuration checkpoint and needs a fresh `--output` folder.
 
@@ -53,7 +61,7 @@ The guide checks VPC state and DNS when you select a VPC. After subnet selection
 
 At **Review and prepare the deployment**, run preparation in the wizard or send `state/records/deployment-preparation/` to the team that manages AWS and Kubernetes access. The generated `iam/README.md` links to each role’s policy files. To attach policies manually, create one IAM policy per permissions file and attach it to the named role. Apply the trust policy under the role’s trust relationships. Preparation verifies the policy files against `preparation-plan.json` before contacting AWS.
 
-Choose **Prepare IAM roles and deploy AutoMQ from this machine** to prepare permissions, install Console if needed, and submit the reviewed Kafka request. Choose **Console and Kafka IAM roles are ready. Continue deployment in the wizard** when you or another team already prepared the runtime roles. The wizard shows the executing identity’s permissions, checks the existing roles or reads a matching preparation receipt, then continues with installation and Kafka creation. An administrator can run `bash verify-deployment.sh` from the preparation directory to check existing permissions and return `preparation-result.json`. Choose **Exit the wizard to prepare IAM roles and deploy AutoMQ yourself** for the AWS CLI and Terraform handoff instructions. The wizard saves a receipt for each completed stage and uses the original output directory to resume.
+For a new Console, choose **Configure IAM, install Console and create Kafka**; for an existing Console, choose **Configure IAM and create Kafka through the existing Console**. When runtime roles are already prepared, choose **IAM roles ready · Install Console and create Kafka** or **IAM roles ready · Create Kafka through the existing Console**, as applicable. The wizard shows the executing identity’s permissions, checks the existing roles or reads a matching preparation receipt, then continues with installation and Kafka creation. An administrator can run `bash verify-deployment.sh` from the preparation directory to check existing permissions and return `preparation-result.json`. Choose **Keep the files and deploy later or hand off** for the AWS CLI and Terraform handoff instructions. The wizard saves a receipt for each completed stage and uses the original output directory to resume.
 
 For EKS, local execution checks Kubernetes API connectivity and the service account bindings for Console and Kafka. If the wizard can address every detected blocker, it shows one repair plan. Review the changes that apply to this deployment: dedicated identities in a separate deployment directory for occupied service accounts, or a persistent public endpoint rule for this machine’s direct IPv4 address (/32), or both. One confirmation lets the wizard apply them, wait for EKS, and retry preparation. The wizard checks the resulting receipt against the plan it actually ran. If a required check fails or a blocker needs help from an administrator (for example, a private endpoint with no route from this machine), the wizard explains what access is missing and provides the handoff command.
 
@@ -74,6 +82,20 @@ To resume an existing output folder, including one generated by an earlier wizar
 ```bash
 python3 setup.py --deploy-from /path/to/existing-output
 ```
+
+### Read the handoff and session result
+
+For a newly saved deployment plan, the **Manual deployment handoff** shows the actual deployment file guide path, operator guidance and the resume command for the original output folder. The guide contains the deployment-specific commands and any recorded checks. The handoff does not confirm deployment or verification. A resumed direct EKS session that you choose to pause shows the same guide location and original resume command. If the guide is missing, empty, not a regular file, or cannot be checked, the wizard reports that condition rather than presenting it as a usable file. The displayed path does not confirm the guide contents are valid.
+
+The session result distinguishes **Prepared**, **Paused**, **Completed**, **Finished**, **Failed** and **Interrupted**. See [Resume, troubleshoot, or get help](README.md#6-resume-troubleshoot-or-get-help) for the meaning and exit status of each. On failure, review the error and recovery instructions. If a shareable diagnostic log was saved, the wizard gives its full path and the AutoMQ support contacts. Normal exit and successful deployment do not print support requests.
+
+### Test SASL with TLS in EKS
+
+For a disposable direct EKS deployment using Chart 5.5.16, choose EKS-only client access, **SASL with TLS**, and **Generate certificates and credentials for a quick EKS-only test (recommended)**. After you confirm deployment, Helm generates the server certificate and password; the wizard creates a dedicated test client Secret and checks message delivery using TLS hostname verification. The saved security guide explains the named resources and permissions. No secret values are saved to the deployment files. This option is not for production or NLB access, which requires certificates valid for the actual client addresses.
+
+### Continue a direct EKS deployment
+
+Use the resume command printed by the wizard with the original output folder. The wizard checks the recorded Helm release (the installed instance of a Helm package) before offering a next action. If that status is unknown, it offers read-only checks. If Kafka is installed but its access Service is missing, follow the action offered for that state. If installation is complete but traffic verification has not passed, use **Retry verification for installed Kafka**. A previous successful EKS message test is shown as a previous result; it does not establish connectivity from your application network.
 
 ### Open Console from your computer
 
@@ -115,9 +137,11 @@ In the private DNS step, use a hosted zone you manage or press `c` to create one
 
 At **Choose a deployment method**, select **Install a new Console**, **Use an existing Console**, or **Deploy to EKS without Console**. For either Console option, sign in to AutoMQ Cloud and copy the full Docker command for the target AWS environment from **Environment Details → Installation Script**. For direct EKS deployment, follow the Helm instructions in the generated deployment README. [AutoMQ Cloud](https://console.automq.cloud) · [Install AutoMQ on AWS](https://docs.automq.com/automq-cloud/getting-started/install-byoc-environment/aws/install-automq-on-aws)
 
-The wizard defaults to English. Run `python3 setup.py --help` to see the language codes accepted by `--lang`. Menu action keys and AWS CLI parameters are the same in every language.
+The wizard defaults to English even if the operating system uses another language. Select Simplified Chinese explicitly with `--lang zh-CN` before starting. The running wizard has no language switch. Resume an unfinished setup with the original language option; the printed resume command includes it. If you launch with a different language, the current implementation uses that language for new interface text but retains the original recorded check descriptions. Existing deployment files are not translated just by resuming. To use a different language throughout, start a new setup in a new output folder. Menu action keys and AWS CLI parameters are the same in every language.
 
-At **Kafka cluster sizing**, choose **Quick start with three nodes** to evaluate Kafka. It defaults to S3 WAL and uses the smallest suitable instance profile available for the selected deployment. Selecting a file system WAL asks for peak write rate to size that file system.
+At **Kafka cluster sizing**, choose **Quick start with three nodes** to evaluate Kafka. It defaults to S3 WAL and uses the smallest suitable instance profile available for the selected deployment. Selecting a file system WAL asks for peak write rate to size that file system. For direct EKS in a single availability zone, EBS WAL creates a separate 20 GiB block disk per Kafka node using the selected EBS storage class; Kafka still stores long-term data in S3. A zone outage can cause loss of acknowledged writes not yet stored in S3. The wizard does not automatically remove EBS WAL volume claims at uninstall; follow the generated README to review them with your EKS administrator.
+
+For Karpenter, the EKS check compares the NodePool CPU limit, allocated CPU across *all* availability zones and the minimum additional matching nodes needed in the selected zones. A pool with enough total CPU for Kafka alone can still lack capacity for new nodes. If the saved evidence lacks current usage or is changing, the wizard reports the check as unverified. CPU headroom is only a lower-bound estimate, not a guarantee of unused capacity, memory, storage, scheduling or AWS instance availability. Direct EKS deployment also repeats the read-only CPU check before Helm installation when access permits.
 
 Choose **Plan capacity from workload** to estimate Kafka nodes and the instance type. Enter cluster-wide peak write and read rates in MiB/s and any additional replay traffic that overlaps the peak. The guide uses the selected WAL, instance profiles and available AWS or EKS capacity to recommend a starting configuration. Check the selected capacity and assumptions before generating the cluster request.
 
@@ -165,7 +189,7 @@ group to install a Helm Console and create a three-AZ EFS instance.
 
 ### Check Console and subscription readiness before creating Kafka
 
-Initialize the new Console and wait for its environment to show `ACTIVE` in AutoMQ Cloud. Confirm that the environment has an available UsageBased subscription or trial before submitting the Kafka creation request. Console writes environment metadata to the operations bucket, and AutoMQ Cloud reads it asynchronously. Console refreshes subscription information on a separate schedule.
+Initialize the new Console and wait for its environment to show `ACTIVE` in AutoMQ Cloud. Confirm that the environment has an available usage-based subscription or trial before submitting the Kafka creation request. Console writes environment metadata to the operations bucket, and AutoMQ Cloud reads it asynchronously. Console refreshes subscription information on a separate schedule.
 
 If the environment stays `INSTALLED`, check Console initialization, cross-account access to the operations bucket, and environment metadata synchronization. If Console returns `Instance.NoAvailableSubscription`, check the actual subscription or trial in AutoMQ Cloud and wait for Console to refresh it. The signed request package includes these checks in `BEFORE-CREATE.md` and saves the response for troubleshooting.
 

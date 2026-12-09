@@ -11,6 +11,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import urlparse
 from console import CONSOLE_EC2_INSTANCE_TYPE, PUBLIC_EC2_MODES
+from handoff import show_deployment_handoff
 from i18n import tr
 from deployment_layout import bundle_root, section_directory
 from setup import Wizard
@@ -137,8 +138,7 @@ class AWSWizard(SoftwareFlow, Wizard):
             'issuers of the client certificates.'
         ),
         'schema': (
-            'Enable Schema Registry if your applications need to register and retrieve schemas for Kafka '
-            'messages.'
+            'Schema Registry stores descriptions of Kafka message formats for producers and consumers.'
         ),
         'metrics_mode': (
             'To export Kafka metrics, choose how to authenticate to a Prometheus Remote Write endpoint.'
@@ -300,13 +300,36 @@ class AWSWizard(SoftwareFlow, Wizard):
             rules[key] = eks
         return rules.get(node, True)
 
-    def option(self, title, options, current=None):
-        saved=self.state.setdefault('_choices',{})
-        current=self.ui.remembered_input('option', title, saved.get(title, current))
-        choice=self.ui.choose(title, lambda: options, lambda x: tr(x[1]), lambda x: x[0],
-                              next((x for x in options if x[0] == current), options[0]), refresh=False)[0]
-        saved[title]=choice
-        self.ui.remember_input('option', title, choice)
+    def option(self, title, options, current=None, *, option_id=None, legacy_titles=()):
+        saved = self.state.setdefault('_choices', {})
+        key = option_id or title
+        missing = object()
+        remembered = self.ui.remembered_input('option', key, saved.get(key, missing))
+        if option_id and remembered is missing:
+            # Stable draft > stable saved value > legacy draft > legacy saved value.
+            # Canonical legacy titles precede their translations. Keep old
+            # records intact, and never let them override a stable value.
+            from i18n import catalog
+            aliases = tuple(dict.fromkeys(
+                alias for old_title in (*legacy_titles, title)
+                for alias in (old_title, catalog('zh-CN').get(old_title, old_title))
+            ))
+            for alias in aliases:
+                remembered = self.ui.remembered_input('option', alias, missing)
+                if remembered is not missing:
+                    break
+            if remembered is missing:
+                remembered = next((saved[alias] for alias in aliases if alias in saved), missing)
+        preferred = current if remembered is missing else remembered
+        selected = next((row for row in options if row[0] == preferred), None)
+        if option_id and remembered is not missing and selected is None:
+            self.ui.explain(tr('Your saved selection is no longer available. Choose an available option to continue.'))
+        elif selected is None:
+            selected = options[0]
+        choice = self.ui.choose(title, lambda: options, lambda row: tr(row[1]), lambda row: row[0],
+                                selected, refresh=False)[0]
+        saved[key] = choice
+        self.ui.remember_input('option', key, choice)
         record_named_choice(choice)
         return choice
 
@@ -552,7 +575,9 @@ class AWSWizard(SoftwareFlow, Wizard):
         self.ui.explain(tr('One availability zone is suitable for a trial when you can tolerate a zone outage. Choose three to spread the Kafka nodes across zones. The WAL choice also affects how writes are protected.'))
         options = [('1', tr('Single AZ')), ('3', tr('Three AZs'))]
         self.state['az_count'] = int(self.option(tr('How many availability zones should the Kafka cluster run in?'),
-                                                options, str(self.state.get('az_count', 1))))
+                                                options, str(self.state.get('az_count', 1)),
+                                                option_id='kafka.availability_zones',
+                                                legacy_titles=('How many availability zones should the Kafka cluster run in?',)))
 
     def network(self):
         az_count = self.state['az_count']
@@ -615,7 +640,8 @@ class AWSWizard(SoftwareFlow, Wizard):
 
     def sizing(self):
         mode = self.option(tr('How do you want to size Kafka?'),
-                           [('quick', 'Quick start with three nodes'), ('plan', 'Plan capacity from workload')])
+                           [('quick', 'Quick start with three nodes'), ('plan', 'Plan capacity from workload')],
+                           option_id='kafka.sizing', legacy_titles=('How do you want to size Kafka?',))
         self.state.update(sizing_mode=mode, node_count=3)
 
     def read_peak(self):
@@ -659,7 +685,8 @@ class AWSWizard(SoftwareFlow, Wizard):
         else:
             self.ui.explain(tr('File system WAL requires multiple availability zones. To use it, go back to Kafka cluster availability zones and select Three AZs.'))
         default_wal = 'S3WAL' if self.state.get('sizing_mode') == 'quick' else None
-        self.state['wal'] = self.option(tr('WAL storage'), options, self.state.get('wal', default_wal))
+        self.state['wal'] = self.option(tr('WAL storage'), options, self.state.get('wal', default_wal),
+                                        option_id='kafka.console.wal', legacy_titles=('WAL storage',))
 
     def wal_filesystems(self):
         options = [('EFS_PROVISIONED', 'EFS')]
@@ -687,7 +714,8 @@ class AWSWizard(SoftwareFlow, Wizard):
                                    filesystem_peak_limit('EFS_PROVISIONED')))
             self.ui.explain(tr('{0} meets the estimated peak write rate.', label))
         else:
-            kind = self.option(tr('File system'), options)
+            kind = self.option(tr('File system'), options,
+                               option_id='kafka.console.wal_filesystem', legacy_titles=('File system',))
         plan = filesystem(self.state['peak'], kind)
         self.state['filesystem'] = plan
         self.ui.explain(tr('Planned file systems: {0} · Throughput per file system: {1} MiB/s',
@@ -758,11 +786,14 @@ class AWSWizard(SoftwareFlow, Wizard):
     def instance_types_for_wal(self, candidates):
         wal = self.state.get('wal')
         if wal is None:
-            # Before storage is chosen, all direct EKS options share the S3 WAL instance list.
+            # The subnet check runs before direct EKS WAL selection. Accept any
+            # instance type eligible for a WAL offered in the selected layout.
             if self.state.get('console_mode') != 'software':
                 return candidates
-            wal = 'S3WAL'
-        return [item for item in candidates if wal in item.get('walModes', ())]
+            modes = {'S3WAL', 'EBSWAL'} if self.state.get('az_count') == 1 else {'S3WAL', 'FSWAL'}
+        else:
+            modes = {wal}
+        return [item for item in candidates if modes.intersection(item.get('walModes', ()))]
 
     def check_wal_instance_types(self, candidates, target, catalog):
         eligible = self.instance_types_for_wal(candidates)
@@ -1136,7 +1167,8 @@ class AWSWizard(SoftwareFlow, Wizard):
         self.state.setdefault('tls_material', {})['certificateAuthority'] = pem
 
     def schema(self):
-        self.state['schema'] = self.option(tr('Schema Registry'), [('off',tr('Disabled')),('on',tr('Enabled'))]) == 'on'
+        self.state['schema'] = self.option(tr('Schema Registry'), [('off', tr('Disabled')), ('on', tr('Enabled'))],
+                                           option_id='kafka.schema_registry', legacy_titles=('Schema Registry',)) == 'on'
 
     def metrics_mode(self):
         self.ui.explain(tr('Choose where Kafka sends operational metrics. Use AMP with AWS authentication, choose a method your own endpoint accepts, or leave export disabled.'))
@@ -2469,7 +2501,7 @@ class AWSWizard(SoftwareFlow, Wizard):
                 path = evidence_command(section_directory(self.directory, 'diagnostics'), dict(self.state, capacity_mode=mode), cluster, 'automq-eks')
                 return [VerificationCommand(
                     shlex.join(['bash', path.name]),
-                    tr('Open the JSON file printed by the script. In nodepools.items, find {0} and check that spec.template.spec.requirements allows {1}. Follow spec.template.spec.nodeClassRef.name to the matching entry in nodeclasses.items. Its status.subnets must include every selected Kafka subnet ID. Use spec.limits to check capacity with the EKS administrator.',
+                    tr('Open the JSON file printed by the script. In nodepools.items, find {0} and check that spec.template.spec.requirements allows {1}. Follow spec.template.spec.nodeClassRef.name to the matching entry in nodeclasses.items. Its status.subnets must include every selected Kafka subnet ID. Compare spec.limits.cpu with status.resources.cpu and count matching nodes in each selected availability zone. Ask the EKS administrator to check that the remaining CPU can accommodate the new nodes.',
                        values['name'], values['instance_type']),
                 )]
 
@@ -2568,7 +2600,8 @@ class AWSWizard(SoftwareFlow, Wizard):
         self.state.update(selection)
 
     def karpenter_compute_options(self, pool, evidence):
-        from eks import karpenter_cpu_limit, karpenter_instance_types
+        from eks import (check_karpenter_cpu_capacity, karpenter_cpu_limit,
+                         karpenter_cpu_status, karpenter_instance_types, nodepool_read_command)
 
         name = pool['metadata']['name']
         catalog = self.instance_catalog()
@@ -2593,7 +2626,24 @@ class AWSWizard(SoftwareFlow, Wizard):
                    name, f'{limit:g}', count, item['type'], item['cpu'], count * item['cpu']),
                 recovery=(tr('Choose another NodePool or ask the EKS administrator to raise the NodePool CPU limit.'),),
             )
-        return fitting, unchecked, capacity_types
+        zones = [row['AvailabilityZone'] for row in self.state['subnets']]
+        feasible, failures = [], []
+        for item, count in fitting:
+            status = karpenter_cpu_status(pool, evidence.get('nodes', {}).get('items'),
+                                          zones, item['type'], item['cpu'], count)
+            try:
+                check_karpenter_cpu_capacity(
+                    pool, status, item['type'],
+                    recovery=(nodepool_read_command(self.state['home']['region'], self.state['eks'], name),)
+                    if self.state.get('home', {}).get('region') and self.state.get('eks') else (),
+                )
+            except SetupError as error:
+                failures.append(error)
+            else:
+                feasible.append((item, count))
+        if not feasible:
+            raise failures[0]
+        return feasible, unchecked, capacity_types
 
     def check_current_managed_kafka_capacity(self, settings):
         from deployment_preparation import PreparationError
@@ -2877,6 +2927,12 @@ class AWSWizard(SoftwareFlow, Wizard):
             chosen, count = self.select_compute(tr('Instance types matching the checked NodePool requirements'), plans)
             self.ui.explain(tr('Kafka node instance type for NodePool {0}: {1}', name, chosen['type']))
             self.ui.explain(tr('Selected Kafka capacity: {0} nodes × {1}', count, chosen['type']))
+            from eks import check_karpenter_cpu_capacity, karpenter_cpu_status
+
+            cpu_status = karpenter_cpu_status(pool, data['nodes']['items'],
+                                              [row['AvailabilityZone'] for row in self.state['subnets']],
+                                              chosen['type'], chosen['cpu'], count)
+            self.ui.explain(check_karpenter_cpu_capacity(pool, cpu_status, chosen['type']))
             if capacity_types:
                 labels = {'on-demand': tr('On-Demand'), 'spot': tr('Spot'), 'reserved': tr('Capacity reservation')}
                 self.ui.explain(tr('EC2 capacity types allowed by {0} · {1}', name,
@@ -3549,7 +3605,8 @@ class AWSWizard(SoftwareFlow, Wizard):
         index = write_deployment_files(self.directory, resume=resume_command(self.directory))
         self.configuration_exported()
         self.ui.show(tr('Deployment files saved to {0}', bundle_root(self.directory)))
-        self.ui.show(tr('Deployment file guide: {0}', index))
+        if self.state.get('configuration_mode') != 'manual':
+            self.ui.show(tr('Deployment file guide: {0}', index))
         if bindings:
             from eks import SERVICE_ACCOUNT_YAML
 
@@ -3560,8 +3617,10 @@ class AWSWizard(SoftwareFlow, Wizard):
         if iam_guide.is_file():
             self.ui.show(tr('IAM review by deployment phase: {0}', iam_guide))
         if self.state.get('configuration_mode') == 'manual':
-            self.ui.explain(tr('To continue on a machine that has deployment access, copy this output folder and run the wizard with --deploy-from pointing to that folder. Verify the AutoMQ Cloud subscription or trial before deploying.'))
-            self.ui.show(resume_command(self.directory))
+            show_deployment_handoff(
+                self.ui, guide=index,
+                guidance=tr('To continue on a machine that has deployment access, copy this output folder and run the wizard with --deploy-from pointing to that folder. Verify the AutoMQ Cloud subscription or trial before deploying.'),
+                resume=resume_command(self.directory))
             return
         from final_deployment import finish_deployment
         finish_deployment(self.ui, self.directory)

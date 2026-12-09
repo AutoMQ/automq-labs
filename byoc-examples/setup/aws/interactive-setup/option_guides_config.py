@@ -34,6 +34,10 @@ GUIDES = {
     'How should Kafka’s client security files be prepared?': (
         '',
         {
+            'auto': (
+                'Choose this for a disposable SASL with TLS test inside EKS using Chart 5.5.16.',
+                'Helm creates test credentials and the wizard prepares a client Secret. Do not use this option for production or NLB access.',
+            ),
             'prepare': (
                 'Choose this when your Kubernetes Secrets are still pending. The wizard gives you copyable commands using the selected namespace and file names.',
                 '',
@@ -373,6 +377,27 @@ GUIDES = {
                 'rate fits a supported file system.',
                 'The wizard calculates file system throughput from peak writes. EKS uses EFS, while EC2 can also use '
                 'FSx for NetApp ONTAP where offered.',
+            ),
+        },
+    ),
+    'Kafka WAL storage': (
+        'The write-ahead log (WAL) stores writes before Kafka moves them to long-term storage.',
+        {
+            's3': (
+                'Choose this if you want Kafka to store its write-ahead log directly in S3.',
+                'Kafka does not need a shared file system for the WAL.',
+            ),
+            'ebs': (
+                'Choose EBS for a single-zone deployment if you want a dedicated block storage disk on each Kafka node.',
+                'Kafka writes the WAL to EBS and moves data to S3. An availability zone outage can cause loss of writes not yet stored in S3.',
+            ),
+            'efs': (
+                'Choose EFS for a three-zone deployment if your peak write rate fits the supported EFS limit.',
+                'The wizard calculates EFS throughput from your expected peak write rate.',
+            ),
+            'fsx': (
+                'Choose FSx for NetApp ONTAP for a three-zone deployment if your workload fits one supported volume.',
+                'The wizard calculates the required file system throughput from your expected peak write rate.',
             ),
         },
     ),

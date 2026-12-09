@@ -10,12 +10,13 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import Mock
 
 from test_setup import fixture
 from core import AWS, AWSReadError, export
 from flows import AWSWizard
 from i18n import catalog, tr, use_language
-from option_details import ACTION_GUIDES, CONSOLE_ACCESS, option_details
+from option_details import ACTION_GUIDES, CONSOLE_ACCESS, option_details, option_guide
 from option_guides_config import GUIDES as CONFIG_GUIDES
 from option_guides_deploy import GUIDES as DEPLOY_GUIDES
 from setup import UI, Wizard
@@ -34,6 +35,61 @@ class LanguageTests(unittest.TestCase):
         for detail in ACTION_GUIDES.values():
             for message in detail:
                 self.assertIn(message, messages)
+
+    def test_planning_option_guidance_is_complete_in_both_renderers_and_languages(self):
+        planning = {
+            'How many availability zones should the Kafka cluster run in?': ('1', '3'),
+            'How do you want to size Kafka?': ('quick', 'plan'),
+            'WAL storage': ('EBSWAL', 'S3WAL', 'FSWAL'),
+            'File system': ('EFS_PROVISIONED', 'ONTAP_V2'),
+            'Schema Registry': ('off', 'on'),
+            'Kafka WAL storage': ('s3', 'ebs', 'efs', 'fsx'),
+        }
+        for language in ('en', 'zh-CN'):
+            with use_language(language):
+                for title, identities in planning.items():
+                    with self.subTest(language=language, title=title):
+                        # Reorder identities and use the same label for every row.
+                        options = [(identity, 'Same label') for identity in reversed(identities)]
+                        guide = option_guide(tr(title), options)
+                        self.assertIsNotNone(guide)
+                        self.assertEqual(len(guide.entries), len(options))
+                        for index, ((identity, _), entry) in enumerate(zip(options, guide.entries), 1):
+                            original = option_guide(tr(title), [(identity, 'Same label')]).entries[0]
+                            self.assertEqual(entry['value'], str(index))
+                            self.assertEqual((entry['when'], entry['effect']), (original['when'], original['effect']))
+                            self.assertTrue(entry['when'] and entry['effect'])
+                        forms = Mock()
+                        ui = UI(show=lambda _: None, forms=forms)
+                        with ui.option_view(tr(title), options):
+                            self.assertEqual(forms.option_guide.entries, guide.entries)
+                            self.assertEqual(ui.step_views['options'], forms.option_guide.text_lines())
+
+    def test_schema_overview_explains_the_feature_before_option_guidance(self):
+        for language in ('en', 'zh-CN'):
+            with self.subTest(language=language), use_language(language):
+                overview = tr(AWSWizard.NODE_PURPOSES['schema'])
+                self.assertEqual(overview, tr('Schema Registry stores descriptions of Kafka message formats for producers and consumers.'))
+                guide = option_guide(tr('Schema Registry'), [('off', 'Disabled'), ('on', 'Enabled')])
+                self.assertTrue(all(row['when'] and row['effect'] for row in guide.entries))
+                self.assertNotIn(overview, guide.text_lines())
+
+    def test_plain_direct_wal_guidance_uses_the_same_order_without_changing_choice(self):
+        for language in ('en', 'zh-CN'):
+            with self.subTest(language=language), use_language(language):
+                options = [('fsx', 'Same label'), ('efs', 'Same label'), ('s3', 'Same label')]
+                title = tr('Kafka WAL storage')
+                guide = option_guide(title, options)
+                lines = []
+                answers = iter([':options', '2'])
+                ui = UI(lambda _: next(answers), lines.append)
+                selected, _ = ui.choose(title, lambda: options, lambda row: row[1],
+                                        lambda row: row[0], options[0], refresh=False)
+                self.assertEqual(selected, 'efs')
+                rendered = '\n'.join(lines)
+                for entry in guide.entries:
+                    self.assertIn(entry['when'], rendered)
+                    self.assertIn(entry['effect'], rendered)
 
     def test_option_details_for_dynamic_titles_and_shared_prompts(self):
         with use_language('zh-CN'):
@@ -100,6 +156,28 @@ class LanguageTests(unittest.TestCase):
         self.assertNotRegex(en, r'[\u3400-\u4dbf\u4e00-\u9fff]')
         self.assertIn('AWS AutoMQ 安装向导', zh)
         self.assertIn('--instance-configs', zh)
+        self.assertIn('fixed during a run', ' '.join(en.split()))
+        self.assertIn('运行期间不可切换', ' '.join(zh.split()))
+
+    def test_fresh_cli_keeps_the_launch_language_at_the_first_prompt(self):
+        setup = Path(inspect.getfile(Wizard))
+        with tempfile.TemporaryDirectory() as cwd:
+            for language, section in (('en', 'Step 1'), ('zh-CN', '第 1 步')):
+                with self.subTest(language=language):
+                    result = subprocess.run(
+                        [sys.executable, str(setup), '--lang', language, '--ui', 'plain',
+                         '--output', str(Path(cwd) / language)],
+                        input=':language\n', capture_output=True, text=True, timeout=10,
+                    )
+                    self.assertEqual(result.returncode, 130)
+                    self.assertIn(section, result.stdout)
+                    self.assertNotIn('Step 1' if language == 'zh-CN' else '第 1 步', result.stdout)
+                    self.assertNotIn('Step 2' if language == 'en' else '第 2 步', result.stdout)
+                    self.assertIn('You cannot switch languages while the wizard is running.'
+                                  if language == 'en' else '向导运行期间不可切换语言',
+                                  ' '.join(result.stdout.split()))
+                    self.assertNotIn('1. English', result.stdout)
+                    self.assertNotIn('1. 简体中文', result.stdout)
 
     def test_cli_quick_start_shows_commands_without_starting_setup(self):
         setup = Path(inspect.getfile(Wizard))
@@ -112,6 +190,12 @@ class LanguageTests(unittest.TestCase):
                                             env=environment)
                     self.assertEqual(result.stderr, '')
                     self.assertIn(heading, result.stdout)
+                    if flags:
+                        self.assertIn('向导运行期间不可切换语言', result.stdout)
+                        self.assertIn('新输出目录', result.stdout)
+                    else:
+                        self.assertIn('You cannot switch languages while the wizard is running.', result.stdout)
+                        self.assertIn('start a new setup in a new output folder', result.stdout)
                     if flags:
                         self.assertIn('--lang zh-CN --output', result.stdout)
                     else:

@@ -18,7 +18,8 @@ import unicodedata
 import uuid
 import warnings
 
-from i18n import LANGUAGES, tr, use_language
+from error_presentation import ErrorPresentation
+from i18n import LANGUAGES, setup_language_guidance, tr, use_language
 from core import (AWS, AWSReadError, AWSWriteError, Back, HOME_IMAGE_PATTERN, ManualEntry, RetryNode, SetupError, export, name_of, parse_home, policies,
                   private_zone_name, private_zone_reference,
                   new_api_credentials, role_commands, aws_command, tags, track_generated_files,
@@ -449,28 +450,14 @@ class UI:
 
     def show_error(self, title, error, *, recovery=(), expand=True, raw_input=False, field_input=False):
         diagnostics.record_error(error)
+        fields = diagnostics.error_fields(error)
+        code = fields.get('verification_phase') or fields.get('aws_code') or fields.get('category')
+        presentation = ErrorPresentation.create(
+            title, reason=error.message, impact=error.impact,
+            recovery=(*error.recovery, *recovery), code=code)
         if hasattr(self.show, 'error_card'):
             from huh_ui import HuhForms
-            reasons = error.message.splitlines() or ['']
-            actions = [*error.recovery, *recovery]
-            lead = [error.impact] if error.impact else []
-            # Keep the first recovery action visible together with any safety-critical status.
-            summary = '\n'.join((*lead, *actions[:1]))
-            reason_detail = '\n'.join((*reasons[1:], *error.details))
-            notice = {
-                'title': title,
-                'sections': [
-                    {'heading': '• ' + tr('What caused it'), 'summary': reasons[0], 'detail': reason_detail,
-                     'plainDetail': '\n'.join(reasons[1:])},
-                    {'heading': '→ ' + tr('How to continue'), 'summary': summary, 'detail': '\n'.join(actions[1:]),
-                     'plainDetail': '\n'.join(actions[1:])},
-                ],
-                'expandLabel': tr('▸ Expand'), 'collapseLabel': tr('▾ Collapse'),
-                'focusHint': tr('Tab  Focus error details'),
-                'keysHint': tr('Tab  Switch section · Enter  Expand or collapse · Esc  Return'),
-                'pageHint': tr('↑/↓ Scroll · PgUp/PgDn Page'),
-                'pageLabel': tr('Page {0} of {1}', '{page}', '{pages}'),
-            }
+            notice = presentation.card()
             interactive = expand and self.show.interactive and (
                 field_input or any(part['detail'] for part in notice['sections']))
             plain_field = (field_input and self.forms is None and self.read is _read_visible_line
@@ -483,15 +470,7 @@ class UI:
             if self.error_notice is None and not inline_form:
                 self.show.error_card(notice, expandable=False)
             return
-        self.notice_heading(title, 'error')
-        self.notice_heading(tr('What caused it'), 'reason')
-        self.explain(error.message)
-        self.notice_heading(tr('How to continue'), 'recovery')
-        if error.impact:
-            self.explain(error.impact)
-        for action in (*error.recovery, *recovery):
-            self.explain(action)
-        self.show('')
+        presentation.show_plain(self)
 
     def step_overview(self, text, *, supplementary=False):
         title = tr('Step overview')
@@ -1105,11 +1084,10 @@ class Wizard:
         console_mode = self.state['console_mode']
         policy_path = section_directory(self.directory, 'diagnostics') / 'discovery-read-policy.json'
         features = set(self.state.get('discovery_features', ()))
-        self.ui.explain(tr('You can plan without AWS or Kubernetes permissions. Enter and verify resource details '
-                           'manually to export deployment files and IAM policies for an operator with access.'))
-        self.ui.explain(tr('For automatic lookup and validation, the wizard uses the read permissions your AWS CLI '
-                           'identity already has. If a check needs more access, request that permission or enter '
-                           'and verify the value yourself.'))
+        self.ui.explain(tr('You chose automatic discovery. This step checks which reads your current AWS CLI identity '
+                           'can perform. If access is missing, request it or verify the resource manually.'))
+        self.ui.explain(tr('You can plan without AWS or Kubernetes permissions. Switch to manual planning if you '
+                           'prefer not to use cloud access.'))
         self.ui.explain(tr('If the wizard deploys from this machine, the executing identity needs permission for '
                            'the deployment. The wizard asks you to confirm before making changes.'))
         if console_mode == 'software':
@@ -1407,6 +1385,8 @@ class Wizard:
                     raise SetupError(tr('This configuration targets AWS account {0}. Switch the AWS CLI to that account and run the same resume command. Your confirmed steps are saved.', self.state.get('account')))
             if resume:
                 self.ui.explain(tr('Resuming configuration in {0}.', self.directory))
+                self.ui.explain(tr('Keep the original language option when resuming. '
+                                   'Changing --lang may leave recorded check descriptions in the earlier language.'))
             try:
                 return self._run_steps(initial, index)
             except (EOFError, KeyboardInterrupt):
@@ -2337,6 +2317,7 @@ def print_quick_start(language):
     print(tr('AutoMQ setup on AWS'))
     print()
     print(tr('Start setup with a new output folder. To resume or manage a deployment, use its original output folder.'))
+    print(setup_language_guidance())
     for label, flags in examples:
         print(f'\n{label}\n  {shlex.join([*localized_command, *flags])}')
 
@@ -2352,7 +2333,7 @@ def main(argv=None):
         parser = argparse.ArgumentParser(description=tr(__doc__), add_help=False, allow_abbrev=False)
         options = parser.add_argument_group(tr('Options'))
         options.add_argument('-h', '--help', action='help', help=tr('Show this help message and exit.'))
-        options.add_argument('--lang', choices=LANGUAGES, default='en', help=tr('Interface language (default: en)'))
+        options.add_argument('--lang', choices=LANGUAGES, default='en', help=tr('Interface language at launch (default: en; fixed during a run)'))
         options.add_argument('--ui', choices=('auto', 'huh', 'plain'), default='auto',
                              help=tr('Terminal forms (default: auto)'))
         mode = options.add_mutually_exclusive_group(required=True)
@@ -2390,8 +2371,7 @@ def main(argv=None):
 def run_setup(args):
     with diagnostics.diagnostic_session() as report:
         status = run_setup_workflow(args, report)
-        report.finish(status)
-        return status
+        return report.finish(status)
 
 
 def run_setup_workflow(args, report):

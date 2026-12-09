@@ -52,6 +52,8 @@ def export_manual_verification(directory, state):
         '# ' + tr('Manual resource verification'), '',
         tr('Target AWS account {0} · Region {1}', state['account'], region), '',
         status, '',
+        tr('Check descriptions retain the wording used when they were recorded. '
+           'If you change the wizard language, some descriptions may remain in the earlier language.'), '',
         tr('From this directory, run bash verify-manual-resources.sh with an authorized AWS CLI profile. For EKS checks, use a machine that can reach the Kubernetes API and has kubectl, Python 3 and read access.'),
         tr('Compare each result with the condition printed next to the command. The script reports command failures. Use the expected result to decide whether an AWS response is acceptable.'),
         '',
