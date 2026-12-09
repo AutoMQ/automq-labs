@@ -412,11 +412,13 @@ exit 254
                     self.assertEqual('instanceProfile' in plan['roles'][1], console_mode == 'new')
 
     def test_manual_direct_eks_exports_without_aws_credentials_or_tools(self):
-        for wal in ('s3', 'efs', 'fsx'):
+        for wal in ('s3', 'ebs', 'efs', 'fsx'):
             with self.subTest(wal=wal), TemporaryDirectory() as temp:
                 self.check_offline_direct_export(temp, wal)
+        with TemporaryDirectory() as temp:
+            self.check_offline_direct_export(temp, 'fsx', security_source='prepare')
 
-    def check_offline_direct_export(self, temp, wal):
+    def check_offline_direct_export(self, temp, wal, security_source='auto'):
         folder = Path(temp) / 'output'
         class Journey(ManualJourneyUI):
             def prompt(self, title, current=None, **kwargs):
@@ -434,15 +436,18 @@ exit 254
                     return 'sg-0123456789abcdef0'
                 if title == 'Peak Kafka write rate in MiB/s':
                     return '5'
+                if title == 'Kafka node instance type' and wal == 'ebs':
+                    return 'r6i.large'
                 return super().prompt(title, current, **kwargs)
 
         ui = Journey('K8S', 'software')
         ui.selections['Kafka WAL storage'] = wal
         ui.selections['How should Kafka’s metadata disk be configured?'] = 'manual'
-        if wal != 's3':
+        if wal in ('efs', 'fsx'):
             ui.selections['How many availability zones should the Kafka cluster run in?'] = '3'
         if wal == 'fsx':
             ui.selections['Kafka client security'] = 'SASL_SSL'
+            ui.selections['How should Kafka’s client security files be prepared?'] = security_source
         wizard = AWSWizard(folder, ui=ui, aws_factory=unexpected, home_reader=unexpected, organized=True)
         wizard.enable_configuration_modes()
 
@@ -461,6 +466,18 @@ exit 254
         self.assertTrue((folder / 'EKS-RBAC.md').is_file())
         plan = json.loads((folder / 'state' / 'records' / 'software-plan.json').read_text())
         self.assertEqual(plan['wal'], wal)
+        if wal == 'ebs':
+            values = json.loads((folder / 'helm' / 'values.json').read_text())
+            self.assertEqual(len(plan['placement']['zones']), 1)
+            self.assertEqual(plan['placement']['instanceType'], 'r6i.large')
+            self.assertIn('s3.wal.path=0@block:///dev/wal', values['global']['config'])
+            self.assertTrue(values['controller']['persistence']['wal']['enabled'])
+            self.assertTrue(values['broker']['persistence']['wal']['enabled'])
+            self.assertNotIn('extraVolumes', values)
+        if wal == 'fsx':
+            self.assertEqual(bool(plan.get('generateTestSecurity')), security_source == 'auto')
+            guide = (folder / 'kafka-client-security.md').read_text()
+            self.assertIn('test-only option' if security_source == 'auto' else 'create secret generic', guide)
         self.assertTrue(plan['createRole'])
         self.assertTrue(plan['manualChecksPending'])
         self.assertTrue((folder / 'iam' / 'prepare-kafka-identity.sh').is_file())

@@ -75,11 +75,15 @@ class SoftwareFlow:
         if self.state['az_count'] == 3:
             choices += [('efs', 'EFS WAL'), ('fsx', 'FSx for NetApp ONTAP WAL')]
         else:
+            choices.append(('ebs', 'EBS WAL'))
             self.ui.explain(tr('Choose three availability zones to configure file system WAL.'))
         mode = self.option(tr('Kafka WAL storage'), choices, self.state.get('software_fs'),
                            option_id='kafka.direct_eks.wal', legacy_titles=('Kafka WAL storage',))
-        self.state.update(wal='S3WAL' if mode == 's3' else 'FSWAL', software_fs=mode)
-        if mode == 's3':
+        self.state.update(wal={'s3': 'S3WAL', 'ebs': 'EBSWAL', 'efs': 'FSWAL', 'fsx': 'FSWAL'}[mode],
+                          software_fs=mode)
+        if mode == 'ebs':
+            self.ui.explain(tr('An availability zone outage can cause loss of writes acknowledged by EBS WAL before they reach S3.'))
+        if mode in ('s3', 'ebs'):
             return
         if 'peak' not in self.state:
             self.peak()
@@ -339,19 +343,38 @@ class SoftwareFlow:
         from deployment_layout import bundle_root
         from deployment_preparation import PreparationError, verify_eks_api
         from eks import get_kubernetes, update_kubeconfig
-        from software_deployment import (CLIENT_SECURITY_GUIDE, client_namespace_command, client_secret_commands,
-                                         verify_client_secrets)
+        from software_deployment import (CLIENT_SECURITY_GUIDE, automatic_test_security_names,
+                                         automatic_test_security_supported, client_namespace_command,
+                                         client_secret_commands, software_workload_name, verify_client_secrets)
 
         state = self.state
         namespace = state['namespace']
         cluster, region = state['eks'], state['home']['region']
         protocol = state['software_protocol']
-        self.ui.explain(tr('Use Secrets in namespace {0} for Kafka certificates and authentication. The wizard only asks for their names. Keep the private keys and client credentials on your own machine.', namespace))
-        source = self.option(tr('How should Kafka’s client security files be prepared?'), [
+        self.ui.explain(tr('Use Secrets in namespace {0} for Kafka certificates and authentication.', namespace))
+        auto_supported = automatic_test_security_supported(protocol, state['software_access_mode'],
+                                                          state['home']['softwareVersion'])
+        options = []
+        if auto_supported:
+            options.append(('auto', tr('Generate certificates and credentials for a quick EKS-only test (recommended)')))
+        else:
+            self.ui.explain(tr('Automatic test certificates require SASL with TLS, EKS-only access and Chart 5.5.16. For NLB or other configurations, provide certificates valid for the client addresses.'))
+        options.extend([
             ('prepare', tr('Show commands to prepare the Kafka TLS and authentication Secrets')),
             ('existing', tr('Use existing Kafka TLS and authentication Secrets')),
-        ], state.get('software_client_security_source'))
+        ])
+        source = self.option(tr('How should Kafka’s client security files be prepared?'), options,
+                             state.get('software_client_security_source'))
         state['software_client_security_source'] = source
+        if source == 'auto':
+            names = automatic_test_security_names(software_workload_name(state['name']))
+            state.update(software_tls=names['tls'], software_sasl=names['sasl'],
+                         software_client=names['clientSecret'], software_sasl_user='kafka-admin')
+            state.get('manual_confirmations', {}).pop(tr('Kafka TLS and authentication Secrets'), None)
+            self.ui.explain(tr('Helm will generate the server certificate and password after deployment is confirmed. The wizard will create the test client Secret and verify message delivery without disabling TLS hostname checks.'))
+            self.ui.show_planned_file(bundle_root(self.directory) / CLIENT_SECURITY_GUIDE)
+            return
+        self.ui.explain(tr('The wizard only asks for Secret names. Keep the private keys and client credentials on your own machine.'))
         if source == 'prepare':
             self.ui.explain(tr('Have your security administrator issue the TLS certificate for the advertised Kafka names, and provide the client configuration. Use the file names in the commands below.'))
         fields = [('software_tls', tr('Kafka TLS Secret name'), 'tls'),
@@ -559,6 +582,10 @@ class SoftwareFlow:
         claim_lookup = update_kubeconfig(region, cluster) + ' && ' + kubectl(cluster, '-n', namespace, 'get', 'pvc')
         title = tr('Storage class for Kafka metadata')
         self.ui.explain(tr('Kafka saves cluster information, such as topic definitions, on an EBS disk. A Kubernetes StorageClass tells EKS how to create that disk.'))
+        if wal == 'ebs':
+            from software_deployment import EBS_WAL_SIZE
+
+            self.ui.explain(tr('Kafka also uses this storage class to create a separate {0} EBS WAL disk for every Kafka node.', EBS_WAL_SIZE))
 
         def discover():
             with tempfile.TemporaryDirectory() as temp:

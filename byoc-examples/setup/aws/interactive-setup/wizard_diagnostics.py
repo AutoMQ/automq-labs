@@ -36,7 +36,7 @@ CHOICES = {
     'capacity_mode': {'managed', 'karpenter'},
     'sizing_mode': {'quick', 'plan'},
     'wal': {'S3WAL', 'FSWAL', 'EBSWAL'},
-    'software_fs': {'s3', 'efs', 'fsx'},
+    'software_fs': {'s3', 'ebs', 'efs', 'fsx'},
     'software_access_mode': {'cluster', 'nlb'},
     'software_protocol': {'PLAINTEXT', 'SASL_SSL', 'SSL'},
     'cluster_binding': {'pod', 'irsa'},
@@ -44,7 +44,7 @@ CHOICES = {
     'software_bucket_source': {'create', 'existing', 'manual'},
     'software_metadata_class_source': {'create', 'existing'},
     'software_service_account_source': {'create', 'existing'},
-    'software_client_security_source': {'prepare', 'existing'},
+    'software_client_security_source': {'auto', 'prepare', 'existing'},
 }
 AWS_CODES = {
     'AccessDenied', 'AccessDeniedException', 'UnauthorizedOperation', 'ExpiredToken',
@@ -55,13 +55,14 @@ AWS_CODES = {
 }
 OPTION_KEYS = {
     'new', 'existing', 'software', 'automatic', 'manual', 'auto', 'create', 'list', 'import',
-    'eks', 'K8S', 'IAAS', 'managed', 'karpenter', 'quick', 'plan', '1', '3', 's3', 'efs', 'fsx',
+    'eks', 'K8S', 'IAAS', 'managed', 'karpenter', 'quick', 'plan', '1', '3', 's3', 'ebs', 'efs', 'fsx',
     'EBSWAL', 'S3WAL', 'FSWAL', 'EFS_PROVISIONED', 'ONTAP_V2', 'cluster', 'nlb',
     'PLAINTEXT', 'SSL', 'SASL_SSL', 'irsa', 'pod', 'prepare', 'local', 'export', 'handoff',
     'retry', 'verified', 'later', 'current', 'reuse', 'public', 'private', 'select',
 }
 VERIFY_CODES = {'bootstrap-dns', 'bootstrap-tcp', 'wal', 'create-topic', 'produce', 'consume', 'access-service-missing',
                 'test-cleanup', 'job-cleanup'}
+DEPLOYMENT_CHECK_CODES = {'karpenter-cpu-capacity', 'helm-readiness-timeout'}
 ERROR_CATEGORIES = {
     'aws_error', 'aws_access', 'aws_auth', 'aws_network', 'aws_timeout', 'aws_credentials',
     'kube_access', 'kube_network', 'kube_error', 'kube_login', 'kube_tls',
@@ -123,6 +124,8 @@ def error_fields(error):
     code = getattr(error, 'diagnostic_code', None)
     if isinstance(code, str) and code in VERIFY_CODES:
         result['verification_phase'] = code
+    elif isinstance(code, str) and code in DEPLOYMENT_CHECK_CODES:
+        result['diagnostic_code'] = code
 
     # A code location helps support find validation messages without storing
     # the message, its interpolation arguments or a traceback.

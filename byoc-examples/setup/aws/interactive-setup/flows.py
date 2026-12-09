@@ -786,11 +786,14 @@ class AWSWizard(SoftwareFlow, Wizard):
     def instance_types_for_wal(self, candidates):
         wal = self.state.get('wal')
         if wal is None:
-            # Before storage is chosen, all direct EKS options share the S3 WAL instance list.
+            # The subnet check runs before direct EKS WAL selection. Accept any
+            # instance type eligible for a WAL offered in the selected layout.
             if self.state.get('console_mode') != 'software':
                 return candidates
-            wal = 'S3WAL'
-        return [item for item in candidates if wal in item.get('walModes', ())]
+            modes = {'S3WAL', 'EBSWAL'} if self.state.get('az_count') == 1 else {'S3WAL', 'FSWAL'}
+        else:
+            modes = {wal}
+        return [item for item in candidates if modes.intersection(item.get('walModes', ()))]
 
     def check_wal_instance_types(self, candidates, target, catalog):
         eligible = self.instance_types_for_wal(candidates)
@@ -2498,7 +2501,7 @@ class AWSWizard(SoftwareFlow, Wizard):
                 path = evidence_command(section_directory(self.directory, 'diagnostics'), dict(self.state, capacity_mode=mode), cluster, 'automq-eks')
                 return [VerificationCommand(
                     shlex.join(['bash', path.name]),
-                    tr('Open the JSON file printed by the script. In nodepools.items, find {0} and check that spec.template.spec.requirements allows {1}. Follow spec.template.spec.nodeClassRef.name to the matching entry in nodeclasses.items. Its status.subnets must include every selected Kafka subnet ID. Use spec.limits to check capacity with the EKS administrator.',
+                    tr('Open the JSON file printed by the script. In nodepools.items, find {0} and check that spec.template.spec.requirements allows {1}. Follow spec.template.spec.nodeClassRef.name to the matching entry in nodeclasses.items. Its status.subnets must include every selected Kafka subnet ID. Compare spec.limits.cpu with status.resources.cpu and count matching nodes in each selected availability zone. Ask the EKS administrator to check that the remaining CPU can accommodate the new nodes.',
                        values['name'], values['instance_type']),
                 )]
 
@@ -2597,7 +2600,8 @@ class AWSWizard(SoftwareFlow, Wizard):
         self.state.update(selection)
 
     def karpenter_compute_options(self, pool, evidence):
-        from eks import karpenter_cpu_limit, karpenter_instance_types
+        from eks import (check_karpenter_cpu_capacity, karpenter_cpu_limit,
+                         karpenter_cpu_status, karpenter_instance_types, nodepool_read_command)
 
         name = pool['metadata']['name']
         catalog = self.instance_catalog()
@@ -2622,7 +2626,24 @@ class AWSWizard(SoftwareFlow, Wizard):
                    name, f'{limit:g}', count, item['type'], item['cpu'], count * item['cpu']),
                 recovery=(tr('Choose another NodePool or ask the EKS administrator to raise the NodePool CPU limit.'),),
             )
-        return fitting, unchecked, capacity_types
+        zones = [row['AvailabilityZone'] for row in self.state['subnets']]
+        feasible, failures = [], []
+        for item, count in fitting:
+            status = karpenter_cpu_status(pool, evidence.get('nodes', {}).get('items'),
+                                          zones, item['type'], item['cpu'], count)
+            try:
+                check_karpenter_cpu_capacity(
+                    pool, status, item['type'],
+                    recovery=(nodepool_read_command(self.state['home']['region'], self.state['eks'], name),)
+                    if self.state.get('home', {}).get('region') and self.state.get('eks') else (),
+                )
+            except SetupError as error:
+                failures.append(error)
+            else:
+                feasible.append((item, count))
+        if not feasible:
+            raise failures[0]
+        return feasible, unchecked, capacity_types
 
     def check_current_managed_kafka_capacity(self, settings):
         from deployment_preparation import PreparationError
@@ -2906,6 +2927,12 @@ class AWSWizard(SoftwareFlow, Wizard):
             chosen, count = self.select_compute(tr('Instance types matching the checked NodePool requirements'), plans)
             self.ui.explain(tr('Kafka node instance type for NodePool {0}: {1}', name, chosen['type']))
             self.ui.explain(tr('Selected Kafka capacity: {0} nodes × {1}', count, chosen['type']))
+            from eks import check_karpenter_cpu_capacity, karpenter_cpu_status
+
+            cpu_status = karpenter_cpu_status(pool, data['nodes']['items'],
+                                              [row['AvailabilityZone'] for row in self.state['subnets']],
+                                              chosen['type'], chosen['cpu'], count)
+            self.ui.explain(check_karpenter_cpu_capacity(pool, cpu_status, chosen['type']))
             if capacity_types:
                 labels = {'on-demand': tr('On-Demand'), 'spot': tr('Spot'), 'reserved': tr('Capacity reservation')}
                 self.ui.explain(tr('EC2 capacity types allowed by {0} · {1}', name,

@@ -402,7 +402,13 @@ def evidence_command(directory,state,cluster,purpose):
                             section, keys = fields[kind]
                             values = obj.get(section, {})
                             row[section] = {key: values[key] for key in keys if key in values}
+                        if kind == 'nodepools':
+                            resources = obj.get('status', {}).get('resources', {})
+                            row['status'] = {'resources': {'cpu': resources['cpu']} if 'cpu' in resources else {}}
                         if kind == 'nodes':
+                            capacity = obj.get('status', {}).get('capacity', {})
+                            if 'cpu' in capacity:
+                                row['status']['capacity'] = {'cpu': capacity['cpu']}
                             row['metadata']['labels'] = obj['metadata'].get('labels', {})
                             spec = obj.get('spec', {})
                             row['spec'] = {'taints': spec.get('taints', []),
@@ -1118,16 +1124,91 @@ def karpenter_instance_types(pool, data, state, candidates):
     return matches, sorted(unchecked), capacity_types
 
 
+def cpu_quantity(value):
+    if isinstance(value, bool) or not isinstance(value, (str, int, float)):
+        raise ValueError()
+    quantity = str(value)
+    capacity = float(quantity.removesuffix('m')) / (1000 if quantity.endswith('m') else 1)
+    if not math.isfinite(capacity) or capacity < 0:
+        raise ValueError()
+    return capacity
+
+
 def karpenter_cpu_limit(pool):
     cpu = pool.get('spec', {}).get('limits', {}).get('cpu')
     if cpu is None:
         return math.inf
     try:
-        quantity = str(cpu)
-        capacity = float(quantity.removesuffix('m')) / (1000 if quantity.endswith('m') else 1)
-        if not math.isfinite(capacity) or capacity < 0:
-            raise ValueError()
-        return capacity
+        return cpu_quantity(cpu)
     except ValueError:
         raise SetupError(tr('The CPU limit in NodePool {0} could not be read as a Kubernetes CPU quantity. Ask the EKS administrator to correct the limit and collect fresh results, or choose another NodePool.',
                             pool['metadata']['name'])) from None
+
+
+class KarpenterCPUStatus(NamedTuple):
+    limit: float
+    used: float | None
+    matching: dict[str, int]
+    additional_nodes: int | None
+    required_cpu: float | None
+
+
+def karpenter_cpu_status(pool, nodes, zones, instance_type, instance_cpu, count):
+    """Compute an optimistic scale-out lower bound, not a scheduler reservation."""
+    limit = karpenter_cpu_limit(pool)
+    matching = dict.fromkeys(sorted(set(zones)), 0)
+    unknown = KarpenterCPUStatus(limit, None, matching, None, None)
+    if not matching or not isinstance(nodes, list):
+        return unknown
+    name = pool['metadata']['name']
+    try:
+        used = cpu_quantity(pool['status']['resources']['cpu'])
+        observed = 0
+        for node in nodes:
+            labels = node['metadata']['labels']
+            if labels.get('karpenter.sh/nodepool') != name:
+                continue
+            observed += cpu_quantity(node['status']['capacity']['cpu'])
+            zone = labels.get('topology.kubernetes.io/zone')
+            # Count even busy or not-yet-Ready matching nodes optimistically.
+            if zone in matching and labels.get('node.kubernetes.io/instance-type') == instance_type:
+                matching[zone] += 1
+        # Pool resource status includes provisioning NodeClaims, not just
+        # registered Nodes. A mismatch means the snapshot is changing/partial.
+        if not math.isclose(used, observed, rel_tol=0, abs_tol=0.001):
+            return KarpenterCPUStatus(limit, used, matching, None, None)
+    except (KeyError, AttributeError, TypeError, ValueError):
+        return unknown
+    per_zone, remainder = divmod(count, len(matching))
+    additional = (sum(max(0, per_zone - available) for available in matching.values())
+                  + max(0, remainder - sum(available > per_zone for available in matching.values())))
+    return KarpenterCPUStatus(limit, used, matching, additional, additional * instance_cpu)
+
+
+def karpenter_cpu_capacity_message(pool, status, instance_type):
+    name = pool['metadata']['name']
+    if math.isinf(status.limit):
+        return tr('NodePool {0} has no configured CPU limit. Actual free resources and scale-out capacity are not guaranteed.', name)
+    if status.required_cpu is None:
+        return tr('The current CPU usage of NodePool {0} could not be verified against the node inventory. Collect fresh EKS results or ask the administrator to check spec.limits.cpu and status.resources.cpu.', name)
+    zones = ', '.join(f'{zone}: {count}' for zone, count in status.matching.items())
+    summary = tr('NodePool {0}: CPU limit {1} vCPU, allocated {2} vCPU; matching {3} nodes by availability zone ({4}). At least {5} additional nodes ({6} vCPU) are needed.',
+                 name, f'{status.limit:g}', f'{status.used:g}', instance_type, zones,
+                 status.additional_nodes, f'{status.required_cpu:g}')
+    return summary
+
+
+def check_karpenter_cpu_capacity(pool, status, instance_type, *, recovery=()):
+    summary = karpenter_cpu_capacity_message(pool, status, instance_type)
+    if (math.isfinite(status.limit) and status.required_cpu is not None and status.required_cpu > 0
+            and status.used + status.required_cpu > status.limit):
+        minimum = status.used + status.required_cpu
+        raise SetupError(
+            summary + ' ' + tr('The current NodePool CPU limit cannot accommodate those additional nodes.'),
+            recovery=(tr('Choose another NodePool or availability-zone layout, free existing capacity, or ask the EKS administrator to raise the CPU limit to at least {0} vCPU for the current allocation. Collect fresh results before retrying.', f'{minimum:g}'),
+                      *recovery),
+            diagnostic_code='karpenter-cpu-capacity',
+        )
+    if status.required_cpu is not None and math.isfinite(status.limit):
+        summary += ' ' + tr('This is a minimum estimate; existing nodes may already be busy. CPU headroom does not guarantee scheduling or EC2 capacity.')
+    return summary

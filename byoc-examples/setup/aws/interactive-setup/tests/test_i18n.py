@@ -43,7 +43,7 @@ class LanguageTests(unittest.TestCase):
             'WAL storage': ('EBSWAL', 'S3WAL', 'FSWAL'),
             'File system': ('EFS_PROVISIONED', 'ONTAP_V2'),
             'Schema Registry': ('off', 'on'),
-            'Kafka WAL storage': ('s3', 'efs', 'fsx'),
+            'Kafka WAL storage': ('s3', 'ebs', 'efs', 'fsx'),
         }
         for language in ('en', 'zh-CN'):
             with use_language(language):

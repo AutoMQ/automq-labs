@@ -602,13 +602,12 @@ class EKSCapacityTests(unittest.TestCase):
         direct_types = {'m7g.xlarge', 'm7g.2xlarge', 'm7g.4xlarge'}
         for mode, platform in (('new', 'IAAS'), ('existing', 'K8S'), ('software', 'K8S')):
             for wal, expected in (('EBSWAL', block_types), ('S3WAL', direct_types), ('FSWAL', direct_types)):
-                if mode == 'software' and wal == 'EBSWAL':
-                    continue
+                zones = 1 if mode == 'software' and wal == 'EBSWAL' else 3
                 for sizing in ('quick', 'plan'):
                     with self.subTest(mode=mode, platform=platform, wal=wal, sizing=sizing), tempfile.TemporaryDirectory() as temp:
                         wizard = AWSWizard(Path(temp) / 'bundle')
                         wizard.state.update(console_mode=mode, deploy_type=platform, wal=wal, sizing_mode=sizing,
-                                            node_count=3, peak=10, read_peak=20, replay_peak=0, az_count=3)
+                                            node_count=3, peak=10, read_peak=20, replay_peak=0, az_count=zones)
                         plans = wizard.compute_options(wizard.instance_catalog())
                         self.assertEqual({item['type'] for item, _ in plans}, expected)
                         hint = wizard.instance_catalog_hint()

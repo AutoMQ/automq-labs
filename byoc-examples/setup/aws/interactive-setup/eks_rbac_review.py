@@ -37,6 +37,8 @@ def render_software_rbac(plan):
         rows.append((namespace, '`serviceaccounts`', 'get', tr('Verify the Kafka service account and its binding')))
     if plan['protocol'] != 'PLAINTEXT':
         rows.append((namespace, '`secrets`', 'get', tr('Verify the provided Kafka TLS and authentication Secrets')))
+    if plan.get('generateTestSecurity'):
+        rows.append((namespace, '`secrets`', 'create', tr('Create the dedicated Kafka test client Secret after Helm generates test credentials')))
     if plan['access'] == 'nlb':
         rows.append((namespace, '`services`', 'get, create, delete', tr('Manage the reviewed Kafka Network Load Balancer Service')))
     if plan['wal'] == 'efs':
@@ -49,6 +51,11 @@ def render_software_rbac(plan):
         rows.append((cluster, '`persistentvolumes`', 'get', tr('Verify the volume bound to the existing ONTAP claim')))
     if plan.get('eksScheduling'):
         rows.append((cluster, '`nodes`', 'list', tr('Recheck Kafka placement in the selected managed node group')))
+    else:
+        rows.extend((
+            (cluster, '`nodepools.karpenter.sh`', 'get', tr('Optional read-only check of current Karpenter CPU capacity before Helm installation')),
+            (cluster, '`nodes`', 'list', tr('Optional read-only inventory of matching Karpenter nodes')),
+        ))
     if plan.get('createMetadataClass'):
         rows.extend((
             (cluster, '`csidrivers.storage.k8s.io`', 'get', tr('Verify the EBS CSI driver before preparing Kafka storage')),
