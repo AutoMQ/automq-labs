@@ -58,7 +58,9 @@ class ResourceInventory:
                     'Effect': 'Allow', 'Principal': {'Service': 'ec2.amazonaws.com'}, 'Action': 'sts:AssumeRole'
                 }]}}
 
-    def read(self, service, operation, *args):
+    def read(self, service, operation, *args, timeout=None):
+        if timeout is not None:
+            assert 0 < timeout <= 15, timeout
         if operation not in AWS.ALLOWED[service]:
             raise AssertionError(f'Wizard attempted {service} {operation}')
         def s3_routes(table_id):
