@@ -3425,6 +3425,7 @@
   "Manual verification checklist: {0}": "人工核验清单 {0}",
   "Read-only AWS and Kubernetes verification script: {0}": "AWS 和 Kubernetes 只读核验脚本 {0}",
   "To continue on a machine that has deployment access, copy this output folder and run the wizard with --deploy-from pointing to that folder. Verify the AutoMQ Cloud subscription or trial before deploying.": "准备部署时，在有部署权限的机器上用 --deploy-from 指向这次的输出目录。先确认 AutoMQ Cloud 环境的订阅或试用可用。",
+  "Check descriptions retain the wording used when they were recorded. If you change the wizard language, some descriptions may remain in the earlier language.": "已保存的核验说明会保留记录时的原文。如果切换向导语言，部分说明可能仍使用之前的语言。",
   "Manual resource verification": "资源人工核验",
   "The records below were confirmed by the person configuring the wizard. Review each requirement against the AWS Console or the query output before deploying.": "下面记录了配置向导的人已确认的核验项。部署前可以用 AWS 控制台或只读脚本逐项复核。",
   "From this directory, run bash verify-manual-resources.sh with an authorized AWS CLI profile. For EKS checks, use a machine that can reach the Kubernetes API and has kubectl, Python 3 and read access.": "在此目录使用有查询权限的 AWS CLI 配置运行 bash verify-manual-resources.sh。若需核验 EKS，请在能访问 Kubernetes API 且具备读取权限、已安装 kubectl 和 Python 3 的机器上运行。",
