@@ -244,6 +244,32 @@ print('CHOICE=' + choice[0], flush=True)
         expect('CHOICE=local')
         self.assertEqual(process.wait(timeout=5), 0)
 
+    def test_planning_guidance_tracks_reordered_options_with_duplicate_labels(self):
+        code = '''
+from huh_ui import HuhForms
+from setup import UI
+
+ui = UI(forms=HuhForms.for_terminal('huh'))
+options = [('fsx', 'Same label'), ('efs', 'Same label'), ('s3', 'Same label')]
+choice = ui.choose('Kafka WAL storage', lambda: options, lambda row: row[1],
+                   lambda row: row[0], options[0], refresh=False)
+print('CHOICE=' + choice[0], flush=True)
+'''
+        process, expect, send, output = self.terminal(['-c', code], columns=110, no_color=True)
+        expect('[F3] Option details')
+        send(b'\x1b[B')
+        expect('> Same label')
+        send(b'\x1bOR')
+        expect('Options for Kafka WAL storage')
+        expect('The wizard calculates EFS throughput')
+        send(b'\x1b[B')
+        expect('Kafka does not need a shared file system for the WAL.')
+        send(b'\x1b')
+        expect('> Same label')
+        send(b'\r')
+        expect('CHOICE=efs')
+        self.assertEqual(process.wait(timeout=5), 0)
+
     def test_browsing_multiselect_guidance_preserves_checked_values(self):
         code = '''
 from huh_ui import HuhForms

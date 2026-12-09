@@ -10,12 +10,13 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import Mock
 
 from test_setup import fixture
 from core import AWS, AWSReadError, export
 from flows import AWSWizard
 from i18n import catalog, tr, use_language
-from option_details import ACTION_GUIDES, CONSOLE_ACCESS, option_details
+from option_details import ACTION_GUIDES, CONSOLE_ACCESS, option_details, option_guide
 from option_guides_config import GUIDES as CONFIG_GUIDES
 from option_guides_deploy import GUIDES as DEPLOY_GUIDES
 from setup import UI, Wizard
@@ -34,6 +35,52 @@ class LanguageTests(unittest.TestCase):
         for detail in ACTION_GUIDES.values():
             for message in detail:
                 self.assertIn(message, messages)
+
+    def test_planning_option_guidance_is_complete_in_both_renderers_and_languages(self):
+        planning = {
+            'How many availability zones should the Kafka cluster run in?': ('1', '3'),
+            'How do you want to size Kafka?': ('quick', 'plan'),
+            'WAL storage': ('EBSWAL', 'S3WAL', 'FSWAL'),
+            'File system': ('EFS_PROVISIONED', 'ONTAP_V2'),
+            'Schema Registry': ('off', 'on'),
+            'Kafka WAL storage': ('s3', 'efs', 'fsx'),
+        }
+        for language in ('en', 'zh-CN'):
+            with use_language(language):
+                for title, identities in planning.items():
+                    with self.subTest(language=language, title=title):
+                        # Reorder identities and use the same label for every row.
+                        options = [(identity, 'Same label') for identity in reversed(identities)]
+                        guide = option_guide(tr(title), options)
+                        self.assertIsNotNone(guide)
+                        self.assertEqual(len(guide.entries), len(options))
+                        for index, ((identity, _), entry) in enumerate(zip(options, guide.entries), 1):
+                            original = option_guide(tr(title), [(identity, 'Same label')]).entries[0]
+                            self.assertEqual(entry['value'], str(index))
+                            self.assertEqual((entry['when'], entry['effect']), (original['when'], original['effect']))
+                            self.assertTrue(entry['when'] and entry['effect'])
+                        forms = Mock()
+                        ui = UI(show=lambda _: None, forms=forms)
+                        with ui.option_view(tr(title), options):
+                            self.assertEqual(forms.option_guide.entries, guide.entries)
+                            self.assertEqual(ui.step_views['options'], forms.option_guide.text_lines())
+
+    def test_plain_direct_wal_guidance_uses_the_same_order_without_changing_choice(self):
+        for language in ('en', 'zh-CN'):
+            with self.subTest(language=language), use_language(language):
+                options = [('fsx', 'Same label'), ('efs', 'Same label'), ('s3', 'Same label')]
+                title = tr('Kafka WAL storage')
+                guide = option_guide(title, options)
+                lines = []
+                answers = iter([':options', '2'])
+                ui = UI(lambda _: next(answers), lines.append)
+                selected, _ = ui.choose(title, lambda: options, lambda row: row[1],
+                                        lambda row: row[0], options[0], refresh=False)
+                self.assertEqual(selected, 'efs')
+                rendered = '\n'.join(lines)
+                for entry in guide.entries:
+                    self.assertIn(entry['when'], rendered)
+                    self.assertIn(entry['effect'], rendered)
 
     def test_option_details_for_dynamic_titles_and_shared_prompts(self):
         with use_language('zh-CN'):

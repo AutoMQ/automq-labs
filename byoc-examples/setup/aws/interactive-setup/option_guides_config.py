@@ -376,6 +376,23 @@ GUIDES = {
             ),
         },
     ),
+    'Kafka WAL storage': (
+        'The write-ahead log (WAL) stores writes before Kafka moves them to long-term storage.',
+        {
+            's3': (
+                'Choose this if you want Kafka to store its write-ahead log directly in S3.',
+                'Kafka does not need a shared file system for the WAL.',
+            ),
+            'efs': (
+                'Choose EFS for a three-zone deployment if your peak write rate fits the supported EFS limit.',
+                'The wizard calculates EFS throughput from your expected peak write rate.',
+            ),
+            'fsx': (
+                'Choose FSx for NetApp ONTAP for a three-zone deployment if your workload fits one supported volume.',
+                'The wizard calculates the required file system throughput from your expected peak write rate.',
+            ),
+        },
+    ),
     'File system': (
         '',
         {

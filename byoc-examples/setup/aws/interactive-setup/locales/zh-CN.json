@@ -1,4 +1,10 @@
 {
+  "The write-ahead log (WAL) stores writes before Kafka moves them to long-term storage.": "预写日志（WAL）保存写入的数据，随后 Kafka 将数据转移到长期存储。",
+  "Kafka does not need a shared file system for the WAL.": "Kafka 的预写日志不需要共享文件系统。",
+  "Choose EFS for a three-zone deployment if your peak write rate fits the supported EFS limit.": "如果采用三个可用区部署，且峰值写入速率不超过 EFS 支持的上限，请选择 EFS。",
+  "The wizard calculates EFS throughput from your expected peak write rate.": "向导根据预计的峰值写入速率计算 EFS 吞吐量。",
+  "Choose FSx for NetApp ONTAP for a three-zone deployment if your workload fits one supported volume.": "如果采用三个可用区部署，且单个受支持的卷可满足负载需求，请选择 FSx for NetApp ONTAP。",
+  "The wizard calculates the required file system throughput from your expected peak write rate.": "向导根据预计的峰值写入速率计算所需的文件系统吞吐量。",
   "Session result: Finished. No deployment completion was reported.": "会话结果：已结束。未确认部署完成。",
   "Session result: Prepared. Deployment files are saved; deployment completion has not been verified.": "会话结果：已准备。部署文件已保存，尚未验证部署完成。",
   "Session result: Completed. The deployment passed its required checks.": "会话结果：已完成。部署已通过所需检查。",
