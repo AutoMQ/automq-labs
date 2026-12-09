@@ -701,6 +701,36 @@ fi
             from final_deployment import resume_command
             self.assertIn(resume_command(directory), messages)
 
+    def test_existing_handoff_reports_guide_status_without_changing_resume(self):
+        for offer_export in (False, True):
+            for contents in (None, '', 'Guide'):
+                with self.subTest(offer_export=offer_export, contents=contents), tempfile.TemporaryDirectory() as temp:
+                    root = Path(temp).resolve() / 'deployment'
+                    directory = create_bundle(root)
+                    export_software(directory, software_fixture())
+                    guide = root / 'README.md'
+                    if contents is None:
+                        guide.unlink()
+                    else:
+                        guide.write_text(contents)
+                    messages = []
+                    ui = UI(show=messages.append)
+                    ui.choose = Mock(return_value=('export', ''))
+                    with patch('software_deployment.select_software_resume_action', return_value='export'), \
+                         patch('software_deployment.SoftwareExecution') as execution:
+                        self.assertEqual(deploy_software(ui, directory, offer_export=offer_export), 0)
+                    execution.assert_not_called()
+                    status = ('Deployment file guide was not found' if contents is None else
+                              'Deployment file guide is empty' if not contents else 'Deployment file guide')
+                    self.assertIn(f'{status}: {guide}', messages)
+                    if not contents:
+                        self.assertNotIn(f'Deployment file guide: {guide}', messages)
+                    self.assertEqual('Deployment paused. Check the saved state before continuing.' in messages,
+                                     not offer_export)
+                    from final_deployment import resume_command
+                    self.assertIn(resume_command(directory), messages)
+                    self.assertNotIn('Deployment passed its required checks.', messages)
+
     def test_cli_resumes_direct_deployment_without_cloud_access_when_keeping_files(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp).resolve() / 'deployment'

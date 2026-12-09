@@ -31,3 +31,15 @@ class ErrorPresentationTests(unittest.TestCase):
                     cursor = content.index(value, cursor) + len(value)
                 self.assertEqual(content.count('Retry'), 1)
                 self.assertTrue(all(part['plainDetail'] == part['detail'] for part in sections))
+
+    def test_empty_reason_and_recovery_are_explicit_in_both_renderers(self):
+        for language in ('en', 'zh-CN'):
+            with self.subTest(language=language), use_language(language):
+                presentation = ErrorPresentation.create('Operation failed', reason=' ',
+                                                        impact='', recovery=())
+                card = presentation.card()
+                self.assertEqual(card['sections'][0]['summary'], tr('The cause is unknown.'))
+                self.assertEqual(card['sections'][1]['summary'], tr('No specific recovery instructions are available.'))
+                lines = []
+                presentation.show_plain(UI(show=lines.append))
+                self.assertIn(tr('No specific recovery instructions are available.'), lines)

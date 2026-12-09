@@ -65,6 +65,15 @@ class LanguageTests(unittest.TestCase):
                             self.assertEqual(forms.option_guide.entries, guide.entries)
                             self.assertEqual(ui.step_views['options'], forms.option_guide.text_lines())
 
+    def test_schema_overview_explains_the_feature_before_option_guidance(self):
+        for language in ('en', 'zh-CN'):
+            with self.subTest(language=language), use_language(language):
+                overview = tr(AWSWizard.NODE_PURPOSES['schema'])
+                self.assertEqual(overview, tr('Schema Registry stores descriptions of Kafka message formats for producers and consumers.'))
+                guide = option_guide(tr('Schema Registry'), [('off', 'Disabled'), ('on', 'Enabled')])
+                self.assertTrue(all(row['when'] and row['effect'] for row in guide.entries))
+                self.assertNotIn(overview, guide.text_lines())
+
     def test_plain_direct_wal_guidance_uses_the_same_order_without_changing_choice(self):
         for language in ('en', 'zh-CN'):
             with self.subTest(language=language), use_language(language):

@@ -138,8 +138,7 @@ class AWSWizard(SoftwareFlow, Wizard):
             'issuers of the client certificates.'
         ),
         'schema': (
-            'Enable Schema Registry if your applications need to register and retrieve schemas for Kafka '
-            'messages.'
+            'Schema Registry stores descriptions of Kafka message formats for producers and consumers.'
         ),
         'metrics_mode': (
             'To export Kafka metrics, choose how to authenticate to a Prometheus Remote Write endpoint.'

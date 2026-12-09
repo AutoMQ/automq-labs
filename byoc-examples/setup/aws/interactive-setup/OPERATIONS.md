@@ -85,7 +85,7 @@ python3 setup.py --deploy-from /path/to/existing-output
 
 ### Read the handoff and session result
 
-For a newly saved deployment plan, the **Manual deployment handoff** shows the actual deployment file guide path, operator guidance and the resume command for the original output folder. The guide contains the deployment-specific commands and any recorded checks. The handoff does not confirm deployment or verification. A resumed session that is paused after checking an existing deployment continues to show the original resume command.
+For a newly saved deployment plan, the **Manual deployment handoff** shows the actual deployment file guide path, operator guidance and the resume command for the original output folder. The guide contains the deployment-specific commands and any recorded checks. The handoff does not confirm deployment or verification. A resumed direct EKS session that you choose to pause shows the same guide location and original resume command. If the guide is missing or empty, the wizard reports that condition rather than presenting it as a usable file.
 
 The session result distinguishes **Prepared**, **Paused**, **Completed**, **Finished**, **Failed** and **Interrupted**. See [Resume, troubleshoot, or get help](README.md#6-resume-troubleshoot-or-get-help) for the meaning and exit status of each. On failure, review the error and recovery instructions. If a shareable diagnostic log was saved, the wizard gives its full path and the AutoMQ support contacts. Normal exit and successful deployment do not print support requests.
 

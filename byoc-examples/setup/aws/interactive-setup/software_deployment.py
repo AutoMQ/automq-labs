@@ -1105,13 +1105,10 @@ def deploy_software(ui, directory, *, offer_export=False):
             if choice == 'install':
                 show_software_install_guidance(ui, root, plan)
         if choice == 'export':
-            if offer_export and (root / 'README.md').is_file():
-                pause()
-                show_deployment_handoff(ui, guide=root / 'README.md',
-                                        guidance=tr('Review the deployment guide before handing the files to an operator.'),
-                                        resume=resume_command(directory))
-            else:
-                show_resume()
+            pause()
+            show_deployment_handoff(ui, guide=root / 'README.md',
+                                    guidance=tr('Review the deployment guide before handing the files to an operator.'),
+                                    resume=resume_command(directory), paused=not offer_export)
             if offer_export:
                 mark_prepared()
             return 0

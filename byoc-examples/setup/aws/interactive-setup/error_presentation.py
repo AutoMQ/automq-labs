@@ -20,9 +20,12 @@ class ErrorPresentation:
 
     @classmethod
     def create(cls, title, *, reason, impact, recovery, code=None):
+        actions = tuple(dict.fromkeys(action for action in recovery if action.strip()))
+        if not actions:
+            actions = (tr('No specific recovery instructions are available.'),)
         return cls(title, reason if reason.strip() else tr('The cause is unknown.'),
                    tr('Diagnostic code: {0}', code) if code else None,
-                   impact, tuple(dict.fromkeys(recovery)))
+                   impact, actions)
 
     def card(self):
         reasons = self.reason.splitlines()
