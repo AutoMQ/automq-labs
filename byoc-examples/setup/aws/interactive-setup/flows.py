@@ -11,6 +11,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import urlparse
 from console import CONSOLE_EC2_INSTANCE_TYPE, PUBLIC_EC2_MODES
+from handoff import show_deployment_handoff
 from i18n import tr
 from deployment_layout import bundle_root, section_directory
 from setup import Wizard
@@ -3578,7 +3579,8 @@ class AWSWizard(SoftwareFlow, Wizard):
         index = write_deployment_files(self.directory, resume=resume_command(self.directory))
         self.configuration_exported()
         self.ui.show(tr('Deployment files saved to {0}', bundle_root(self.directory)))
-        self.ui.show(tr('Deployment file guide: {0}', index))
+        if self.state.get('configuration_mode') != 'manual':
+            self.ui.show(tr('Deployment file guide: {0}', index))
         if bindings:
             from eks import SERVICE_ACCOUNT_YAML
 
@@ -3589,8 +3591,10 @@ class AWSWizard(SoftwareFlow, Wizard):
         if iam_guide.is_file():
             self.ui.show(tr('IAM review by deployment phase: {0}', iam_guide))
         if self.state.get('configuration_mode') == 'manual':
-            self.ui.explain(tr('To continue on a machine that has deployment access, copy this output folder and run the wizard with --deploy-from pointing to that folder. Verify the AutoMQ Cloud subscription or trial before deploying.'))
-            self.ui.show(resume_command(self.directory))
+            show_deployment_handoff(
+                self.ui, guide=index,
+                guidance=tr('To continue on a machine that has deployment access, copy this output folder and run the wizard with --deploy-from pointing to that folder. Verify the AutoMQ Cloud subscription or trial before deploying.'),
+                resume=resume_command(self.directory))
             return
         from final_deployment import finish_deployment
         finish_deployment(self.ui, self.directory)

@@ -31,6 +31,7 @@ from deployment_preparation import (DNS_CHECK_PREFIX, DNS_CHECK_REASONS, DNS_CHE
                                     dns_check_command, eks_endpoint_command, eks_probe_command, load_policy_files,
                                     kube_check_category, local_eks_route, prepare_eks_environment, private_dns_target, receipt_for, run,
                                     verify_eks_api, verify_preparation_account)
+from handoff import show_deployment_handoff
 from i18n import current_language, tr
 from progress import operation
 from step_info import EKS_ENDPOINT
@@ -1659,10 +1660,9 @@ def deployment_execution(ui, directory, review, request, receipt, start_local):
             export_terraform(directory)
         if missing_terraform or not guide.is_file():
             guide = write_deployment_files(directory, resume=resume_command(directory))
-        ui.show(tr('Deployment file guide: {0}', guide))
-        ui.explain(tr('Share the permission preparation directory with your IAM administrator. Use the AWS CLI scripts or Terraform instructions in the file guide to deploy.'))
-        ui.explain(tr('Resume this deployment from its saved choices with the following command.'))
-        ui.show(resume_command(directory))
+        show_deployment_handoff(ui, guide=guide,
+                                guidance=tr('Share the permission preparation directory with your IAM administrator. Use the AWS CLI scripts or Terraform instructions in the file guide to deploy.'),
+                                resume=resume_command(directory))
         mark_prepared()
         return None
     save_execution_choice(path, digest, mode, allow_endpoint_repair=endpoint_scope and not start_local)

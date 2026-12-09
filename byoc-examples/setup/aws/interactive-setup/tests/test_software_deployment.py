@@ -683,6 +683,24 @@ fi
             self.assertIn('Helm release software-test in namespace software-test of EKS cluster test-eks', message)
             self.assertIn('Kubernetes Job', message)
 
+    def test_fresh_software_handoff_shows_saved_guide_and_original_resume(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp).resolve() / 'deployment'
+            directory = create_bundle(root)
+            export_software(directory, software_fixture())
+            messages = []
+            ui = UI(show=messages.append)
+            ui.choose = Mock(return_value=('export', ''))
+            with patch('software_deployment.SoftwareExecution') as execution:
+                self.assertEqual(deploy_software(ui, directory, offer_export=True), 0)
+            execution.assert_not_called()
+            self.assertIn('Manual deployment handoff', messages)
+            self.assertIn('Deployment and verification are not confirmed by this handoff.', messages)
+            self.assertIn(f'Deployment file guide: {root / "README.md"}', messages)
+            self.assertTrue((root / "README.md").is_file())
+            from final_deployment import resume_command
+            self.assertIn(resume_command(directory), messages)
+
     def test_cli_resumes_direct_deployment_without_cloud_access_when_keeping_files(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp).resolve() / 'deployment'

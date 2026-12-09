@@ -191,6 +191,8 @@ printf 201""")
         self.assertIn('Configure IAM and create Kafka through the existing Console', menu)
         self.assertIn('Keep the files and deploy later or hand off', menu)
         self.assertIn(f'Deployment file guide: {self.root.resolve() / "deployment-files.md"}', self.messages)
+        self.assertIn('Manual deployment handoff', self.messages)
+        self.assertIn('Deployment and verification are not confirmed by this handoff.', self.messages)
         hint = self.messages.index('Resume this deployment from its saved choices with the following command.')
         self.assertEqual(shlex.split(self.messages[hint + 1])[-2:], ['--deploy-from', str(self.root.resolve())])
 

@@ -19,6 +19,7 @@ from deployment_preparation import (
 from eks import (EBS_CSI_DRIVER, SERVICE_ACCOUNT_YAML, chart_affinities, ebs_storage_class, get_kubernetes,
                  helm_zone_spread, kafka_scheduling_artifact, kubectl, update_kubeconfig, verify_kubernetes_storage,
                  verify_wal_storage, workload_identity_trust, workload_trust_matches)
+from handoff import show_deployment_handoff
 from i18n import tr
 from model import supports_direct_helm_version
 from wizard_diagnostics import mark_completed, mark_prepared, pause, record_event, safe_choices
@@ -1104,7 +1105,13 @@ def deploy_software(ui, directory, *, offer_export=False):
             if choice == 'install':
                 show_software_install_guidance(ui, root, plan)
         if choice == 'export':
-            show_resume()
+            if offer_export and (root / 'README.md').is_file():
+                pause()
+                show_deployment_handoff(ui, guide=root / 'README.md',
+                                        guidance=tr('Review the deployment guide before handing the files to an operator.'),
+                                        resume=resume_command(directory))
+            else:
+                show_resume()
             if offer_export:
                 mark_prepared()
             return 0

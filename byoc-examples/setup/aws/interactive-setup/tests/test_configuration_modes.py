@@ -377,6 +377,10 @@ exit 254
                 self.assertEqual(state['deploy_type'], platform)
                 summary = '\n'.join(ui.messages)
                 self.assertNotRegex(summary, r'[\u3400-\u4dbf\u4e00-\u9fff]')
+                self.assertIn('Manual deployment handoff', summary)
+                self.assertIn('Deployment and verification are not confirmed by this handoff.', summary)
+                self.assertIn('Deployment file guide:', summary)
+                self.assertIn('--deploy-from', summary)
                 if console_mode == 'existing':
                     self.assertIn('The wizard submits the Kafka creation request through the existing Console OpenAPI.', summary)
                 else:
@@ -469,6 +473,9 @@ exit 254
         self.assertIn('--deploy-from', guide)
         summary = '\n'.join(ui.messages)
         self.assertNotRegex(guide + summary, r'[\u3400-\u4dbf\u4e00-\u9fff]')
+        self.assertIn('Manual deployment handoff', summary)
+        self.assertIn('Deployment and verification are not confirmed by this handoff.', summary)
+        self.assertIn(f'Deployment file guide: {folder.resolve() / "README.md"}', summary)
         self.assertIn('Kafka Pods run on worker nodes in the selected EKS cluster.', summary)
         self.assertNotIn('Console deploys Kafka Pods', summary)
         self.assertNotIn('Checking the wizard’s read-only AWS access', summary)
