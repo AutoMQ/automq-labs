@@ -1,12 +1,12 @@
 # OCI WAL 清理工具
 
-清理 AutoMQ 已完成 Trim 的历史 WAL 对象。仅支持单 Epoch、未分片、文件名为 `start-end` 的 V1 WAL。工具会校验持久化 Trim 上限，并在删除时通过 `If-Match` 核对 ETag。
+先隔离已完成 Trim 的 WAL 对象，观察 7 天后再手动删除。仅支持单 Epoch、未分片、文件名为 `start-end` 的 V1 WAL。
 
-**升级、故障切换或恢复期间请暂停清理。** 执行 `delete` 会删除清单中所有通过校验的对象，无法撤销。
+**升级、故障切换或恢复期间请暂停操作。** 对象移出原目录后，Broker 恢复时将无法读取它们。工具会检查活动 WAL 的起点和连续性。
 
 ## 准备
 
-需要 Python 3.11 或更高版本。预览需要列举和读取对象的权限，执行还需要删除权限。
+使用 Linux 或 macOS 和 Python 3.11 以上版本。确认桶支持 OCI 原生重命名。预览需要列举和读取权限，隔离和恢复需要重命名权限，最终清理需要删除权限。
 
 ~~~bash
 python3 -m pip install oci==2.194.0
@@ -41,24 +41,41 @@ python3 -m pip install oci==2.194.0
 }
 ~~~
 
-## 执行
+## 隔离和删除
 
-1. 生成只读扫描清单 `plan.jsonl`。核对目标桶和各节点候选数量。若总数为零，结束操作。
+使用新版工具重新生成清单。将 `scope.json`、`plan.jsonl` 和移动时生成的 `plan.jsonl.sqlite` 保存在同一台主机的持久目录中。后续操作依赖这些文件。请勿并发运行或修改文件。
+
+1. 生成只读清单。核对桶名、节点和候选数量。若总数为零，结束操作。
 
 ~~~bash
 python3 cleanup_wal.py plan
 ~~~
 
-2. 确认集群正常后，输入实际桶名。工具会重新扫描并删除清单中通过校验的对象。
+2. 确认集群正常，且桶的生命周期规则不会提前清除 `wal-quarantine/` 下的对象。将候选对象移入同一桶的独立隔离目录。
+
+~~~bash
+python3 cleanup_wal.py move --confirm-bucket '<桶名>'
+~~~
+
+3. 记录隔离目录、对象数量和最早可删除时间。工具核对隔离对象后，按 OCI 服务端时间开始计时。观察 7 天，检查生产、消费以及 Broker 的 WAL 和恢复日志。
+4. 观察期满且集群正常时，手动删除本批隔离对象。工具不会自动删除。开始删除后无法完整恢复。
 
 ~~~bash
 python3 cleanup_wal.py delete --confirm-bucket '<桶名>'
 ~~~
 
-3. 重新扫描，确认各节点均显示 `candidates=0`。
+5. 确认命令成功并输出 `delete count=`。工具已核对隔离目录为空。用新文件名重新扫描，确认各节点均显示 `candidates=0`。
 
 ~~~bash
 python3 cleanup_wal.py plan --plan after.jsonl
 ~~~
 
-扫描不会覆盖已有清单。网络中断或限流解除后，使用原清单重跑删除命令。遇到 HTTP 412、Epoch 变化或校验失败时，停止操作并核对清理范围。
+## 中断与恢复
+
+网络中断或限流解除后，使用原文件重跑中断的命令。遇到 Epoch 变化、活动 WAL 缺口、HTTP 412 或校验失败时，停止操作并联系 AutoMQ。
+
+删除前，如需撤回隔离，请先与 AutoMQ 确认恢复窗口。以下命令将本批隔离对象移回原路径，遇到同名对象会停止。确认命令成功并输出 `restore count=`。
+
+~~~bash
+python3 cleanup_wal.py restore --confirm-bucket '<桶名>'
+~~~
