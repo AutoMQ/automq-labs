@@ -8,7 +8,6 @@ import os
 import queue
 import random
 import re
-import secrets
 import sqlite3
 import struct
 import sys
@@ -18,7 +17,6 @@ import time
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from contextlib import closing
 from datetime import UTC, datetime, timedelta
-from email.utils import parsedate_to_datetime
 
 import oci
 
@@ -39,9 +37,7 @@ def parse_args(argv):
     commands = parser.add_subparsers(dest="command", required=True)
     for name, desc in [
         ("plan", "只读扫描并新建清单"),
-        ("move", "将清单中的对象移入隔离目录"),
-        ("restore", "将尚未删除的隔离对象移回原位"),
-        ("delete", "观察满七天后删除隔离对象"),
+        ("delete", "直接批量删除清单中通过复核的 WAL 对象，无法撤销"),
     ]:
         sub = commands.add_parser(name, help=desc, description=desc, allow_abbrev=False)
         sub.add_argument(
@@ -55,19 +51,24 @@ def parse_args(argv):
         sub.add_argument(
             "--plan", default="plan.jsonl", help="清单文件，默认 plan.jsonl"
         )
-        if name != "plan":
+        if name == "delete":
+            sub.add_argument(
+                "--batch-size", type=int, default=50, help="每批对象数，默认 50"
+            )
             sub.add_argument("--workers", type=int, default=4, help="并发数，默认 4")
             sub.add_argument(
                 "--qps",
                 type=int,
-                default=10,
-                help="所有线程每秒写请求总上限，含重试，默认 10",
+                default=2,
+                help="所有线程每秒批量请求上限，含重试，默认 2",
             )
     args = parser.parse_args(argv)
     if args.command != "plan" and not (
-        1 <= args.workers <= 64 and 1 <= args.qps <= 1000
+        1 <= args.batch_size <= 100
+        and 1 <= args.workers <= 64
+        and 1 <= args.qps <= 1000
     ):
-        parser.error("并发数范围为 1–64，QPS 范围为 1–1000")
+        parser.error("每批对象数范围为 1–100，并发数范围为 1–64，QPS 范围为 1–1000")
     with open(args.scope, encoding="utf-8") as f:
         scope = json.load(f)
     required = {"region", "cutoff", "limits"}
@@ -272,7 +273,8 @@ def line(obj):
 def plan_header(args):
     return line(
         {
-            "version": 4,
+            "version": 5,
+            "action": "direct-delete",
             "namespace": args.namespace,
             "bucket": args.bucket,
             "region": args.region,
@@ -291,7 +293,6 @@ def preview(db, args):
         for key, size, tag, date, md5 in db.execute(
             "SELECT key,size,etag,stamp,md5 FROM objects WHERE eligible=1 ORDER BY scope,start"
         ):
-            check(md5, f"无法验证隔离前后的内容 {key}")
             data = line(
                 {
                     "MD5": md5,
@@ -319,7 +320,7 @@ def reconcile(db, args):
         for pos, data in enumerate(src, 1):
             if data == line({"checksum": sha.hexdigest()}):
                 check(not src.read(1), "清单末尾存在额外内容")
-                return sha.hexdigest()
+                return
             sha.update(data)
             obj = json.loads(data)
             key = obj["Key"]
@@ -327,9 +328,10 @@ def reconcile(db, args):
                 "SELECT size,etag,stamp,eligible,md5 FROM objects WHERE key=?", (key,)
             ).fetchone()
             expected = (obj["Size"], obj["ETag"], obj["LastModified"], 1, obj["MD5"])
-            if row and args.command == "move":
-                check(row == expected, f"原对象已变化 {key}")
-            check(obj["MD5"] and ETAG.fullmatch(obj["ETag"]), "清单缺少对象标识")
+            if row is None:
+                continue
+            check(row == expected, f"原对象已变化 {key}")
+            check(ETAG.fullmatch(obj["ETag"]), "清单缺少对象标识")
             db.execute(
                 "INSERT INTO planned VALUES(?,?,?,?,?)",
                 (pos, key, obj["Size"], obj["ETag"], obj["MD5"]),
@@ -369,44 +371,71 @@ class WriteGate:
             self.next_at = max(self.next_at, time.monotonic() + delay)
 
 
-def request(args, operation, key):
+def delete_batch(client, args, batch):
+    pending = dict(batch)
     for attempt in range(6):
         if not args.gate.acquire():
-            return
+            return 0
+        details = oci.object_storage.models.BatchDeleteObjectsDetails(
+            objects=[
+                oci.object_storage.models.BatchDeleteObjectIdentifier(
+                    object_name=k, if_match=tag
+                )
+                for k, tag in pending.items()
+            ],
+            is_skip_deleted_result=False,
+        )
         try:
-            status = operation().status
+            response = client.batch_delete_objects(
+                args.namespace, args.bucket, details, retry_strategy=NO_RETRY
+            )
         except oci.exceptions.ServiceError as exc:
             if exc.status != 429:
                 raise
-            status = 429
-        if status in (200, 204):
-            return
-        check(status == 429 and attempt < 5, f"操作未确认 HTTP {status} {key}")
+        else:
+            check(
+                response.status in (200, 207) and response.data is not None,
+                f"批量删除响应异常 HTTP {response.status}",
+            )
+            failed = response.data.failed or []
+            reported = [r.object_name for r in (response.data.deleted or []) + failed]
+            # HTTP 成功也可能只有部分对象已删除。缺失或重复的结果不能当作成功。
+            check(
+                len(reported) == len(pending) and set(reported) == pending.keys(),
+                "批量删除结果与请求不一致",
+            )
+            for item in failed:
+                check(
+                    item.status_code == 429,
+                    f"删除失败 HTTP {item.status_code} {item.object_name}",
+                )
+            if not failed:
+                return len(batch)
+            pending = {r.object_name: pending[r.object_name] for r in failed}
+        check(attempt < 5, f"持续限流，未完成 {len(pending)} 个对象")
         delay = 2**attempt + random.random()
         args.gate.pause(delay)
-        log(f"{args.command} HTTP 429 retry={attempt + 1}/5 pause={delay:.2f}s", "WARN")
+        log(
+            f"delete HTTP 429 retry={attempt + 1}/5 keys={len(pending)} pause={delay:.2f}s",
+            "WARN",
+        )
 
 
-def run_writes(db, args, prefix, query):
-    total = db.execute(f"SELECT count(*) FROM ({query})").fetchone()[0]
-    rows = iter(db.execute(query))
+def execute(db, client, args):
+    reconcile(db, args)
+    total = db.execute("SELECT count(*) FROM planned").fetchone()[0]
+    rows = db.execute("SELECT key,etag FROM planned ORDER BY pos")
     args.gate = WriteGate(args.qps)
     local = threading.local()
     errors = queue.SimpleQueue()
 
-    def work(key, tag):
+    def work(batch):
         try:
             if not hasattr(local, "client"):
                 local.client = args.client_factory()
-            if args.command == "move":
-                rename(local.client, args, key, prefix + key, tag)
-            elif args.command == "restore":
-                rename(local.client, args, prefix + key, key, tag)
-            else:
-                purge(local.client, args, prefix, key, tag)
-            return not args.gate.stop.is_set()
+            return delete_batch(local.client, args, batch)
         except Exception as exc:  # noqa: BLE001 - 主线程等待在途请求结束后重新抛出
-            errors.put((key, exc))
+            errors.put(exc)
             args.gate.stop.set()
             return False
 
@@ -414,22 +443,17 @@ def run_writes(db, args, prefix, query):
     report_at = started + REPORT_SECONDS
     count = 0
     pending = set()
-    log(f"{args.command} started total={total} workers={args.workers} qps={args.qps}")
+    log(
+        f"{args.command} started total={total} workers={args.workers} qps={args.qps} batch_size={args.batch_size}"
+    )
     with ThreadPoolExecutor(max_workers=args.workers) as pool:
         try:
             while count < total and not args.gate.stop.is_set():
                 while len(pending) < args.workers and not args.gate.stop.is_set():
-                    row = next(rows, None)
-                    if row is None:
+                    batch = rows.fetchmany(args.batch_size)
+                    if not batch:
                         break
-                    if args.command == "move":
-                        # 仅主线程写 SQLite，先持久化移动意图再提交任务。
-                        db.execute(
-                            "INSERT OR IGNORE INTO journal.items VALUES(?,NULL)",
-                            (row[0],),
-                        )
-                        db.commit()
-                    pending.add(pool.submit(work, *row))
+                    pending.add(pool.submit(work, batch))
                 if not pending:
                     break
                 done, pending = wait(
@@ -453,201 +477,32 @@ def run_writes(db, args, prefix, query):
         finally:
             args.gate.stop.set()
     if not errors.empty():
-        key, exc = errors.get()
-        log(f"{args.command} failed key={key} error={type(exc).__name__}", "ERROR")
+        exc = errors.get()
+        log(f"{args.command} failed error={type(exc).__name__}", "ERROR")
         raise exc
     check(count == total, "写请求未全部完成")
     log(
         f"{args.command} acknowledged={count}/{total} elapsed={time.monotonic() - started:.1f}s，开始核验"
     )
-    return count
-
-
-def rename(client, args, source, target, etag):
-    details = oci.object_storage.models.RenameObjectDetails(
-        source_name=source,
-        new_name=target,
-        src_obj_if_match_e_tag=etag,
-        new_obj_if_none_match_e_tag="*",
-    )
-    request(
-        args,
-        lambda: client.rename_object(
-            args.namespace, args.bucket, details, retry_strategy=NO_RETRY
-        ),
-        source,
-    )
-
-
-def purge(client, args, prefix, key, etag):
-    check(
-        prefix.startswith("wal-quarantine/") and ETAG.fullmatch(etag),
-        "隔离路径或 ETag 异常",
-    )
-    request(
-        args,
-        lambda: client.delete_object(
-            args.namespace,
-            args.bucket,
-            prefix + key,
-            if_match=etag,
-            retry_strategy=NO_RETRY,
-        ),
-        key,
-    )
-
-
-def server_time(client, args, prefix):
-    response = client.list_objects(
-        args.namespace, args.bucket, prefix=prefix, limit=1, retry_strategy=NO_RETRY
-    )
-    check(response.status == 200, "无法核对 OCI 时间")
-    return parsedate_to_datetime(response.headers["date"]).astimezone(UTC)
-
-
-def inspect_quarantine(db, client, args, prefix):
-    db.execute("DELETE FROM isolated")
-    for obj in list_entries(client, args, prefix):
-        check(obj.name.startswith(prefix) and ETAG.fullmatch(obj.etag), "隔离对象异常")
-        key = obj.name[len(prefix) :]
-        expected = db.execute(
-            "SELECT p.size,p.md5,j.tag FROM planned p JOIN journal.items j USING(key) WHERE key=?",
-            (key,),
-        ).fetchone()
-        check(
-            expected and expected[:2] == (obj.size, obj.md5),
-            f"隔离对象内容不匹配 {key}",
-        )
-        check(expected[2] in (None, obj.etag), f"隔离对象 ETag 改变 {key}")
-        db.execute("INSERT INTO isolated VALUES(?,?)", (key, obj.etag))
-    db.execute(
-        "UPDATE journal.items SET tag=(SELECT tag FROM isolated WHERE isolated.key=items.key) WHERE tag IS NULL AND key IN (SELECT key FROM isolated)"
-    )
-    db.commit()
-
-
-def execute(db, client, args):
-    digest = reconcile(db, args)
-    path = args.plan + ".sqlite"
-    if not os.path.exists(path):
-        check(args.command == "move", "缺少隔离记录，禁止操作")
-        with open(path, "xb", opener=lambda f, flags: os.open(f, flags, 0o600)):
-            pass
-    db.commit()
-    db.execute("ATTACH DATABASE ? AS journal", (path,))
-    db.execute("CREATE TEMP TABLE isolated(key TEXT PRIMARY KEY,tag)")
-    if args.command == "move":
-        db.execute("BEGIN")
-        db.execute(
-            "CREATE TABLE IF NOT EXISTS journal.batch(digest PRIMARY KEY,prefix,phase,finished)"
-        )
-        db.execute("CREATE TABLE IF NOT EXISTS journal.items(key TEXT PRIMARY KEY,tag)")
-        db.execute(
-            "INSERT OR IGNORE INTO journal.batch VALUES(?,?,'moving',NULL)",
-            (digest, "wal-quarantine/" + secrets.token_hex(16) + "/"),
-        )
-        db.commit()
-    batches = db.execute("SELECT * FROM journal.batch").fetchall()
-    check(len(batches) == 1 and batches[0][0] == digest, "隔离记录与清单不一致")
-    _, prefix, phase, finished = batches[0]
-    check(re.fullmatch(r"wal-quarantine/[0-9a-f]{32}/", prefix), "隔离目录异常")
-    print(f"隔离目录 {prefix}", flush=True)
-    inspect_quarantine(db, client, args, prefix)
-    check(
-        not db.execute(
-            "SELECT 1 FROM isolated JOIN objects USING(key) LIMIT 1"
-        ).fetchone(),
-        "原路径与隔离目录同时存在对象",
-    )
-    if args.command == "move":
-        check(phase in ("moving", "observing"), "此批次已开始恢复或删除")
-        check(
-            not db.execute(
-                "SELECT 1 FROM journal.items j LEFT JOIN isolated i USING(key) WHERE j.tag IS NOT NULL AND i.key IS NULL"
-            ).fetchone(),
-            "已核实的隔离对象消失",
-        )
-        check(
-            not db.execute(
-                "SELECT 1 FROM journal.items j LEFT JOIN isolated i USING(key) LEFT JOIN objects o USING(key) WHERE i.key IS NULL AND o.key IS NULL"
-            ).fetchone(),
-            "移动结果不明，停止操作",
-        )
-        if phase == "moving":
-            run_writes(
-                db,
-                args,
-                prefix,
-                "SELECT p.key,p.etag FROM planned p JOIN objects o USING(key) WHERE o.eligible=1 ORDER BY pos",
-            )
-            inspect_quarantine(db, client, args, prefix)
-            check(
-                not db.execute(
-                    "SELECT 1 FROM journal.items WHERE tag IS NULL"
-                ).fetchone(),
-                "移动尚未全部核实",
-            )
-            finished = server_time(client, args, prefix).isoformat()
-            db.execute(
-                "UPDATE journal.batch SET phase='observing',finished=?", (finished,)
-            )
-            db.commit()
-        deadline = datetime.fromisoformat(finished) + timedelta(days=7)
-        print(
-            f"move isolated={db.execute('SELECT count(*) FROM isolated').fetchone()[0]} 最早可删除时间 {deadline.isoformat()}"
-        )
-        return
-    if args.command == "delete":
-        check(
-            phase in ("observing", "deleting", "deleted") and finished,
-            "未完成隔离或已进入恢复流程",
-        )
-        deadline = datetime.fromisoformat(finished) + timedelta(days=7)
-        check(
-            server_time(client, args, prefix) >= deadline,
-            f"观察期未结束，最早可删除时间 {deadline.isoformat()}",
-        )
-        if phase == "observing":
-            check(
-                not db.execute(
-                    "SELECT 1 FROM journal.items LEFT JOIN isolated USING(key) WHERE isolated.key IS NULL"
-                ).fetchone(),
-                "隔离对象缺失",
-            )
-        action, done = "deleting", "deleted"
-    else:
-        check(
-            phase in ("moving", "observing", "restoring", "restored"),
-            "已开始删除，无法完整恢复",
-        )
-        action, done = "restoring", "restored"
-    if args.command == "restore":
-        check(
-            not db.execute("""SELECT 1 FROM journal.items j JOIN planned p USING(key)
-            LEFT JOIN isolated i USING(key) LEFT JOIN objects o USING(key)
-            WHERE i.key IS NULL AND (o.key IS NULL OR o.size != p.size OR o.md5 IS NOT p.md5)""").fetchone(),
-            "无法确认原对象或隔离对象，停止恢复",
-        )
-    db.execute("UPDATE journal.batch SET phase=?", (action,))
-    db.commit()
-    count = run_writes(db, args, prefix, "SELECT key,tag FROM isolated")
-    check(next(list_entries(client, args, prefix), None) is None, "隔离目录仍有对象")
-    if args.command == "restore":
+    if count:
         db.execute("DELETE FROM objects")
         for index, scope in enumerate(args.limits):
             scan(db, client, args, index, scope)
         check(
-            not db.execute("""SELECT 1 FROM journal.items j JOIN planned p USING(key)
-            LEFT JOIN objects o USING(key) WHERE o.key IS NULL OR o.size != p.size OR o.md5 IS NOT p.md5""").fetchone(),
-            "恢复后原路径核验失败",
+            not db.execute(
+                "SELECT 1 FROM planned JOIN objects USING(key) LIMIT 1"
+            ).fetchone(),
+            "清单中仍有对象，请核实",
         )
-    db.execute("UPDATE journal.batch SET phase=?", (done,))
-    db.commit()
-    print(f"{args.command} count={count}")
+    log(f"delete verified count={count}")
 
 
 def main(argv=None, client=None):
     args = parse_args(argv)
+    check(
+        not os.path.exists(args.plan + ".sqlite"),
+        "发现旧版隔离记录，请在新目录生成清单",
+    )
     log(f"目标 {args.region} / {args.namespace} / {args.bucket}，清单 {args.plan}")
 
     def worker_client():
