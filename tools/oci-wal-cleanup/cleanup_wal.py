@@ -36,16 +36,38 @@ def parse_args(argv):
         ("delete", "删除清单中仍存在且通过校验的对象"),
     ]:
         sub = commands.add_parser(name, help=desc, description=desc, allow_abbrev=False)
-        sub.add_argument("--scope", required=True, help="本地清理范围 JSON 文件")
-        sub.add_argument("--namespace", required=True, help="OCI 对象存储命名空间")
-        sub.add_argument("--bucket", required=True, help="WAL 桶名")
-        sub.add_argument("--profile", required=True, help="~/.oci/config 中的配置名")
-        sub.add_argument("--plan", required=True, help="本地 JSONL 清单文件路径")
+        sub.add_argument(
+            "--scope", default="scope.json", help="配置文件，默认 scope.json"
+        )
+        sub.add_argument("--namespace", help="OCI 对象存储命名空间")
+        sub.add_argument("--bucket", help="WAL 桶名")
+        sub.add_argument(
+            "--profile", default="DEFAULT", help="OCI 配置名，默认 DEFAULT"
+        )
+        sub.add_argument(
+            "--plan", default="plan.jsonl", help="清单文件，默认 plan.jsonl"
+        )
         if name == "delete":
             sub.add_argument(
                 "--confirm-bucket", required=True, help="再次输入要清理的桶名"
             )
     args = parser.parse_args(argv)
+    with open(args.scope, encoding="utf-8") as f:
+        scope = json.load(f)
+    required = {"region", "cutoff", "limits"}
+    check(
+        isinstance(scope, dict)
+        and required <= set(scope) <= required | {"namespace", "bucket"},
+        "清理范围字段错误",
+    )
+    for field in ("namespace", "bucket"):
+        value = getattr(args, field)
+        if field in scope and value is not None and scope[field] != value:
+            parser.error(f"{field} 与配置文件不一致")
+        value = scope.get(field, value)
+        if not isinstance(value, str):
+            parser.error(f"请在配置文件中填写 {field}")
+        setattr(args, field, value)
     if (
         not re.fullmatch("[a-zA-Z0-9-]{1,63}", args.namespace)
         or not re.fullmatch("[a-zA-Z0-9_.-]{1,256}", args.bucket)
@@ -55,12 +77,6 @@ def parse_args(argv):
         parser.error("请核对命名空间、桶名和配置名")
     if args.command == "delete" and args.confirm_bucket != args.bucket:
         parser.error("两次输入的桶名不一致")
-    with open(args.scope, encoding="utf-8") as f:
-        scope = json.load(f)
-    check(
-        isinstance(scope, dict) and set(scope) == {"region", "cutoff", "limits"},
-        "清理范围字段错误",
-    )
     args.region = scope["region"]
     check(
         isinstance(args.region, str)
@@ -327,6 +343,7 @@ def execute(db, client, args):
 
 def main(argv=None, client=None):
     args = parse_args(argv)
+    print(f"目标 {args.region} / {args.namespace} / {args.bucket}，清单 {args.plan}")
     if client is None:
         client = build_client(args.profile, args.region)
     with (

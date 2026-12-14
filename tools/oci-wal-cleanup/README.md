@@ -27,38 +27,38 @@ python3 -m pip install oci==2.194.0
 
 ## 设置清理范围
 
-将已核实的 `scope.json` 放在仓库外。`cutoff` 是 UTC 截止时间，`limits` 每行依次填写集群 ID、节点 ID、Epoch 和历史 Trim Offset 上限。以下为虚构示例。
+以下为虚构示例。请使用核实过的清理范围。每行上限依次为集群 ID、节点 ID、Epoch 和 Trim Offset。将配置保存为当前目录的 `scope.json`。请勿将配置和清单提交到仓库。
 
 ~~~json
-{"region":"us-phoenix-1","cutoff":"2025-01-01T00:00:00Z","limits":[["AAAAAAAAAAAAAAAAAAAAAA",0,123,67108864]]}
-~~~
-
-以下示例使用 Bash。将目标参数替换为实际值。清单包含对象路径，请保存在本地。
-
-~~~bash
-TARGET=(--profile DEFAULT --namespace '<命名空间>' --bucket '<桶名>' --scope "$HOME/scope.json")
+{
+  "namespace": "<命名空间>",
+  "bucket": "<桶名>",
+  "region": "us-phoenix-1",
+  "cutoff": "2025-01-01T00:00:00Z",
+  "limits": [
+    ["AAAAAAAAAAAAAAAAAAAAAA", 0, 123, 67108864]
+  ]
+}
 ~~~
 
 ## 执行
 
-工具会自动校验清单。若已有旧版清单，请换用新文件名重新生成。
-
-1. 生成清单（只读扫描）。核对桶名、各节点候选数量和清理范围。若 `candidates=0`，结束操作。
+1. 生成只读扫描清单 `plan.jsonl`。核对目标桶和各节点候选数量。若总数为零，结束操作。
 
 ~~~bash
-python3 cleanup_wal.py plan "${TARGET[@]}" --plan "$HOME/before.jsonl"
+python3 cleanup_wal.py plan
 ~~~
 
-2. 确认集群正常后，手动填写桶名，删除清单中的对象。
+2. 确认集群正常后，输入实际桶名。工具会重新扫描并删除清单中通过校验的对象。
 
 ~~~bash
-python3 cleanup_wal.py delete "${TARGET[@]}" --plan "$HOME/before.jsonl" --confirm-bucket '<桶名>'
+python3 cleanup_wal.py delete --confirm-bucket '<桶名>'
 ~~~
 
-3. 用新文件名重新扫描。确认各节点均显示 `candidates=0`。
+3. 重新扫描，确认各节点均显示 `candidates=0`。
 
 ~~~bash
-python3 cleanup_wal.py plan "${TARGET[@]}" --plan "$HOME/after.jsonl"
+python3 cleanup_wal.py plan --plan after.jsonl
 ~~~
 
-网络中断或限流解除后，使用原清单重跑中断的步骤。若出现 HTTP 412、Epoch 变化或校验失败，请停止操作并核对清理范围。
+扫描不会覆盖已有清单。网络中断或限流解除后，使用原清单重跑删除命令。遇到 HTTP 412、Epoch 变化或校验失败时，停止操作并核对清理范围。
