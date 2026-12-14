@@ -52,10 +52,6 @@ def parse_args(argv):
         sub.add_argument(
             "--plan", default="plan.jsonl", help="清单文件，默认 plan.jsonl"
         )
-        if name != "plan":
-            sub.add_argument(
-                "--confirm-bucket", required=True, help="再次输入要清理的桶名"
-            )
     args = parser.parse_args(argv)
     with open(args.scope, encoding="utf-8") as f:
         scope = json.load(f)
@@ -80,8 +76,6 @@ def parse_args(argv):
         or not args.profile.strip()
     ):
         parser.error("请核对命名空间、桶名和配置名")
-    if args.command != "plan" and args.confirm_bucket != args.bucket:
-        parser.error("两次输入的桶名不一致")
     args.region = scope["region"]
     check(
         isinstance(args.region, str)

@@ -43,7 +43,7 @@ python3 -m pip install oci==2.194.0
 
 ## 隔离和删除
 
-使用新版工具重新生成清单。将 `scope.json`、`plan.jsonl` 和移动时生成的 `plan.jsonl.sqlite` 保存在同一台主机的持久目录中。后续操作依赖这些文件。请勿并发运行或修改文件。
+所有命令从 `scope.json` 读取桶名。将 `scope.json`、`plan.jsonl` 和移动时生成的 `plan.jsonl.sqlite` 保存在同一台主机的持久目录中。后续操作依赖这些文件。请勿并发运行或修改文件。
 
 1. 生成只读清单。核对桶名、节点和候选数量。若总数为零，结束操作。
 
@@ -54,14 +54,14 @@ python3 cleanup_wal.py plan
 2. 确认集群正常，且桶的生命周期规则不会提前清除 `wal-quarantine/` 下的对象。将候选对象移入同一桶的独立隔离目录。
 
 ~~~bash
-python3 cleanup_wal.py move --confirm-bucket '<桶名>'
+python3 cleanup_wal.py move
 ~~~
 
 3. 记录隔离目录、对象数量和最早可删除时间。工具核对隔离对象后，按 OCI 服务端时间开始计时。观察 7 天，检查生产、消费以及 Broker 的 WAL 和恢复日志。
 4. 观察期满且集群正常时，手动删除本批隔离对象。工具不会自动删除。开始删除后无法完整恢复。
 
 ~~~bash
-python3 cleanup_wal.py delete --confirm-bucket '<桶名>'
+python3 cleanup_wal.py delete
 ~~~
 
 5. 确认命令成功并输出 `delete count=`。工具已核对隔离目录为空。用新文件名重新扫描，确认各节点均显示 `candidates=0`。
@@ -77,5 +77,5 @@ python3 cleanup_wal.py plan --plan after.jsonl
 删除前，如需撤回隔离，请先与 AutoMQ 确认恢复窗口。以下命令将本批隔离对象移回原路径，遇到同名对象会停止。确认命令成功并输出 `restore count=`。
 
 ~~~bash
-python3 cleanup_wal.py restore --confirm-bucket '<桶名>'
+python3 cleanup_wal.py restore
 ~~~
