@@ -5,6 +5,7 @@ import fcntl
 import hashlib
 import json
 import os
+import queue
 import random
 import re
 import secrets
@@ -12,7 +13,9 @@ import sqlite3
 import struct
 import sys
 import tempfile
+import threading
 import time
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from contextlib import closing
 from datetime import UTC, datetime, timedelta
 from email.utils import parsedate_to_datetime
@@ -52,7 +55,19 @@ def parse_args(argv):
         sub.add_argument(
             "--plan", default="plan.jsonl", help="清单文件，默认 plan.jsonl"
         )
+        if name != "plan":
+            sub.add_argument("--workers", type=int, default=4, help="并发数，默认 4")
+            sub.add_argument(
+                "--qps",
+                type=int,
+                default=10,
+                help="所有线程每秒写请求总上限，含重试，默认 10",
+            )
     args = parser.parse_args(argv)
+    if args.command != "plan" and not (
+        1 <= args.workers <= 64 and 1 <= args.qps <= 1000
+    ):
+        parser.error("并发数范围为 1–64，QPS 范围为 1–1000")
     with open(args.scope, encoding="utf-8") as f:
         scope = json.load(f)
     required = {"region", "cutoff", "limits"}
@@ -125,6 +140,8 @@ def list_entries(client, args, root):
         "fields": "name,size,etag,timeModified,md5",
         "retry_strategy": NO_RETRY,
     }
+    scanned = 0
+    report_at = time.monotonic() + REPORT_SECONDS
     while True:
         resp = client.list_objects(args.namespace, args.bucket, **options)
         check(
@@ -132,6 +149,10 @@ def list_entries(client, args, root):
             f"列举不完整 {root}",
         )
         yield from resp.data.objects
+        scanned += len(resp.data.objects)
+        if time.monotonic() >= report_at:
+            log(f"{args.command} scanning prefix={root} scanned={scanned}")
+            report_at = time.monotonic() + REPORT_SECONDS
         token = resp.data.next_start_with
         if token is None:
             return
@@ -316,9 +337,42 @@ def reconcile(db, args):
     raise RuntimeError("清单校验失败")
 
 
-def request(operation, key):
+REPORT_SECONDS = 30
+
+
+def log(message, level="INFO"):
+    print(f"{datetime.now(UTC):%Y-%m-%dT%H:%M:%SZ} {level} {message}", flush=True)
+
+
+class WriteGate:
+    """同一进程的写请求和重试共享配额，空闲后不累积突发额度。"""
+
+    def __init__(self, qps):
+        self.interval = 1 / qps
+        self.next_at = 0.0
+        self.lock = threading.Lock()
+        self.stop = threading.Event()
+
+    def acquire(self):
+        while not self.stop.is_set():
+            with self.lock:
+                now = time.monotonic()
+                delay = self.next_at - now
+                if delay <= 0 and not self.stop.is_set():
+                    self.next_at = now + self.interval
+                    return True
+            self.stop.wait(max(0, delay))
+        return False
+
+    def pause(self, delay):
+        with self.lock:
+            self.next_at = max(self.next_at, time.monotonic() + delay)
+
+
+def request(args, operation, key):
     for attempt in range(6):
-        time.sleep(0.1)
+        if not args.gate.acquire():
+            return
         try:
             status = operation().status
         except oci.exceptions.ServiceError as exc:
@@ -328,7 +382,85 @@ def request(operation, key):
         if status in (200, 204):
             return
         check(status == 429 and attempt < 5, f"操作未确认 HTTP {status} {key}")
-        time.sleep(2**attempt + random.random())
+        delay = 2**attempt + random.random()
+        args.gate.pause(delay)
+        log(f"{args.command} HTTP 429 retry={attempt + 1}/5 pause={delay:.2f}s", "WARN")
+
+
+def run_writes(db, args, prefix, query):
+    total = db.execute(f"SELECT count(*) FROM ({query})").fetchone()[0]
+    rows = iter(db.execute(query))
+    args.gate = WriteGate(args.qps)
+    local = threading.local()
+    errors = queue.SimpleQueue()
+
+    def work(key, tag):
+        try:
+            if not hasattr(local, "client"):
+                local.client = args.client_factory()
+            if args.command == "move":
+                rename(local.client, args, key, prefix + key, tag)
+            elif args.command == "restore":
+                rename(local.client, args, prefix + key, key, tag)
+            else:
+                purge(local.client, args, prefix, key, tag)
+            return not args.gate.stop.is_set()
+        except Exception as exc:  # noqa: BLE001 - 主线程等待在途请求结束后重新抛出
+            errors.put((key, exc))
+            args.gate.stop.set()
+            return False
+
+    started = time.monotonic()
+    report_at = started + REPORT_SECONDS
+    count = 0
+    pending = set()
+    log(f"{args.command} started total={total} workers={args.workers} qps={args.qps}")
+    with ThreadPoolExecutor(max_workers=args.workers) as pool:
+        try:
+            while count < total and not args.gate.stop.is_set():
+                while len(pending) < args.workers and not args.gate.stop.is_set():
+                    row = next(rows, None)
+                    if row is None:
+                        break
+                    if args.command == "move":
+                        # 仅主线程写 SQLite，先持久化移动意图再提交任务。
+                        db.execute(
+                            "INSERT OR IGNORE INTO journal.items VALUES(?,NULL)",
+                            (row[0],),
+                        )
+                        db.commit()
+                    pending.add(pool.submit(work, *row))
+                if not pending:
+                    break
+                done, pending = wait(
+                    pending,
+                    timeout=max(0, report_at - time.monotonic()),
+                    return_when=FIRST_COMPLETED,
+                )
+                count += sum(f.result() for f in done)
+                now = time.monotonic()
+                if now >= report_at:
+                    rate = count / (now - started)
+                    eta = (
+                        str(timedelta(seconds=round((total - count) / rate)))
+                        if rate
+                        else "未知"
+                    )
+                    log(
+                        f"{args.command} progress={count}/{total} ({count / total:.1%}) rate={rate:.2f}/s eta={eta}"
+                    )
+                    report_at = now + REPORT_SECONDS
+        finally:
+            args.gate.stop.set()
+    if not errors.empty():
+        key, exc = errors.get()
+        log(f"{args.command} failed key={key} error={type(exc).__name__}", "ERROR")
+        raise exc
+    check(count == total, "写请求未全部完成")
+    log(
+        f"{args.command} acknowledged={count}/{total} elapsed={time.monotonic() - started:.1f}s，开始核验"
+    )
+    return count
 
 
 def rename(client, args, source, target, etag):
@@ -339,6 +471,7 @@ def rename(client, args, source, target, etag):
         new_obj_if_none_match_e_tag="*",
     )
     request(
+        args,
         lambda: client.rename_object(
             args.namespace, args.bucket, details, retry_strategy=NO_RETRY
         ),
@@ -352,6 +485,7 @@ def purge(client, args, prefix, key, etag):
         "隔离路径或 ETag 异常",
     )
     request(
+        args,
         lambda: client.delete_object(
             args.namespace,
             args.bucket,
@@ -440,14 +574,12 @@ def execute(db, client, args):
             "移动结果不明，停止操作",
         )
         if phase == "moving":
-            rows = db.execute(
-                "SELECT p.key,p.etag FROM planned p JOIN objects o USING(key) WHERE o.eligible=1 ORDER BY pos"
+            run_writes(
+                db,
+                args,
+                prefix,
+                "SELECT p.key,p.etag FROM planned p JOIN objects o USING(key) WHERE o.eligible=1 ORDER BY pos",
             )
-            for key, etag in rows:
-                # 先记录意图，进程在远端成功后退出时可按原路径和内容恢复进度。
-                db.execute("INSERT OR IGNORE INTO journal.items VALUES(?,NULL)", (key,))
-                db.commit()
-                rename(client, args, key, prefix + key, etag)
             inspect_quarantine(db, client, args, prefix)
             check(
                 not db.execute(
@@ -498,13 +630,7 @@ def execute(db, client, args):
         )
     db.execute("UPDATE journal.batch SET phase=?", (action,))
     db.commit()
-    count = 0
-    for key, tag in db.execute("SELECT key,tag FROM isolated"):
-        if args.command == "delete":
-            purge(client, args, prefix, key, tag)
-        else:
-            rename(client, args, prefix + key, key, tag)
-        count += 1
+    count = run_writes(db, args, prefix, "SELECT key,tag FROM isolated")
     check(next(list_entries(client, args, prefix), None) is None, "隔离目录仍有对象")
     if args.command == "restore":
         db.execute("DELETE FROM objects")
@@ -522,7 +648,13 @@ def execute(db, client, args):
 
 def main(argv=None, client=None):
     args = parse_args(argv)
-    print(f"目标 {args.region} / {args.namespace} / {args.bucket}，清单 {args.plan}")
+    log(f"目标 {args.region} / {args.namespace} / {args.bucket}，清单 {args.plan}")
+
+    def worker_client():
+        return build_client(args.profile, args.region) if injected is None else injected
+
+    injected = client
+    args.client_factory = worker_client
     if client is None:
         client = build_client(args.profile, args.region)
     with (

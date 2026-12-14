@@ -43,7 +43,7 @@ python3 -m pip install oci==2.194.0
 
 ## 隔离和删除
 
-所有命令从 `scope.json` 读取桶名。将 `scope.json`、`plan.jsonl` 和移动时生成的 `plan.jsonl.sqlite` 保存在同一台主机的持久目录中。后续操作依赖这些文件。请勿并发运行或修改文件。
+所有命令从 `scope.json` 读取桶名。将 `scope.json`、`plan.jsonl` 和移动时生成的 `plan.jsonl.sqlite` 保存在同一台主机的持久目录中。后续操作依赖这些文件。请勿同时启动多个清理进程或修改这些文件。
 
 1. 生成只读清单。核对桶名、节点和候选数量。若总数为零，结束操作。
 
@@ -69,6 +69,18 @@ python3 cleanup_wal.py delete
 ~~~bash
 python3 cleanup_wal.py plan --plan after.jsonl
 ~~~
+
+## 调整速度与查看进度
+
+`move`、`restore` 和 `delete` 默认使用 4 个线程，每秒最多发起 10 次写请求。`--workers` 设置并发数，`--qps` 限制整个进程的写请求速率，含重试。读取请求不计入此限制。
+
+如需提速，可在移动时使用以下参数代替默认命令。
+
+~~~bash
+python3 cleanup_wal.py move --workers 8 --qps 50
+~~~
+
+写入期间，终端每 30 秒显示本次已完成数、总数、平均速度和预计剩余时间。遇到 HTTP 429 时，所有线程暂停发起新请求。工具会打印等待时间，每个请求最多重试 5 次。
 
 ## 中断与恢复
 
