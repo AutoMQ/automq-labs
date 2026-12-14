@@ -27,7 +27,7 @@ python3 -m pip install oci==2.194.0
 
 ## 设置清理范围
 
-以下配置适用于下列两个集群的六个节点，截止时间为新加坡时间 2026 年 12 月 12 日零点。核对集群 ID 后，填写 `namespace` 和 `bucket`，将配置保存为当前目录的 `scope.json`。
+本次清理涉及两个集群的六个节点，截止时间为新加坡时间 2026 年 12 月 12 日零点。核对集群 ID 后，填写 `namespace` 和 `bucket`，将配置保存为当前目录的 `scope.json`。
 
 `limits` 每行依次为集群 ID、节点 ID、Epoch 和 Trim Offset。其他集群请使用各自核实过的配置。
 
@@ -70,12 +70,8 @@ python3 cleanup_wal.py plan --plan after.jsonl
 
 ## 速度和异常处理
 
-默认使用 4 个线程，每批最多 1000 个对象（[OCI API 上限](https://docs.oracle.com/en-us/iaas/api/#/en/objectstorage/20160918/Object/BatchDeleteObjects)），全进程每秒最多发起 2 次批量删除请求，含重试。每 30 秒输出进度、速度和预计剩余时间。如需调速，可在第 2 步使用以下命令并调整参数。
+默认使用 4 个线程，每批最多 1000 个对象，每秒最多 2 次批量请求（含重试）。每 30 秒输出进度。可用 `--workers`、`--batch-size` 和 `--qps` 调整速度。
 
-~~~bash
-python3 cleanup_wal.py delete --workers 4 --batch-size 1000 --qps 2
-~~~
-
-遇到 429 时，工具对受限请求或批内受限对象最多重试 5 次。中断时部分对象可能已删除。排查原因后，保留原配置和清单，重跑第 2 步即可跳过已不存在的对象。若对象变化或 WAL 校验失败，请停止操作并联系 AutoMQ。
-
-旧版用户请在新目录重新生成清单。已隔离的对象仍由旧版 `cba26e3` 管理。
+- 遇到 HTTP 429，工具最多重试 5 次。
+- 若网络中断，恢复后用原配置和清单重跑第 2 步。工具会跳过已删除的对象。
+- 若对象变化或 WAL 校验失败，停止操作并联系 AutoMQ。
