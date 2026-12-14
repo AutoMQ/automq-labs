@@ -1,22 +1,27 @@
+---
+last_updated: 2026-12-15
+---
+
 # Manage AutoMQ Resources on Azure with Terraform
 
-This example uses the `automq/automq` provider to create a Kafka Instance and a
-Debezium JDBC Sink Connector for PostgreSQL after the Azure BYOC environment
-is ready.
+After setting up an Azure BYOC environment, create a Kafka Instance and choose
+either the MySQL CDC source or the PostgreSQL sink example.
 
-The example contains two independent Terraform configurations:
+Each directory has its own Terraform state.
 
 | Directory | Resources |
 | --- | --- |
 | [instance/](instance/main.tf) | A three-zone, three-node Kafka Instance with S3WAL, SASL_PLAINTEXT, and usage-based pricing |
+| [connect-cluster/](connect-cluster/main.tf) | A Connect Cluster with the built-in Debezium MySQL plugin, its AKS namespace and workload identity, and an optional MySQL CDC Connector |
 | [connector/](connector/main.tf) | A Debezium JDBC plugin, Connect Cluster, Connector, and the Kafka topic, user, and ACLs needed to consume orders into PostgreSQL |
 
-Each configuration has its own Terraform state. Set environment-specific values
-in the `locals` block at the top of each `main.tf`.
+Use `connect-cluster/terraform.tfvars` for the MySQL example.
+For the PostgreSQL example, edit the `locals` block of
+[connector/main.tf](connector/main.tf).
 
 ## Prerequisites
 
-- Terraform 1.3 or later.
+- Terraform 1.5 or later for the MySQL example, or 1.3 or later for the PostgreSQL example.
 - A completed [Azure BYOC environment setup](../README.md) and Console System
   Initialization.
 - An AKS node pool spanning three availability zones with sufficient capacity.
@@ -126,6 +131,105 @@ Check the Instance status and node placement in the Console. Save the
 `instance_id` output for the Connector example below. For additional options
 and update behavior, see the
 [Kafka Instance resource documentation](https://registry.terraform.io/providers/automq/automq/0.4.8/docs/resources/kafka_instance).
+
+## Run MySQL CDC on AKS
+
+### Configure the Connect Cluster
+
+Use [connect-cluster/terraform.tfvars.example](connect-cluster/terraform.tfvars.example)
+as the template for `connect-cluster/terraform.tfvars`. Set `kafka_instance_id` to
+the output of the previous step. Use the AKS cluster ID and node pool from the
+environment outputs. Check the Connect version and active MySQL plugin version
+in the Console. The Worker uses the Labs Blob Runtime role scoped to the Ops
+container for logs and metrics. Use the scope and role definition ID of
+`module.iam.azurerm_role_assignment.workload_blob_runtime["ops"]`.
+
+Terraform creates the AKS namespace, service account, managed identity,
+federated credential, Ops container role assignment and Connect Cluster.
+If MySQL is ready, configure the Connector below before the first apply.
+The AutoMQ provider waits for the cluster to become ready before creating
+the Connector. To provision only the cluster, leave `create_mysql_connector`
+set to `false` and skip to [Apply the configuration](#apply-the-configuration).
+
+The Kubernetes provider expects an authorized kubeconfig in
+`connect-cluster/.terraform/<aks-name>.yaml` with the AKS cluster name as
+its cluster entry. Run `terraform init` in `connect-cluster/` first. Keep this
+file private. The caller needs permission to manage a namespace and a service
+account on this AKS cluster, create and federate an Azure managed identity,
+and assign the Blob role. The Worker gets no Kubernetes admin role.
+
+### Capture an existing MySQL table
+
+Prepare a [MySQL source for Debezium](https://debezium.io/documentation/reference/3.1/connectors/mysql.html#setting-up-mysql)
+with TLS, row-based binary logging, full row images and a CDC account.
+The Worker must be able to resolve the hostname and reach the database.
+Choose a replication client ID distinct from the server and all other clients.
+Keep the source outside the Terraform-managed Connect namespace so that
+removing the cluster does not delete the source database.
+
+Edit the top-level settings in the same `terraform.tfvars` file. Replace the
+existing switch and set the source values for your environment.
+
+```hcl
+create_mysql_connector = true
+mysql_hostname         = "mysql.internal.example"
+mysql_port             = 3306
+mysql_user             = "debezium"
+mysql_database         = "inventory"
+mysql_table            = "customers"
+mysql_server_id        = 184054
+```
+
+Terraform discovers the private `SASL_PLAINTEXT` listener of the Kafka instance.
+If the instance has multiple matching listeners, set `kafka_bootstrap_servers`
+to the intended private address of that same instance. Use a fresh connector
+name, Kafka username and topic prefix for each deployment.
+
+If the password is stored in an existing Kubernetes Secret on the same AKS
+cluster, add its reference to `terraform.tfvars`. The Terraform caller needs
+permission to read the Secret. Use a dedicated Secret because Terraform
+stores all its keys in state. Restrict access to state and saved plans.
+
+```hcl
+mysql_password_secret = {
+  namespace = "mysql-demo"
+  name      = "mysql-cdc-auth"
+  key       = "CDC_PASSWORD"
+}
+```
+
+For other password sources, omit `mysql_password_secret` and supply
+`TF_VAR_mysql_password` from your secret manager.
+
+### Apply the configuration
+
+From `connect-cluster/`, run the following commands with the AutoMQ environment
+variables set and the Azure CLI signed in. To add CDC to an existing cluster,
+use the same directory and Terraform state.
+
+```bash
+terraform init
+terraform validate
+terraform plan
+terraform apply
+terraform output
+```
+
+An empty state yields six resources for the cluster alone or 13 with CDC.
+Adding CDC to an unchanged cluster creates seven resources. They are
+the Connector, a single-partition data topic, a Kafka user, its generated
+password and three ACLs scoped to the data topic, schema history topic and
+recovery group. Debezium creates its own history topic. Check the Connector
+and task status in the Console. Use a separate authorized consumer to
+verify the initial snapshot and subsequent changes on `mysql_data_topic`
+(`mysql-cdc.inventory.customers` by default).
+
+**Data retention:** Switching `create_mysql_connector` back to `false` removes
+the Connector and its Terraform-managed resources, including the data topic
+and its messages. To pause capture, pause the Connector in the Console.
+The Debezium history topic remains after Terraform removes the Connector.
+
+The PostgreSQL example below creates a separate cluster with a JDBC Sink plugin.
 
 ## Create a Debezium JDBC Sink
 
@@ -273,7 +377,10 @@ For other task, authentication, and lifecycle options, see the
 
 ## Cleanup
 
-Destroy Connector resources before the Kafka Instance:
+For MySQL CDC, review the data retention warning above before destroying
+`connect-cluster/`. Destroying that root also deletes its Kubernetes
+namespace and any resources in it. The following sequence applies to the
+PostgreSQL example.
 
 ```bash
 # From connector/
