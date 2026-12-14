@@ -42,7 +42,6 @@ def parse_args(argv):
         sub.add_argument("--profile", required=True, help="~/.oci/config 中的配置名")
         sub.add_argument("--plan", required=True, help="本地 JSONL 清单文件路径")
         if name == "delete":
-            sub.add_argument("--sha256", required=True, help="plan 输出的完整 SHA-256")
             sub.add_argument(
                 "--confirm-bucket", required=True, help="再次输入要清理的桶名"
             )
@@ -54,8 +53,6 @@ def parse_args(argv):
         or not args.profile.strip()
     ):
         parser.error("请核对命名空间、桶名和配置名")
-    if args.command != "plan" and not re.fullmatch("[0-9a-f]{64}", args.sha256):
-        parser.error("需要 64 位小写十六进制摘要")
     if args.command == "delete" and args.confirm_bucket != args.bucket:
         parser.error("两次输入的桶名不一致")
     with open(args.scope, encoding="utf-8") as f:
@@ -233,7 +230,7 @@ def line(obj):
 def plan_header(args):
     return line(
         {
-            "version": 2,
+            "version": 3,
             "namespace": args.namespace,
             "bucket": args.bucket,
             "region": args.region,
@@ -256,7 +253,8 @@ def preview(db, args):
             out.write(data)
             sha.update(data)
             count += 1
-    print(f"PLAN candidates={count} sha256={sha.hexdigest()}")
+        out.write(line({"checksum": sha.hexdigest()}))
+    print(f"PLAN candidates={count}")
 
 
 def reconcile(db, args):
@@ -265,7 +263,12 @@ def reconcile(db, args):
     missing = 0
     with open(args.plan, "rb") as src:
         check(src.readline() == header, "清单版本、目标或上限不匹配")
+        verified = False
         for position, data in enumerate(src, 1):
+            if data == line({"checksum": sha.hexdigest()}):
+                check(not src.read(1), "清单末尾存在额外内容")
+                verified = True
+                break
             sha.update(data)
             try:
                 obj = json.loads(data)
@@ -282,7 +285,7 @@ def reconcile(db, args):
                 continue
             check(row == expected, f"对象变更、重复或不符合条件 {key}")
             db.execute("UPDATE objects SET position=? WHERE key=?", (position, key))
-    check(sha.hexdigest() == args.sha256, "清单 SHA-256 不匹配")
+    check(verified, "清单校验失败，请重新生成清单")
     print(f"已不存在 {missing} 个对象", flush=True)
 
 
