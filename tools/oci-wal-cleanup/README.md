@@ -47,7 +47,7 @@ python3 cleanup_wal.py trial "${TARGET[@]}" --plan "$HOME/before.jsonl" --sha256
 4. 确认试删对象已消失且集群正常后，手动填写桶名，清理剩余对象。
 
 ~~~bash
-python3 cleanup_wal.py apply "${TARGET[@]}" --plan "$HOME/before.jsonl" --sha256 "$SHA" --confirm-bucket '<桶名>'
+python3 cleanup_wal.py delete "${TARGET[@]}" --plan "$HOME/before.jsonl" --sha256 "$SHA" --confirm-bucket '<桶名>'
 ~~~
 
 5. 用新文件名重新扫描。确认各节点均显示 `candidates=0`。

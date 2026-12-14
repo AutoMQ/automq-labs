@@ -35,7 +35,7 @@ def parse_args(argv):
     for name, desc in [
         ("plan", "只读扫描并新建清单"),
         ("trial", "仅试删原清单前十个对象"),
-        ("apply", "试删对象均已不存在后，删除清单中剩余对象"),
+        ("delete", "试删对象均已不存在后，删除清单中剩余对象"),
     ]:
         sub = commands.add_parser(name, help=desc, description=desc, allow_abbrev=False)
         sub.add_argument("--scope", required=True, help="本地清理范围 JSON 文件")
@@ -45,7 +45,7 @@ def parse_args(argv):
         sub.add_argument("--plan", required=True, help="本地 JSONL 清单文件路径")
         if name != "plan":
             sub.add_argument("--sha256", required=True, help="plan 输出的完整 SHA-256")
-        if name == "apply":
+        if name == "delete":
             sub.add_argument(
                 "--confirm-bucket", required=True, help="再次输入要清理的桶名"
             )
@@ -59,7 +59,7 @@ def parse_args(argv):
         parser.error("请核对命名空间、桶名和配置名")
     if args.command != "plan" and not re.fullmatch("[0-9a-f]{64}", args.sha256):
         parser.error("需要 64 位小写十六进制摘要")
-    if args.command == "apply" and args.confirm_bucket != args.bucket:
+    if args.command == "delete" and args.confirm_bucket != args.bucket:
         parser.error("两次输入的桶名不一致")
     with open(args.scope, encoding="utf-8") as f:
         scope = json.load(f)
@@ -287,7 +287,7 @@ def reconcile(db, args):
             # 原始行号固定试删范围，缺失的对象不补位。
             db.execute("UPDATE objects SET position=? WHERE key=?", (position, key))
     check(sha.hexdigest() == args.sha256, "清单 SHA-256 不匹配")
-    if args.command == "apply":
+    if args.command == "delete":
         check(
             not db.execute(
                 "SELECT 1 FROM objects WHERE position<=? LIMIT 1", (TRIAL,)
