@@ -1,0 +1,367 @@
+"""清理 OCI 上已完成 Trim 的 AutoMQ WAL 对象。"""
+
+import argparse
+import hashlib
+import json
+import os
+import random
+import re
+import sqlite3
+import struct
+import sys
+import tempfile
+import time
+from contextlib import closing
+from datetime import UTC, datetime
+
+import oci
+
+ALIGN = 64 * 1024 * 1024
+HEADER = struct.Struct(">Iqqqiqq")
+NAME = re.compile(r"(0|[1-9][0-9]{0,18})-([1-9][0-9]{0,18})")
+ETAG = re.compile(r'(?:[A-Za-z0-9_.+/=-]+|"[A-Za-z0-9_.+/=-]+")')
+NO_RETRY = oci.retry.NoneRetryStrategy()
+TRIAL = 10
+
+
+def check(ok, message):
+    if not ok:
+        raise RuntimeError(message)
+
+
+def parse_args(argv):
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    commands = parser.add_subparsers(dest="command", required=True)
+    for name, desc in [
+        ("plan", "只读扫描并新建清单"),
+        ("trial", "仅试删原清单前十个对象"),
+        ("apply", "试删对象均已不存在后，删除清单中剩余对象"),
+    ]:
+        sub = commands.add_parser(name, help=desc, description=desc, allow_abbrev=False)
+        sub.add_argument("--scope", required=True, help="本地清理范围 JSON 文件")
+        sub.add_argument("--namespace", required=True, help="OCI 对象存储命名空间")
+        sub.add_argument("--bucket", required=True, help="WAL 桶名")
+        sub.add_argument("--profile", required=True, help="~/.oci/config 中的配置名")
+        sub.add_argument("--plan", required=True, help="本地 JSONL 清单文件路径")
+        if name != "plan":
+            sub.add_argument("--sha256", required=True, help="plan 输出的完整 SHA-256")
+        if name == "apply":
+            sub.add_argument(
+                "--confirm-bucket", required=True, help="再次输入要清理的桶名"
+            )
+    args = parser.parse_args(argv)
+    if (
+        not re.fullmatch("[a-zA-Z0-9-]{1,63}", args.namespace)
+        or not re.fullmatch("[a-zA-Z0-9_.-]{1,256}", args.bucket)
+        or args.bucket in (".", "..")
+        or not args.profile.strip()
+    ):
+        parser.error("请核对命名空间、桶名和配置名")
+    if args.command != "plan" and not re.fullmatch("[0-9a-f]{64}", args.sha256):
+        parser.error("需要 64 位小写十六进制摘要")
+    if args.command == "apply" and args.confirm_bucket != args.bucket:
+        parser.error("两次输入的桶名不一致")
+    with open(args.scope, encoding="utf-8") as f:
+        scope = json.load(f)
+    check(
+        isinstance(scope, dict) and set(scope) == {"region", "cutoff", "limits"},
+        "清理范围字段错误",
+    )
+    args.region = scope["region"]
+    check(
+        isinstance(args.region, str)
+        and re.fullmatch(r"[a-z]{2}-[a-z0-9-]+-[0-9]+", args.region),
+        "区域格式错误",
+    )
+    args.cutoff = datetime.strptime(scope["cutoff"], "%Y-%m-%dT%H:%M:%SZ").replace(
+        tzinfo=UTC
+    )
+    check(args.cutoff < datetime.now(UTC), "截止时间必须早于当前时间")
+    args.limits = scope["limits"]
+    check(isinstance(args.limits, list) and args.limits, "缺少节点清理上限")
+    seen = set()
+    for row in args.limits:
+        check(isinstance(row, list) and len(row) == 4, "节点参数格式错误")
+        cluster, node, epoch, cap = row
+        check(
+            isinstance(cluster, str) and re.fullmatch(r"[A-Za-z0-9_-]{22}", cluster),
+            "集群 ID 格式错误",
+        )
+        check(
+            all(type(v) is int and 0 <= v < 2**63 for v in (node, epoch, cap))
+            and node < 2**31
+            and cap > 0,
+            "节点参数越界",
+        )
+        check((cluster, node) not in seen, "重复节点")
+        seen.add((cluster, node))
+    return args
+
+
+def build_client(profile, region):
+    config = oci.config.from_file(
+        file_location=os.path.expanduser("~/.oci/config"), profile_name=profile
+    )
+    config["region"] = region
+    return oci.object_storage.ObjectStorageClient(
+        config,
+        service_endpoint=f"https://objectstorage.{region}.oraclecloud.com",
+        retry_strategy=NO_RETRY,
+    )
+
+
+def list_entries(client, args, root):
+    options = {
+        "prefix": root,
+        "fields": "name,size,etag,timeModified",
+        "retry_strategy": NO_RETRY,
+    }
+    while True:
+        resp = client.list_objects(args.namespace, args.bucket, **options)
+        check(
+            resp.status == 200 and not getattr(resp.data, "prefixes", None),
+            f"列举不完整 {root}",
+        )
+        yield from resp.data.objects
+        token = resp.data.next_start_with
+        if token is None:
+            return
+        check(
+            token.startswith(root) and token > options.get("start", ""),
+            f"分页标记异常 {root}",
+        )
+        options["start"] = token
+
+
+def validate_entry(obj, prefix):
+    key = obj.name
+    match = NAME.fullmatch(key[len(prefix) :]) if key.startswith(prefix) else None
+    check(match, f"发现其他 Epoch 或未知对象 {key}")
+    start, end = map(int, match.groups())
+    size, etag, stamp = obj.size, obj.etag, obj.time_modified
+    check(
+        isinstance(size, int)
+        and size > HEADER.size
+        and isinstance(etag, str)
+        and ETAG.fullmatch(etag)
+        and isinstance(stamp, datetime)
+        and stamp.utcoffset() is not None,
+        f"元数据异常 {key}",
+    )
+    # 文件名表示对齐后的逻辑地址，物理长度包含未对齐的正文和头部。
+    span = ((size - HEADER.size + ALIGN - 1) // ALIGN) * ALIGN
+    check(
+        start % ALIGN == 0 and start + span == end and end < 2**63,
+        f"偏移量与实际长度不匹配 {key}",
+    )
+    return start, end, key, size, etag, stamp.astimezone(UTC).isoformat()
+
+
+def read_trim(client, args, tail, node, epoch, cap):
+    start, end, key, size, etag = tail
+    resp = client.get_object(
+        args.namespace,
+        args.bucket,
+        key,
+        range="bytes=0-47",
+        if_match=etag,
+        retry_strategy=NO_RETRY,
+    )
+    with closing(resp.data.raw) as raw:
+        headers = {k.lower(): v for k, v in resp.headers.items()}
+        check(
+            resp.status == 206
+            and headers.get("etag") == etag
+            and headers.get("content-range") == f"bytes 0-47/{size}",
+            f"尾对象 Range 或 ETag 异常 {key}",
+        )
+        data = raw.read(HEADER.size)
+    check(len(data) == HEADER.size, f"头部读取不完整 {key}")
+    magic, off, length, sticky, broker, generation, trim = HEADER.unpack(data)
+    check(
+        (magic, off, length, sticky, broker, generation)
+        == (0xEDCBA987, start, size - HEADER.size, 0, node, epoch),
+        f"尾对象 V1 头部异常 {key}",
+    )
+    check(cap <= trim < end, f"持久化 trim={trim} 未通过上限校验 cap={cap} {key}")
+    return trim
+
+
+def check_sequence(db, index, trim):
+    # 恢复只读取 end > trim 的后缀。历史对象已部分删除，允许有空洞。
+    prev = None
+    for start, end, key in db.execute(
+        "SELECT start,end,key FROM objects WHERE scope=? ORDER BY start", (index,)
+    ):
+        if prev is not None:
+            check(start >= prev, f"对象偏移量重叠 {key}")
+            check(prev <= trim or start == prev, f"活动 WAL 不连续 {key}")
+        prev = end
+
+
+def scan(db, client, args, index, scope):
+    cluster, node, epoch, cap = scope
+    digest = hashlib.md5(str(node).encode(), usedforsecurity=False).hexdigest().upper()
+    root = f"{digest}/_kafka_{cluster}/{node}/"
+    prefix = f"{root}{epoch}/wal/"
+    for obj in list_entries(client, args, root):
+        row = validate_entry(obj, prefix)
+        eligible = int(row[1] <= cap and obj.time_modified < args.cutoff)
+        try:
+            db.execute(
+                "INSERT INTO objects VALUES(?,?,?,?,?,?,?,?,NULL)",
+                (index, *row, eligible),
+            )
+        except sqlite3.IntegrityError as exc:
+            raise RuntimeError(f"起点重复 {obj.name}") from exc
+    tail = db.execute(
+        "SELECT start,end,key,size,etag FROM objects WHERE scope=? ORDER BY start DESC LIMIT 1",
+        (index,),
+    ).fetchone()
+    check(tail, f"缺少 WAL {root}")
+    trim = read_trim(client, args, tail, node, epoch, cap)
+    check_sequence(db, index, trim)
+    db.execute("UPDATE objects SET eligible=0 WHERE key=?", (tail[2],))
+    count, size = db.execute(
+        "SELECT count(*),coalesce(sum(size),0) FROM objects WHERE scope=? AND eligible=1",
+        (index,),
+    ).fetchone()
+    print(f"{prefix} trim={trim} cap={cap} candidates={count} bytes={size}", flush=True)
+
+
+def line(obj):
+    return (json.dumps(obj, separators=(",", ":"), sort_keys=True) + "\n").encode()
+
+
+def plan_header(args):
+    return line(
+        {
+            "version": 2,
+            "namespace": args.namespace,
+            "bucket": args.bucket,
+            "region": args.region,
+            "cutoff": args.cutoff.isoformat(),
+            "limits": args.limits,
+        }
+    )
+
+
+def preview(db, args):
+    header = plan_header(args)
+    sha = hashlib.sha256(header)
+    count = 0
+    with open(args.plan, "xb", opener=lambda f, flags: os.open(f, flags, 0o600)) as out:
+        out.write(header)
+        for key, size, tag, date in db.execute(
+            "SELECT key,size,etag,stamp FROM objects WHERE eligible=1 ORDER BY scope,start"
+        ):
+            data = line({"Key": key, "Size": size, "ETag": tag, "LastModified": date})
+            out.write(data)
+            sha.update(data)
+            count += 1
+    print(f"PLAN candidates={count} sha256={sha.hexdigest()}")
+
+
+def reconcile(db, args):
+    header = plan_header(args)
+    sha = hashlib.sha256(header)
+    missing = 0
+    with open(args.plan, "rb") as src:
+        check(src.readline() == header, "清单版本、目标或上限不匹配")
+        for position, data in enumerate(src, 1):
+            sha.update(data)
+            try:
+                obj = json.loads(data)
+                key = obj["Key"]
+                expected = (obj["Size"], obj["ETag"], obj["LastModified"], 1, None)
+            except (TypeError, ValueError, KeyError) as exc:
+                raise RuntimeError(f"清单第 {position + 1} 行无效") from exc
+            row = db.execute(
+                "SELECT size,etag,stamp,eligible,position FROM objects WHERE key=?",
+                (key,),
+            ).fetchone()
+            if row is None:
+                missing += 1
+                continue
+            check(row == expected, f"对象变更、重复或不符合条件 {key}")
+            # 原始行号固定试删范围，缺失的对象不补位。
+            db.execute("UPDATE objects SET position=? WHERE key=?", (position, key))
+    check(sha.hexdigest() == args.sha256, "清单 SHA-256 不匹配")
+    if args.command == "apply":
+        check(
+            not db.execute(
+                "SELECT 1 FROM objects WHERE position<=? LIMIT 1", (TRIAL,)
+            ).fetchone(),
+            "前十个试删对象尚未全部消失，停止执行",
+        )
+    print(f"已不存在 {missing} 个对象", flush=True)
+
+
+def delete_one(client, args, key, etag):
+    check(ETAG.fullmatch(etag), f"拒绝无有效 ETag 的删除 {key}")
+    for attempt in range(6):
+        time.sleep(0.1)
+        try:
+            result = client.delete_object(
+                args.namespace, args.bucket, key, if_match=etag, retry_strategy=NO_RETRY
+            )
+            status = result.status
+        except Exception as exc:
+            status = getattr(exc, "status", None)
+            if status != 429:
+                raise RuntimeError(
+                    f"删除未确认，停止执行 {key} HTTP {status} {type(exc).__name__}"
+                ) from exc
+        if status == 204:
+            return
+        check(status == 429 and attempt < 5, f"删除失败 HTTP {status} {key}")
+        print(f"HTTP 429 重试 {attempt + 1}/5 {key}", file=sys.stderr, flush=True)
+        time.sleep(2**attempt + random.random())
+
+
+def execute(db, client, args):
+    reconcile(db, args)
+    db.commit()
+    count = 0
+    rows = db.execute(
+        "SELECT position,key,etag FROM objects WHERE position IS NOT NULL ORDER BY position"
+    )
+    for position, key, etag in rows:
+        if args.command == "trial" and position > TRIAL:
+            break
+        delete_one(client, args, key, etag)
+        count += 1
+        print(f"已删除 #{position} {key}", flush=True)
+    print(f"{args.command} deleted={count}")
+
+
+def main(argv=None, client=None):
+    args = parse_args(argv)
+    if client is None:
+        client = build_client(args.profile, args.region)
+    with (
+        tempfile.TemporaryDirectory() as tmp,
+        closing(sqlite3.connect(os.path.join(tmp, "inventory.db"))) as db,
+    ):
+        db.execute(
+            "CREATE TABLE objects(scope,start,end,key TEXT UNIQUE,size,etag,stamp,eligible,position,PRIMARY KEY(scope,start)) WITHOUT ROWID"
+        )
+        for index, scope in enumerate(args.limits):
+            scan(db, client, args, index, scope)
+        if args.command == "plan":
+            preview(db, args)
+        else:
+            execute(db, client, args)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (
+        RuntimeError,
+        OSError,
+        sqlite3.Error,
+        oci.exceptions.ServiceError,
+        oci.exceptions.ConfigFileNotFound,
+    ) as error:
+        sys.exit(f"停止执行 {error}")
