@@ -27,16 +27,23 @@ python3 -m pip install oci==2.194.0
 
 ## 设置清理范围
 
-以下为虚构示例。请使用核实过的清理范围。每行上限依次为集群 ID、节点 ID、Epoch 和 Trim Offset。将配置保存为当前目录的 `scope.json`。请勿将配置和清单提交到仓库。
+以下配置适用于下列两个集群的六个节点，截止时间为新加坡时间 2026 年 12 月 12 日零点。核对集群 ID 后，填写 `namespace` 和 `bucket`，将配置保存为当前目录的 `scope.json`。
+
+`limits` 每行依次为集群 ID、节点 ID、Epoch 和 Trim Offset。其他集群请使用各自核实过的配置。
 
 ~~~json
 {
   "namespace": "<命名空间>",
   "bucket": "<桶名>",
-  "region": "us-phoenix-1",
-  "cutoff": "2025-01-01T00:00:00Z",
+  "region": "ap-singapore-1",
+  "cutoff": "2026-12-11T16:00:00Z",
   "limits": [
-    ["AAAAAAAAAAAAAAAAAAAAAA", 0, 123, 67108864]
+    ["NoRudIYbNXFi6uqt2B2RhD", 0, 1793890908166, 7207814855380201],
+    ["NoRudIYbNXFi6uqt2B2RhD", 1, 1794253820031, 7207546822016938],
+    ["NoRudIYbNXFi6uqt2B2RhD", 2, 1794255332879, 7210517128453070],
+    ["sOgh1Zmg5ZgRRI6nYfAqA7", 0, 1793890673963, 2045125450638717],
+    ["sOgh1Zmg5ZgRRI6nYfAqA7", 1, 1794255206196, 2043015816409142],
+    ["sOgh1Zmg5ZgRRI6nYfAqA7", 2, 1793789954087, 2042720805825747]
   ]
 }
 ~~~
