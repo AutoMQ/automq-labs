@@ -63,10 +63,10 @@ python3 cleanup_wal.py plan --plan after.jsonl
 
 ## 速度和异常处理
 
-默认使用 4 个线程，每批最多 50 个对象，全进程每秒最多发起 2 次批量删除请求，含重试。每 30 秒输出进度、速度和预计剩余时间。如需调速，可在第 2 步使用以下命令并调整参数。
+默认使用 4 个线程，每批最多 1000 个对象（[OCI API 上限](https://docs.oracle.com/en-us/iaas/api/#/en/objectstorage/20160918/Object/BatchDeleteObjects)），全进程每秒最多发起 2 次批量删除请求，含重试。每 30 秒输出进度、速度和预计剩余时间。如需调速，可在第 2 步使用以下命令并调整参数。
 
 ~~~bash
-python3 cleanup_wal.py delete --workers 4 --batch-size 50 --qps 2
+python3 cleanup_wal.py delete --workers 4 --batch-size 1000 --qps 2
 ~~~
 
 遇到 429 时，工具对受限请求或批内受限对象最多重试 5 次。中断时部分对象可能已删除。排查原因后，保留原配置和清单，重跑第 2 步即可跳过已不存在的对象。若对象变化或 WAL 校验失败，请停止操作并联系 AutoMQ。

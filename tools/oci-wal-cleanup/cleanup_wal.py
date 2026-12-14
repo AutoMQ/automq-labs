@@ -23,6 +23,7 @@ import oci
 ALIGN = 64 * 1024 * 1024
 HEADER = struct.Struct(">Iqqqiqq")
 NAME = re.compile(r"(0|[1-9][0-9]{0,18})-([1-9][0-9]{0,18})")
+MAX_BATCH_SIZE = 1000  # OCI BatchDeleteObjectsDetails.objects.maxItems
 ETAG = re.compile(r'(?:[A-Za-z0-9_.+/=-]+|"[A-Za-z0-9_.+/=-]+")')
 NO_RETRY = oci.retry.NoneRetryStrategy()
 
@@ -53,7 +54,10 @@ def parse_args(argv):
         )
         if name == "delete":
             sub.add_argument(
-                "--batch-size", type=int, default=50, help="每批对象数，默认 50"
+                "--batch-size",
+                type=int,
+                default=MAX_BATCH_SIZE,
+                help="每批对象数，默认 %(default)s",
             )
             sub.add_argument("--workers", type=int, default=4, help="并发数，默认 4")
             sub.add_argument(
@@ -64,11 +68,13 @@ def parse_args(argv):
             )
     args = parser.parse_args(argv)
     if args.command != "plan" and not (
-        1 <= args.batch_size <= 100
+        1 <= args.batch_size <= MAX_BATCH_SIZE
         and 1 <= args.workers <= 64
         and 1 <= args.qps <= 1000
     ):
-        parser.error("每批对象数范围为 1–100，并发数范围为 1–64，QPS 范围为 1–1000")
+        parser.error(
+            f"每批对象数范围为 1–{MAX_BATCH_SIZE}，并发数范围为 1–64，QPS 范围为 1–1000"
+        )
     with open(args.scope, encoding="utf-8") as f:
         scope = json.load(f)
     required = {"region", "cutoff", "limits"}
