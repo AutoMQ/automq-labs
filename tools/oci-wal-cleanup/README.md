@@ -2,7 +2,7 @@
 
 清理 AutoMQ 已完成 Trim 的历史 WAL 对象。仅支持单 Epoch、未分片、文件名为 `start-end` 的 V1 WAL。工具会校验持久化 Trim 上限，并在删除时通过 `If-Match` 核对 ETag。
 
-**升级、故障切换或恢复期间请暂停清理。** 试删和正式清理都会删除对象，工具无法撤销。
+**升级、故障切换或恢复期间请暂停清理。** 执行 `delete` 会删除清单中所有通过校验的对象，无法撤销。
 
 ## 准备
 
@@ -26,7 +26,7 @@ TARGET=(--profile '<配置名>' --namespace '<命名空间>' --bucket '<桶名>'
 
 ## 执行
 
-1. 生成清单（只读扫描）。核对桶名、各节点候选数量和前 10 个对象。若 `candidates=0`，结束操作。
+1. 生成清单（只读扫描）。核对桶名、各节点候选数量和清理范围。若 `candidates=0`，结束操作。
 
 ~~~bash
 python3 cleanup_wal.py plan "${TARGET[@]}" --plan "$HOME/before.jsonl"
@@ -38,19 +38,13 @@ python3 cleanup_wal.py plan "${TARGET[@]}" --plan "$HOME/before.jsonl"
 SHA='<64 位 SHA-256>'
 ~~~
 
-3. 试删原清单前 10 个对象。重复执行不会扩大范围。
-
-~~~bash
-python3 cleanup_wal.py trial "${TARGET[@]}" --plan "$HOME/before.jsonl" --sha256 "$SHA"
-~~~
-
-4. 确认试删对象已消失且集群正常后，手动填写桶名，清理剩余对象。
+3. 确认集群正常后，手动填写桶名，删除清单中的对象。
 
 ~~~bash
 python3 cleanup_wal.py delete "${TARGET[@]}" --plan "$HOME/before.jsonl" --sha256 "$SHA" --confirm-bucket '<桶名>'
 ~~~
 
-5. 用新文件名重新扫描。确认各节点均显示 `candidates=0`。
+4. 用新文件名重新扫描。确认各节点均显示 `candidates=0`。
 
 ~~~bash
 python3 cleanup_wal.py plan "${TARGET[@]}" --plan "$HOME/after.jsonl"

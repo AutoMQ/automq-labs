@@ -21,7 +21,6 @@ HEADER = struct.Struct(">Iqqqiqq")
 NAME = re.compile(r"(0|[1-9][0-9]{0,18})-([1-9][0-9]{0,18})")
 ETAG = re.compile(r'(?:[A-Za-z0-9_.+/=-]+|"[A-Za-z0-9_.+/=-]+")')
 NO_RETRY = oci.retry.NoneRetryStrategy()
-TRIAL = 10
 
 
 def check(ok, message):
@@ -34,8 +33,7 @@ def parse_args(argv):
     commands = parser.add_subparsers(dest="command", required=True)
     for name, desc in [
         ("plan", "只读扫描并新建清单"),
-        ("trial", "仅试删原清单前十个对象"),
-        ("delete", "试删对象均已不存在后，删除清单中剩余对象"),
+        ("delete", "删除清单中仍存在且通过校验的对象"),
     ]:
         sub = commands.add_parser(name, help=desc, description=desc, allow_abbrev=False)
         sub.add_argument("--scope", required=True, help="本地清理范围 JSON 文件")
@@ -43,9 +41,8 @@ def parse_args(argv):
         sub.add_argument("--bucket", required=True, help="WAL 桶名")
         sub.add_argument("--profile", required=True, help="~/.oci/config 中的配置名")
         sub.add_argument("--plan", required=True, help="本地 JSONL 清单文件路径")
-        if name != "plan":
-            sub.add_argument("--sha256", required=True, help="plan 输出的完整 SHA-256")
         if name == "delete":
+            sub.add_argument("--sha256", required=True, help="plan 输出的完整 SHA-256")
             sub.add_argument(
                 "--confirm-bucket", required=True, help="再次输入要清理的桶名"
             )
@@ -284,16 +281,8 @@ def reconcile(db, args):
                 missing += 1
                 continue
             check(row == expected, f"对象变更、重复或不符合条件 {key}")
-            # 原始行号固定试删范围，缺失的对象不补位。
             db.execute("UPDATE objects SET position=? WHERE key=?", (position, key))
     check(sha.hexdigest() == args.sha256, "清单 SHA-256 不匹配")
-    if args.command == "delete":
-        check(
-            not db.execute(
-                "SELECT 1 FROM objects WHERE position<=? LIMIT 1", (TRIAL,)
-            ).fetchone(),
-            "前十个试删对象尚未全部消失，停止执行",
-        )
     print(f"已不存在 {missing} 个对象", flush=True)
 
 
@@ -327,8 +316,6 @@ def execute(db, client, args):
         "SELECT position,key,etag FROM objects WHERE position IS NOT NULL ORDER BY position"
     )
     for position, key, etag in rows:
-        if args.command == "trial" and position > TRIAL:
-            break
         delete_one(client, args, key, etag)
         count += 1
         print(f"已删除 #{position} {key}", flush=True)
