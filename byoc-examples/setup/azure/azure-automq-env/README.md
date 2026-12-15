@@ -85,24 +85,22 @@ The VM becoming `Running` does not mean the Console is ready. Wait for the
 login page to respond. On the first login, reset the generated bootstrap
 password when prompted, then finish **System Initialization**.
 
-## Create an AutoMQ Instance
+## Create a Kafka Instance
 
-After System Initialization, follow the [Terraform walkthrough](automq-example/README.md)
-to create a Kafka Instance and a Connect Cluster on AKS. To stream changes
-from an existing MySQL table into Kafka, enable the MySQL CDC Connector in
-the same Connect Cluster configuration.
+After System Initialization, follow the [Kafka Instance walkthrough](automq-example/README.md)
+to deploy an Instance on AKS with Terraform. The walkthrough uses the
+`kubernetes_cluster_id`, `automq_nodepool_name`, and `private_subnet_id` outputs
+from this directory.
 
-In the Console, create a K8S Instance using:
+Alternatively, create a K8S Instance in the Console. Select the cluster, VNet,
+and node pool identified by `kubernetes_cluster_id`, `vnet_id`, and
+`automq_nodepool_name`. Configure the workload to tolerate the
+`dedicated=automq:NoSchedule` taint.
 
-- Cluster: `kubernetes_cluster_id`
-- VNet: `vnet_id`
-- Node pool: `automq_nodepool_name`
-- Scheduling taint: `dedicated=automq:NoSchedule`
-
-The `data_bucket_id`, `dns_zone_id`, and `workload_identity_id` outputs are
-customer-provided Instance resources. When the Kubernetes namespace and
-ServiceAccount inputs are omitted, create the matching Federated Identity
-Credential before using the workload UAMI.
+If you supply your own Instance resources, use `data_bucket_id`, `dns_zone_id`,
+and `workload_identity_id`. If you omitted the Kubernetes namespace and
+ServiceAccount inputs, create the matching Federated Identity Credential
+before using the workload UAMI.
 
 ## Identity Permissions
 
@@ -137,6 +135,7 @@ subject.
 | `automq_console_password` | One-time initial admin password |
 | `kubernetes_cluster_id` | AKS full ARM ID |
 | `automq_nodepool_name` | Dedicated AutoMQ node pool |
+| `private_subnet_id` | Full ARM ID of the subnet for the Instance's private load balancer |
 | `ops_bucket_id` | Azure logical Ops Bucket ID in `account:container` form |
 | `data_bucket_id` | Terraform-provided logical Data Bucket ID |
 | `dns_zone_id` | Terraform-provided Private DNS Zone full ARM ID |
@@ -174,7 +173,10 @@ sudo docker logs --tail 200 automq-console
 
 ## Cleanup
 
-Delete AutoMQ Instances from the Console first, then run:
+Delete Kafka Instances before removing the environment. For Terraform-managed
+Instances, follow the [Instance cleanup steps](automq-example/README.md#cleanup).
+Use the Console to delete any Instances you created there. Then run the
+following command from `azure-automq-env/`.
 
 ```bash
 terraform destroy

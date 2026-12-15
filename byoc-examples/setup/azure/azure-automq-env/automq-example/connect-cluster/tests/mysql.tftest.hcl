@@ -1,5 +1,22 @@
 # The two stages share the same in-memory test state. No live providers.
 mock_provider "azurerm" {
+  mock_data "azurerm_kubernetes_cluster" {
+    defaults = {
+      location            = "eastus"
+      oidc_issuer_enabled = true
+      oidc_issuer_url     = "https://issuer.example/"
+      kube_config = [{
+        host                   = "https://test-aks.example"
+        cluster_ca_certificate = "dGVzdC1jYQ=="
+      }]
+      kube_admin_config = [{
+        host                   = "https://admin-aks.example"
+        cluster_ca_certificate = "ZmFrZS1jYQ=="
+        client_certificate     = "ZmFrZS1jZXJ0"
+        client_key             = "ZmFrZS1rZXk="
+      }]
+    }
+  }
   mock_resource "azurerm_user_assigned_identity" {
     defaults = {
       id           = "/subscriptions/11111111-1111-1111-1111-111111111111/resourceGroups/test/providers/Microsoft.ManagedIdentity/userAssignedIdentities/uai-test-connect"
@@ -26,6 +43,7 @@ mock_provider "automq" {
 }
 
 variables {
+  aks_auth_mode = "admin"
   connect = {
     environment_id        = "env-example"
     kafka_instance_id     = "kf-example"
@@ -35,8 +53,6 @@ variables {
     worker_count          = 1
     worker_resource_spec  = "TIER1"
     kubernetes_cluster_id = "/subscriptions/11111111-1111-1111-1111-111111111111/resourceGroups/test/providers/Microsoft.ContainerService/managedClusters/test-aks"
-    location              = "eastus"
-    oidc_issuer_url       = "https://issuer.example/"
     node_pool_name        = "automq"
     namespace             = "connect-demo"
     service_account       = "connect-worker"
@@ -54,6 +70,128 @@ variables {
   topic_prefix            = "mysql-cdc"
   connector_name          = "mysql-cdc-demo"
   kafka_username          = "mysql-cdc-writer"
+}
+
+run "invalid_aks_auth_mode" {
+  command = plan
+  variables {
+    aks_auth_mode = "unknown"
+  }
+  expect_failures = [var.aks_auth_mode]
+}
+
+run "azurecli_with_admin_available" {
+  command = plan
+  variables {
+    aks_auth_mode = "azurecli"
+  }
+  assert {
+    condition     = !local.use_aks_admin && local.aks_config.host == "https://test-aks.example"
+    error_message = "Azure CLI mode must keep the caller's identity even when admin credentials are available."
+  }
+}
+
+run "admin_without_aks_user_credentials" {
+  command = plan
+  override_data {
+    target = data.azurerm_kubernetes_cluster.target
+    values = {
+      oidc_issuer_enabled = true
+      oidc_issuer_url     = "https://issuer.example/"
+      kube_config         = []
+      kube_admin_config = [{
+        host                   = "https://admin-aks.example"
+        cluster_ca_certificate = "ZmFrZS1jYQ=="
+        client_certificate     = "ZmFrZS1jZXJ0"
+        client_key             = "ZmFrZS1rZXk="
+      }]
+    }
+  }
+  assert {
+    condition     = local.use_aks_admin && local.aks_config.host == "https://admin-aks.example"
+    error_message = "Admin mode must select the AKS admin endpoint without requiring cluster user credentials."
+  }
+}
+
+run "missing_aks_admin_credentials" {
+  command = plan
+  override_data {
+    target = data.azurerm_kubernetes_cluster.target
+    values = {
+      oidc_issuer_enabled = true
+      oidc_issuer_url     = "https://issuer.example/"
+      kube_admin_config   = []
+      kube_config = [{
+        host                   = "https://test-aks.example"
+        cluster_ca_certificate = "dGVzdC1jYQ=="
+      }]
+    }
+  }
+  expect_failures = [data.azurerm_kubernetes_cluster.target]
+}
+
+run "missing_aks_admin_key" {
+  command = plan
+  override_data {
+    target = data.azurerm_kubernetes_cluster.target
+    values = {
+      oidc_issuer_enabled = true
+      oidc_issuer_url     = "https://issuer.example/"
+      kube_admin_config = [{
+        host                   = "https://admin-aks.example"
+        cluster_ca_certificate = "ZmFrZS1jYQ=="
+        client_certificate     = "ZmFrZS1jZXJ0"
+        client_key             = ""
+      }]
+    }
+  }
+  expect_failures = [data.azurerm_kubernetes_cluster.target]
+}
+
+run "missing_aks_user_credentials" {
+  command = plan
+  variables {
+    aks_auth_mode = "azurecli"
+  }
+  override_data {
+    target = data.azurerm_kubernetes_cluster.target
+    values = {
+      oidc_issuer_enabled = true
+      oidc_issuer_url     = "https://issuer.example/"
+      kube_config         = []
+    }
+  }
+  expect_failures = [data.azurerm_kubernetes_cluster.target]
+}
+
+run "missing_aks_oidc_issuer" {
+  command = plan
+  variables {
+    aks_auth_mode = "azurecli"
+  }
+  override_data {
+    target = data.azurerm_kubernetes_cluster.target
+    values = {
+      oidc_issuer_enabled = false
+      oidc_issuer_url     = ""
+      kube_config = [{
+        host                   = "https://test-aks.example"
+        cluster_ca_certificate = "dGVzdC1jYQ=="
+      }]
+    }
+  }
+  expect_failures = [data.azurerm_kubernetes_cluster.target]
+}
+
+run "preserve_identity_region_override" {
+  command = plan
+  variables {
+    connect = merge(var.connect, { location = "westus2" })
+  }
+  assert {
+    condition     = azurerm_user_assigned_identity.worker.location == "westus2"
+    error_message = "An explicit location must override the AKS region for existing worker identities."
+  }
 }
 
 run "initial_plan_with_secret" {
@@ -90,6 +228,15 @@ run "cluster_only" {
   command = apply
   variables {
     mysql_password_secret = { namespace = "mysql-demo", name = "mysql-cdc-auth", key = "CDC_PASSWORD" }
+  }
+  assert {
+    condition = (
+      data.azurerm_kubernetes_cluster.target.name == "test-aks" &&
+      data.azurerm_kubernetes_cluster.target.resource_group_name == "test" &&
+      azurerm_user_assigned_identity.worker.location == "eastus" &&
+      azurerm_federated_identity_credential.worker.issuer == "https://issuer.example/"
+    )
+    error_message = "Look up the selected AKS cluster by ARM ID and use its region and OIDC issuer for the worker identity."
   }
   assert {
     condition = (
