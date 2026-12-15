@@ -230,7 +230,7 @@ def check_sequence(db, index, trim):
     for start, end, key in db.execute(
         "SELECT start,end,key FROM objects WHERE scope=? ORDER BY start", (index,)
     ):
-        # Trim 指向最后一条已裁剪记录。它所在的对象可能已被删除。
+        # DefaultWriter 可按末条记录的起点删除整个对象，下一对象从对齐边界开始。
         if end > trim and (prev is None or prev <= trim):
             check(
                 start <= (trim // ALIGN + 1) * ALIGN,
@@ -319,7 +319,7 @@ def reconcile(db, args):
     header = plan_header(args)
     sha = hashlib.sha256(header)
     db.execute(
-        "CREATE TABLE planned(pos INTEGER PRIMARY KEY, key TEXT UNIQUE, size, etag, md5)"
+        "CREATE TABLE planned(pos INTEGER PRIMARY KEY, key TEXT UNIQUE NOT NULL, etag TEXT)"
     )
     with open(args.plan, "rb") as src:
         check(src.readline() == header, "清单版本、目标或上限不匹配")
@@ -334,14 +334,13 @@ def reconcile(db, args):
                 "SELECT size,etag,stamp,eligible,md5 FROM objects WHERE key=?", (key,)
             ).fetchone()
             expected = (obj["Size"], obj["ETag"], obj["LastModified"], 1, obj["MD5"])
-            if row is None:
-                continue
-            check(row == expected, f"原对象已变化 {key}")
-            check(ETAG.fullmatch(obj["ETag"]), "清单缺少对象标识")
-            db.execute(
-                "INSERT INTO planned VALUES(?,?,?,?,?)",
-                (pos, key, obj["Size"], obj["ETag"], obj["MD5"]),
-            )
+            # 已缺失的键仅参与最终复扫，绝不向 OCI 发送无条件删除。
+            tag = None
+            if row is not None:
+                check(row == expected, f"原对象已变化 {key}")
+                tag = obj["ETag"]
+                check(ETAG.fullmatch(tag), "清单缺少对象标识")
+            db.execute("INSERT INTO planned VALUES(?,?,?)", (pos, key, tag))
     raise RuntimeError("清单校验失败")
 
 
@@ -380,8 +379,6 @@ class WriteGate:
 def delete_batch(client, args, batch):
     pending = dict(batch)
     for attempt in range(6):
-        if not args.gate.acquire():
-            return 0
         details = oci.object_storage.models.BatchDeleteObjectsDetails(
             objects=[
                 oci.object_storage.models.BatchDeleteObjectIdentifier(
@@ -391,6 +388,9 @@ def delete_batch(client, args, batch):
             ],
             is_skip_deleted_result=False,
         )
+        # 构造请求期间其他线程可能已报错，发送前再申请配额。
+        if not args.gate.acquire() or args.gate.stop.is_set():
+            return 0
         try:
             response = client.batch_delete_objects(
                 args.namespace, args.bucket, details, retry_strategy=NO_RETRY
@@ -429,8 +429,10 @@ def delete_batch(client, args, batch):
 
 def execute(db, client, args):
     reconcile(db, args)
-    total = db.execute("SELECT count(*) FROM planned").fetchone()[0]
-    rows = db.execute("SELECT key,etag FROM planned ORDER BY pos")
+    planned, total = db.execute("SELECT count(*),count(etag) FROM planned").fetchone()
+    rows = db.execute(
+        "SELECT key,etag FROM planned WHERE etag IS NOT NULL ORDER BY pos"
+    )
     args.gate = WriteGate(args.qps)
     local = threading.local()
     errors = queue.SimpleQueue()
@@ -441,8 +443,8 @@ def execute(db, client, args):
                 local.client = args.client_factory()
             return delete_batch(local.client, args, batch)
         except Exception as exc:  # noqa: BLE001 - 主线程等待在途请求结束后重新抛出
-            errors.put(exc)
             args.gate.stop.set()
+            errors.put(exc)
             return False
 
     started = time.monotonic()
@@ -490,7 +492,7 @@ def execute(db, client, args):
     log(
         f"{args.command} acknowledged={count}/{total} elapsed={time.monotonic() - started:.1f}s，开始核验"
     )
-    if count:
+    if planned:
         db.execute("DELETE FROM objects")
         for index, scope in enumerate(args.limits):
             scan(db, client, args, index, scope)
@@ -500,7 +502,7 @@ def execute(db, client, args):
             ).fetchone(),
             "清单中仍有对象，请核实",
         )
-    log(f"delete verified count={count}")
+    log(f"delete verified count={count} planned={planned} skipped={planned - count}")
 
 
 def main(argv=None, client=None):
