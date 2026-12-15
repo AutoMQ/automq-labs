@@ -32,8 +32,7 @@ variable "connect" {
     worker_count          = number
     worker_resource_spec  = string
     kubernetes_cluster_id = string
-    location              = string
-    oidc_issuer_url       = string
+    location              = optional(string)
     node_pool_name        = string
     namespace             = string
     service_account       = string
@@ -61,10 +60,42 @@ provider "azurerm" {
   features {}
 }
 
-# Use a separate kubeconfig for this cluster. Never select the workstation's default context.
+# AKS is provisioned by the environment stack before this example runs.
+data "azurerm_kubernetes_cluster" "target" {
+  name                = local.aks_name
+  resource_group_name = local.resource_group_name
+
+  lifecycle {
+    postcondition {
+      condition = try(
+        startswith(self.kube_config[0].host, "https://") &&
+        length(trimspace(self.kube_config[0].cluster_ca_certificate)) > 0,
+        false
+      )
+      error_message = "AKS did not return the API endpoint and CA. Check that the Terraform identity can list cluster user credentials on the selected AKS cluster."
+    }
+    postcondition {
+      condition     = self.oidc_issuer_enabled && try(startswith(self.oidc_issuer_url, "https://"), false)
+      error_message = "Enable the OIDC issuer and Workload Identity on the selected AKS cluster before creating Connect workers."
+    }
+  }
+}
+
 provider "kubernetes" {
-  config_path            = "${path.module}/.terraform/${local.aks_name}.yaml"
-  config_context_cluster = local.aks_name
+  host                   = data.azurerm_kubernetes_cluster.target.kube_config[0].host
+  cluster_ca_certificate = base64decode(data.azurerm_kubernetes_cluster.target.kube_config[0].cluster_ca_certificate)
+
+  # Use the AKS subscription even when the Azure CLI defaults to another one.
+  exec {
+    api_version = "client.authentication.k8s.io/v1beta1"
+    command     = "kubelogin"
+    args = [
+      "get-token", "--login", "azurecli",
+      "--subscription", local.aks_id_parts[2],
+      # Microsoft Entra server application ID shared by AKS clusters.
+      "--server-id", "6dae42f8-4368-4678-94ff-3960e28e3630",
+    ]
+  }
 }
 
 resource "automq_connect_cluster" "mysql" {
