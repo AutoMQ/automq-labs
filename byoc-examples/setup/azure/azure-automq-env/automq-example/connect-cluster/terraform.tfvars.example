@@ -1,0 +1,44 @@
+connect = {
+  name                  = "azure-connect-demo"
+  environment_id        = "<environment-id>"
+  kafka_instance_id     = "<kafka-instance-id>"
+  version               = "5.4.0"
+  plugin_version        = "3.1.2"
+  worker_count          = 1
+  worker_resource_spec  = "TIER1"
+  kubernetes_cluster_id = "/subscriptions/<subscription-id>/resourceGroups/<resource-group>/providers/Microsoft.ContainerService/managedClusters/<aks-name>"
+  location              = "eastus"
+  oidc_issuer_url       = "<aks-oidc-issuer-url>"
+  node_pool_name        = "automq"
+  namespace             = "connect-demo"
+  service_account       = "connect-worker"
+  ops_container_id      = "/subscriptions/<subscription-id>/resourceGroups/<resource-group>/providers/Microsoft.Storage/storageAccounts/<storage-account>/blobServices/default/containers/<ops-container>"
+  blob_role_id          = "/subscriptions/<subscription-id>/providers/Microsoft.Authorization/roleDefinitions/<labs-blob-runtime-role-guid>"
+}
+
+# Set true to create the Connector on the first apply or add it later.
+# Switching back to false removes the Connector, its data topic, user and ACLs.
+create_mysql_connector = false
+
+# Use an existing, dedicated Kubernetes Secret or supply TF_VAR_mysql_password.
+# mysql_password_secret = {
+#   namespace = "mysql-demo"
+#   name      = "mysql-cdc-auth"
+#   key       = "CDC_PASSWORD"
+# }
+
+# Set these for an existing MySQL server reachable from the Worker.
+# mysql_hostname  = "mysql.internal.example"
+# mysql_port      = 3306
+# mysql_user      = "debezium"
+# mysql_database  = "inventory"
+# mysql_table     = "customers"
+# mysql_server_id = 184054
+
+# Optional names. Use a new topic prefix and replication ID for each source.
+# connector_name = "mysql-cdc-demo"
+# topic_prefix   = "mysql-cdc"
+# kafka_username = "mysql-cdc-writer"
+
+# Optional if the Kafka instance has more than one private SASL_PLAINTEXT endpoint.
+# kafka_bootstrap_servers = "private-kafka.example:9102"

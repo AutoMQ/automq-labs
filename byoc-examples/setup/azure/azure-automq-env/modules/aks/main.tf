@@ -87,6 +87,11 @@ resource "azurerm_kubernetes_cluster" "aks" {
     orchestrator_version         = var.kubernetes_version
     temporary_name_for_rotation  = "systmp"
     zones                        = [1, 2, 3]
+
+    # Match the upgrade settings AKS populates when creating the system pool.
+    upgrade_settings {
+      max_surge = "10%"
+    }
   }
 
   network_profile {

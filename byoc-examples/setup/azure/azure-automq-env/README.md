@@ -1,3 +1,7 @@
+---
+last_updated: 2026-12-15
+---
+
 # Deploy AutoMQ BYOC Environment on Azure with Terraform
 
 This evaluation quick-start deploys an AutoMQ BYOC 8.x Console and an AKS
@@ -83,9 +87,10 @@ password when prompted, then finish **System Initialization**.
 
 ## Create an AutoMQ Instance
 
-For a step-by-step Terraform walkthrough after System Initialization, see
-[automq-example](automq-example/README.md): create Service Account credentials,
-provision a managed Azure Kafka Instance, and add a Debezium JDBC Sink for PostgreSQL.
+After System Initialization, follow the [Terraform walkthrough](automq-example/README.md)
+to create a Kafka Instance and a Connect Cluster on AKS. To stream changes
+from an existing MySQL table into Kafka, enable the MySQL CDC Connector in
+the same Connect Cluster configuration.
 
 In the Console, create a K8S Instance using:
 
