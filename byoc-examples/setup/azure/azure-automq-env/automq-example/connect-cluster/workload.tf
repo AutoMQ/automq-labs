@@ -1,7 +1,7 @@
 resource "azurerm_user_assigned_identity" "worker" {
   name                = "uai-${var.connect.name}"
   resource_group_name = local.resource_group_name
-  location            = var.connect.location
+  location            = coalesce(var.connect.location, data.azurerm_kubernetes_cluster.target.location)
 }
 
 # Reuse the Labs blob data role, scoped only to the Ops container.
@@ -32,6 +32,6 @@ resource "azurerm_federated_identity_credential" "worker" {
   name                      = "fic-${var.connect.name}"
   user_assigned_identity_id = azurerm_user_assigned_identity.worker.id
   audience                  = ["api://AzureADTokenExchange"]
-  issuer                    = var.connect.oidc_issuer_url
+  issuer                    = data.azurerm_kubernetes_cluster.target.oidc_issuer_url
   subject                   = "system:serviceaccount:${kubernetes_namespace_v1.connect.metadata[0].name}:${kubernetes_service_account_v1.worker.metadata[0].name}"
 }

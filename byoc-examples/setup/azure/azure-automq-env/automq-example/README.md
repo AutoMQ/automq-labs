@@ -130,13 +130,37 @@ and update behavior, see the
 
 ## Run MySQL CDC on AKS
 
+### Authenticate to AKS
+
+Terraform uses `kubernetes_cluster_id` to look up the AKS endpoint, CA
+certificate, region and OIDC issuer. The Kubernetes provider uses
+`kubelogin get-token` to refresh tokens for the subscription in that ID.
+You can skip downloading a kubeconfig.
+
+Install the [Azure CLI](https://learn.microsoft.com/cli/azure/install-azure-cli)
+and [Azure kubelogin](https://azure.github.io/kubelogin/install.html) on
+the machine running Terraform. Use [kubelogin v0.2.19 or later](https://github.com/Azure/kubelogin/releases/tag/v0.2.19)
+for the `--subscription` option. Run `az login` if you need to sign in to
+the AKS tenant. Keep the session valid for `plan`, `apply` and `destroy`.
+
+- The Terraform machine must reach the AKS API. Private clusters require
+  private DNS resolution and network access.
+- The AzureRM identity needs permission to read the cluster, list cluster
+  user credentials, create and federate a managed identity, and assign the
+  Blob role. Protect state and saved plans because the AKS data source can
+  also return admin credentials when the caller has that permission.
+- The Azure CLI identity needs Kubernetes permissions to manage the namespace
+  and service account. The Console's managed identity has separate permissions.
+
 ### Configure the Connect Cluster
 
 Use [connect-cluster/terraform.tfvars.example](connect-cluster/terraform.tfvars.example)
 as the template for `connect-cluster/terraform.tfvars`. Set `kafka_instance_id` to
 the output of the previous step. Use the AKS cluster ID and node pool from the
-environment outputs. Check the Connect version and active MySQL plugin version
-in the Console. The Worker uses the Labs Blob Runtime role scoped to the Ops
+environment outputs. The worker identity defaults to the AKS region. Keep
+`connect.location` if your existing identity uses a different region.
+Check the Connect version and active MySQL plugin version in the Console.
+The Worker uses the Labs Blob Runtime role scoped to the Ops
 container for logs and metrics. Use the scope and role definition ID of
 `module.iam.azurerm_role_assignment.workload_blob_runtime["ops"]`.
 
@@ -146,13 +170,6 @@ If MySQL is ready, configure the Connector below before the first apply.
 The AutoMQ provider waits for the cluster to become ready before creating
 the Connector. To provision only the cluster, leave `create_mysql_connector`
 set to `false` and skip to [Apply the configuration](#apply-the-configuration).
-
-The Kubernetes provider expects an authorized kubeconfig in
-`connect-cluster/.terraform/<aks-name>.yaml` with the AKS cluster name as
-its cluster entry. Run `terraform init` in `connect-cluster/` first. Keep this
-file private. The caller needs permission to manage a namespace and a service
-account on this AKS cluster, create and federate an Azure managed identity,
-and assign the Blob role. The Worker gets no Kubernetes admin role.
 
 ### Capture an existing MySQL table
 
@@ -182,7 +199,7 @@ to the intended private address of that same instance. Use a fresh connector
 name, Kafka username and topic prefix for each deployment.
 
 If the password is stored in an existing Kubernetes Secret on the same AKS
-cluster, add its reference to `terraform.tfvars`. The Terraform caller needs
+cluster, add its reference to `terraform.tfvars`. The Azure CLI identity needs
 permission to read the Secret. Use a dedicated Secret because Terraform
 stores all its keys in state. Restrict access to state and saved plans.
 
@@ -200,8 +217,8 @@ For other password sources, omit `mysql_password_secret` and supply
 ### Apply the configuration
 
 From `connect-cluster/`, run the following commands with the AutoMQ environment
-variables set and the Azure CLI signed in. To add CDC to an existing cluster,
-use the same directory and Terraform state.
+variables set. To add CDC to an existing cluster, use the same directory and
+Terraform state.
 
 ```bash
 terraform init
