@@ -12,39 +12,67 @@ terraform {
 # Read the endpoint and Service Account credentials from AUTOMQ_BYOC_* variables.
 provider "automq" {}
 
-# Edit environment-specific values here before running this example.
-locals {
-  environment_id          = "<environment-id>"
-  kubernetes_cluster_id   = "/subscriptions/<subscription-id>/resourceGroups/<resource-group>/providers/Microsoft.ContainerService/managedClusters/<aks-name>"
-  node_pool_name          = "automq"
-  automq_version          = "<supported-data-plane-version>"
-  instance_type           = "<supported-instance-type>"
-  load_balancer_subnet_id = "/subscriptions/<subscription-id>/resourceGroups/<network-resource-group>/providers/Microsoft.Network/virtualNetworks/<vnet-name>/subnets/<private-subnet-name>"
-  zones                   = ["<zone-1>", "<zone-2>", "<zone-3>"]
+variable "instance" {
+  description = "Settings for a three-zone AutoMQ Kafka instance on an existing AKS node pool."
+  nullable    = false
+  type = object({
+    name                    = string
+    environment_id          = string
+    automq_version          = string
+    kubernetes_cluster_id   = string
+    node_pool_name          = string
+    instance_type           = string
+    zones                   = list(string)
+    load_balancer_subnet_id = string
+    wal_mode                = optional(string, "EBSWAL")
+
+    # Provider 0.4.8 rejects a literal K8S type while the cluster ID is still unknown.
+    deploy_type = optional(string, "K8S")
+  })
+
+  validation {
+    condition     = var.instance.deploy_type == "K8S"
+    error_message = "This Azure example requires a K8S deployment."
+  }
+
+  validation {
+    condition     = length(var.instance.zones) == 3 && length(distinct(var.instance.zones)) == 3
+    error_message = "Provide three distinct availability zones for the AKS node pool."
+  }
 }
 
 resource "automq_kafka_instance" "demo" {
-  environment_id = local.environment_id
-  name           = "azure-managed-demo"
+  environment_id = var.instance.environment_id
+  name           = var.instance.name
   description    = "Azure managed three zone demo"
-  version        = local.automq_version
+  version        = var.instance.automq_version
 
   compute_specs = {
-    deploy_type         = "K8S"
+    deploy_type         = var.instance.deploy_type
     pricing_mode        = "UsageBased"
     reserved_node_count = 3
-    instance_types      = [local.instance_type]
+    instance_types      = [var.instance.instance_type]
 
-    kubernetes_cluster_id            = local.kubernetes_cluster_id
-    kubernetes_load_balancer_subnets = [local.load_balancer_subnet_id]
-    networks = [for zone in local.zones : {
+    kubernetes_cluster_id            = var.instance.kubernetes_cluster_id
+    kubernetes_load_balancer_subnets = [var.instance.load_balancer_subnet_id]
+    networks = [for zone in var.instance.zones : {
       zone    = zone
       subnets = [] # AKS workload zones come from the node pool.
     }]
 
     schedule_spec = yamlencode({
-      nodeSelector = {
-        "kubernetes.azure.com/agentpool" = local.node_pool_name
+      affinity = {
+        nodeAffinity = {
+          requiredDuringSchedulingIgnoredDuringExecution = {
+            nodeSelectorTerms = [{
+              matchExpressions = [{
+                key      = "kubernetes.azure.com/agentpool"
+                operator = "In"
+                values   = [var.instance.node_pool_name]
+              }]
+            }]
+          }
+        }
       }
       tolerations = [{
         key      = "dedicated"
@@ -60,7 +88,7 @@ resource "automq_kafka_instance" "demo" {
   }
 
   features = {
-    wal_mode = "S3WAL" # Object-storage WAL uses Azure Blob in this environment.
+    wal_mode = var.instance.wal_mode
     security = {
       authentication_methods   = ["sasl"]
       transit_encryption_modes = ["plaintext"]
@@ -70,6 +98,10 @@ resource "automq_kafka_instance" "demo" {
 
 output "instance_id" {
   value = automq_kafka_instance.demo.id
+}
+
+output "instance_status" {
+  value = automq_kafka_instance.demo.status
 }
 
 output "endpoints" {

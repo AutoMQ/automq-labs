@@ -1,3 +1,7 @@
+# For a lab cluster with local accounts enabled, use AKS administrator credentials.
+# Set "azurecli" to use your Microsoft Entra identity with kubelogin instead.
+aks_auth_mode = "admin"
+
 # Terraform discovers the AKS endpoint, CA, region and OIDC issuer from kubernetes_cluster_id.
 connect = {
   name                  = "azure-connect-demo"
