@@ -21,6 +21,19 @@ terraform {
   }
 }
 
+variable "aks_auth_mode" {
+  description = "Use admin for AKS local administrator credentials or azurecli for Microsoft Entra authentication via kubelogin."
+  type        = string
+  # Existing deployments keep their Azure CLI identity unless they opt in to admin.
+  default  = "azurecli"
+  nullable = false
+
+  validation {
+    condition     = contains(["admin", "azurecli"], var.aks_auth_mode)
+    error_message = "Set aks_auth_mode to \"admin\" or \"azurecli\"."
+  }
+}
+
 variable "connect" {
   description = "Settings for a Connect Cluster backed by an existing AutoMQ Kafka instance on AKS."
   type = object({
@@ -47,6 +60,7 @@ variable "connect" {
 }
 
 locals {
+  use_aks_admin       = var.aks_auth_mode == "admin"
   aks_id_parts        = split("/", var.connect.kubernetes_cluster_id)
   aks_name            = local.aks_id_parts[8]
   resource_group_name = local.aks_id_parts[4]
@@ -67,9 +81,21 @@ data "azurerm_kubernetes_cluster" "target" {
 
   lifecycle {
     postcondition {
-      condition = try(
+      condition = !local.use_aks_admin || try(
+        startswith(self.kube_admin_config[0].host, "https://") &&
+        alltrue([for value in [
+          self.kube_admin_config[0].cluster_ca_certificate,
+          self.kube_admin_config[0].client_certificate,
+          self.kube_admin_config[0].client_key,
+        ] : length(trimspace(base64decode(value))) > 0]),
+        false
+      )
+      error_message = "AKS admin credentials are unavailable. Check that local accounts are enabled and the Terraform identity can list cluster admin credentials, or set aks_auth_mode to \"azurecli\" to use Microsoft Entra authentication."
+    }
+    postcondition {
+      condition = local.use_aks_admin || try(
         startswith(self.kube_config[0].host, "https://") &&
-        length(trimspace(self.kube_config[0].cluster_ca_certificate)) > 0,
+        length(trimspace(base64decode(self.kube_config[0].cluster_ca_certificate))) > 0,
         false
       )
       error_message = "AKS did not return the API endpoint and CA. Check that the Terraform identity can list cluster user credentials on the selected AKS cluster."
@@ -81,20 +107,31 @@ data "azurerm_kubernetes_cluster" "target" {
   }
 }
 
-provider "kubernetes" {
-  host                   = data.azurerm_kubernetes_cluster.target.kube_config[0].host
-  cluster_ca_certificate = base64decode(data.azurerm_kubernetes_cluster.target.kube_config[0].cluster_ca_certificate)
+locals {
+  aks_config = (local.use_aks_admin
+    ? data.azurerm_kubernetes_cluster.target.kube_admin_config
+    : data.azurerm_kubernetes_cluster.target.kube_config
+  )[0]
+}
 
-  # Use the AKS subscription even when the Azure CLI defaults to another one.
-  exec {
-    api_version = "client.authentication.k8s.io/v1beta1"
-    command     = "kubelogin"
-    args = [
-      "get-token", "--login", "azurecli",
-      "--subscription", local.aks_id_parts[2],
-      # Microsoft Entra server application ID shared by AKS clusters.
-      "--server-id", "6dae42f8-4368-4678-94ff-3960e28e3630",
-    ]
+provider "kubernetes" {
+  host                   = local.aks_config.host
+  cluster_ca_certificate = base64decode(local.aks_config.cluster_ca_certificate)
+  client_certificate     = local.use_aks_admin ? base64decode(local.aks_config.client_certificate) : null
+  client_key             = local.use_aks_admin ? base64decode(local.aks_config.client_key) : null
+
+  dynamic "exec" {
+    for_each = local.use_aks_admin ? [] : [1]
+    content {
+      api_version = "client.authentication.k8s.io/v1beta1"
+      command     = "kubelogin"
+      args = [
+        "get-token", "--login", "azurecli",
+        "--subscription", local.aks_id_parts[2],
+        # Microsoft Entra server application ID shared by AKS clusters.
+        "--server-id", "6dae42f8-4368-4678-94ff-3960e28e3630",
+      ]
+    }
   }
 }
 

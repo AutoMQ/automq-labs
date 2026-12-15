@@ -1,0 +1,24 @@
+# Copy this file to terraform.tfvars and replace the values in angle brackets.
+# Set the Console endpoint and service account credentials via AUTOMQ_BYOC_*.
+instance = {
+  # Find the environment ID in Console > System Settings. Choose a Data Plane
+  # version available in that environment.
+  name           = "azure-managed-demo"
+  environment_id = "<environment-id>"
+  automq_version = "5.5.16"
+
+  # From this directory, use the Azure environment's Terraform outputs.
+  # terraform -chdir=../.. output -raw kubernetes_cluster_id
+  # terraform -chdir=../.. output -raw private_subnet_id
+  kubernetes_cluster_id   = "<aks-arm-resource-id>"
+  load_balancer_subnet_id = "<private-subnet-arm-resource-id>"
+
+  # Match the AKS node pool name, VM size, and three availability zones.
+  # terraform -chdir=../.. output -raw automq_nodepool_name
+  node_pool_name = "automq"
+  instance_type  = "Standard_D4as_v5"
+  zones          = ["1", "2", "3"]
+
+  # Optional. The default uses Azure managed disks.
+  # wal_mode = "EBSWAL"
+}
