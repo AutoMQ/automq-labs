@@ -11,6 +11,8 @@ import os
 from pathlib import Path
 import re
 import select
+import secrets
+import string
 import shlex
 import sys
 import time
@@ -535,7 +537,7 @@ class UI:
         self.show('')
         getattr(self.show, 'form_prompt', self.explain)(text)
         if current is not None:
-            self.show(tr('Current/default: {0} (Enter to keep)', current if current_label is None else current_label))
+            self.explain(tr('Current/default: {0} (Enter to keep)', current if current_label is None else current_label))
         if initial:
             self.explain(tr('Copy and correct the previous input.'))
             self.show(initial if initial.isprintable() else json.dumps(initial, ensure_ascii=False))
@@ -625,7 +627,7 @@ class UI:
             if value == 'd' and details:
                 details()
                 continue
-            self.show(tr('Explicit confirmation is required; Enter does not confirm.'))
+            self.explain('! ' + tr('Explicit confirmation is required; Enter does not confirm.'))
 
     def confirm_dialog(self, title, message, *, accept, decline):
         if self.forms:
@@ -645,7 +647,7 @@ class UI:
                 self.show(line)
         while True:
             try:
-                if self.prompt(tr('Enter yes to continue or b to return to the choices.'), remember=False).lower() == 'yes':
+                if self.prompt(tr('Enter yes to confirm or b to decline.'), remember=False).lower() == 'yes':
                     diagnostics.record_event('confirmation', outcome='accepted')
                     return True
             except Back:
@@ -682,7 +684,7 @@ class UI:
             if not options:
                 primary = [action for action in actions if action.partition('. ')[0] in ('c', 'm')]
                 other_actions = [action for action in actions if action not in primary]
-                choice = self.form_action(tr('No resources found.'), (*primary, *other_actions, tr('b. Back')))
+                choice = self.form_action(tr('Next action'), (*primary, *other_actions, tr('b. Back')))
                 if choice == 'b':
                     raise Back()
                 return choice
@@ -696,6 +698,8 @@ class UI:
 
     def preparation(self, path, back_label='Back to resource list', *, continue_label=None, show_script=False,
                     handoff=False, execution='aws'):
+        if getattr(self, 'native_delivery', False) and execution == 'aws':
+            raise SetupError(tr('Cloud changes are disabled during configuration. Review the deployment plan first.'))
         path = Path(path)
         target = self.preparation_target if execution == 'aws' else None
         can_run = target is not None or execution == 'local'
@@ -757,6 +761,8 @@ class UI:
             self.show(tr('Run file: bash {0}', shlex.quote(str(path))))
 
     def run_preparation_here(self, path, target):
+        if getattr(self, 'native_delivery', False) and target is not None:
+            raise SetupError(tr('Cloud changes are disabled during configuration. Review the deployment plan first.'))
         from deployment_preparation import PreparationError, aws_check_category, run, verify_preparation_account
 
         try:
@@ -839,8 +845,11 @@ class UI:
 
     def choose(self, text, fetch, label, identity, current=None, prepare=None, refresh=True, *,
                empty_text=None, check_details=(), create=None, prepare_label=None, no_match=None, default_first=False,
-               shortcuts=(), allow_manual_entry=True, refresh_label=None, primary=None, announce_selection=True):
+               shortcuts=(), allow_manual_entry=True, refresh_label=None, primary=None, announce_selection=True,
+               require_selection=False):
         """Put rows matched by primary above actions and inventory. An empty empty_text hides the empty state."""
+        if getattr(self, 'native_delivery', False):
+            create = prepare = None
         page = 0
         preferred = identity(current) if current is not None else None
         if refresh:
@@ -852,7 +861,9 @@ class UI:
                 self.retry_after_error(tr('Could not load choices for {0}', text), e)
                 continue
             current = next((row for row in rows if identity(row) == preferred),
-                           rows[0] if default_first and rows else None)
+                           rows[0] if default_first and rows and preferred is None else None)
+            if preferred is not None and current is None:
+                self.explain(tr("The previous selection is no longer available. Choose again."))
             first, inventory = [], []
             for index, row in enumerate(rows, 1):
                 destination = first if primary and primary(row) else inventory
@@ -878,6 +889,8 @@ class UI:
                         selected = next((str(index) for index, row in enumerate(rows, 1)
                                          if current is not None and identity(row) == identity(current)), '1')
                         options = [*first, *primary_options, *inventory]
+                        if current is None and (require_selection or preferred is not None):
+                            selected = None
                         choice = self.forms.select(text, options, current=selected, actions=all_actions, no_match=no_match)
                     elif self.forms:
                         if empty_text != '':
@@ -949,9 +962,22 @@ class UI:
                         if refresh:
                             self.remember_input('resource', text, identity(found))
                         if announce_selection:
-                            self.show(tr('\nSelected: {0}', label(found)))
+                            self.explain(tr('\nSelected: {0}', label(found)))
                         return found
-                    self.explain(no_match or tr('No option matches that input. Enter a number shown in this list or the full resource ID or name.'))
+                    if require_selection and not choice:
+                        self.explain(tr('No option selected. Enter a number from the list.'))
+                    else:
+                        self.explain(no_match or tr('No option matches that input. Enter a number shown in this list or the full resource ID or name.'))
+
+
+def generate_initial_password():
+    # Keep the password safe for both the environment file and the Helm Secret.
+    groups = (string.ascii_uppercase, string.ascii_lowercase, string.digits, '-_.')
+    alphabet = ''.join(groups)
+    while True:
+        value = ''.join(secrets.choice(alphabet) for _ in range(16))
+        if all(any(c in group for c in value) for group in groups):
+            return value
 
 
 class Wizard:
@@ -1001,9 +1027,11 @@ class Wizard:
         self.state = {}
         self.nodes = list(self.NODE_TITLES)
         self.snapshots = []
+        self.fixed_nodes = set()
         self.artifact_owners = {}
         self.input_drafts = {}
         self.checkpoint = None
+        self._vm_coverage = {}  # Advisory only. Do not persist a subnet inventory across sessions.
 
     def input_scope(self, node, upstream):
         if node in self.INDEPENDENT_INPUT_NODES:
@@ -1017,7 +1045,7 @@ class Wizard:
         titles = {
             'configuration_mode': 'Choose how to provide AWS resources',
             'discovery_account': 'Target AWS account',
-            'discovery_preflight': 'Choose how the wizard uses AWS permissions',
+            'discovery_preflight': 'Check read access to AWS resources',
         }
         self.NODE_TITLES = {**self.NODE_TITLES, **titles}
         first = ['configuration_mode', 'console_choice', 'home', 'deployment', 'discovery_account',
@@ -1036,21 +1064,26 @@ class Wizard:
         self.aws = OfflineAWS(region) if self.state.get('configuration_mode') == 'manual' else self.aws_factory(region)
 
     def configuration_mode(self):
-        from option_details import recommendation_label
-
+        title = tr('How should the wizard get your AWS resources?')
         options = [
-            ('automatic', recommendation_label('Discover and check AWS resources using this machine',
-                                               tr('this machine has AWS read access'))),
-            ('manual', recommendation_label('Plan manually and export (no cloud permissions required)',
-                                            tr('you cannot grant access on this machine'))),
+            ('automatic', tr('Discover AWS resources (recommended with read access)')),
+            ('manual', tr('Enter resources manually')),
         ]
-        self.ui.explain(tr('Automatic discovery uses your current AWS CLI identity to list resources and check their settings. The wizard provides a read-only IAM policy and checks access before discovery.'))
-        self.ui.explain(tr('Manual entry only checks input formats. You verify the resources using AWS Console or the supplied commands and confirm the results. You can export the deployment files without AWS credentials, AWS CLI or kubectl.'))
+        self.ui.show('')
+        self.ui.explain(tr('• Automatic discovery · Check your AWS CLI identity and read access. Choose resources from lists without copying IDs.'))
+        self.ui.explain(tr('• Manual entry · Generate Terraform files without AWS access. Manual entry only checks input formats. Ask an administrator to verify the resources.'))
+        self.ui.show('')
+        self.ui.explain(tr('No AWS resources are changed.\nDeployment requires separate permissions and confirmation.'))
         current = next((option for option in options if option[0] == self.state.get('configuration_mode')), options[0])
-        selected, _ = self.ui.choose(tr('How should the wizard get your AWS resources?'), lambda: options,
-                                     lambda row: row[1], lambda row: row[0], current, refresh=False)
-        self.state['configuration_mode'] = selected
+        selected, _ = self.ui.choose(
+            title, lambda: options, lambda row: row[1], lambda row: row[0], current, refresh=False,
+            shortcuts=(tr('i. Review the read-only IAM policy before discovery'),))
+        if selected == 'i':
+            self.ui.explain(tr('Choose the platform and Region first. You can save the policy before starting AWS discovery.'))
+        self.state['discovery_intent'] = 'review' if selected == 'i' else selected
+        self.state['configuration_mode'] = 'automatic' if selected == 'i' else selected
         self.state.pop('manual_groups', None)
+        self.state.pop('manual_vpc', None)
 
     def discovery_account(self):
         self.manual_discovery_account()
@@ -1076,9 +1109,15 @@ class Wizard:
                                                    pattern(r'[0-9]{12}', '123456789012'), source=source, lookup=lookup)
 
     def switch_to_manual_configuration(self):
-        self.manual_discovery_account()
+        if not self.state.get('account'):
+            self.manual_discovery_account()
         self.state['configuration_mode'] = 'manual'
         self.state.pop('manual_groups', None)
+        self.state['discovery_intent'] = 'manual'
+        # Back must not restore automatic queries after an explicit switch to offline entry.
+        for previous in self.snapshots:
+            if previous.get('configuration_mode') == 'automatic':
+                previous.update(configuration_mode='manual', discovery_intent='manual')
         self.configure_aws()
 
     def discovery_preflight(self):
@@ -1091,86 +1130,98 @@ class Wizard:
         console_mode = self.state['console_mode']
         policy_path = section_directory(self.directory, 'diagnostics') / 'discovery-read-policy.json'
         features = set(self.state.get('discovery_features', ()))
-        self.ui.explain(tr('You chose automatic discovery. This step checks which reads your current AWS CLI identity '
-                           'can perform. If access is missing, request it or verify the resource manually.'))
-        self.ui.explain(tr('You can plan without AWS or Kubernetes permissions. Switch to manual planning if you '
-                           'prefer not to use cloud access.'))
-        self.ui.explain(tr('If the wizard deploys from this machine, the executing identity needs permission for '
-                           'the deployment. The wizard asks you to confirm before making changes.'))
+        self.state.pop('manual_vpc', None)
         if console_mode == 'software':
-            self.ui.explain(tr('For Helm deployment on EKS, review the operator’s Kubernetes permissions and '
+            self.ui.explain('• ' + tr('For Helm deployment on EKS, review the operator’s Kubernetes permissions and '
                                'the Kafka Pod IAM policy. The wizard exports both.'))
         elif console_mode == 'existing':
-            self.ui.explain(tr('The existing Console needs permission to create and manage the new Kafka '
+            self.ui.explain('• ' + tr('The existing Console needs permission to create and manage the new Kafka '
                                'cluster. Review the required Console and Kafka IAM policies before deploying.'))
         else:
-            self.ui.explain(tr('AutoMQ Console (control plane) and Kafka (data plane) need their own runtime permissions. The wizard shows each component’s permissions during deployment review.'))
+            self.ui.explain('• ' + tr('AutoMQ Console (control plane) and Kafka (data plane) need their own runtime permissions. The wizard shows each component’s permissions during deployment review.'))
 
-        def choose(title, options):
-            return self.ui.choose(title, lambda: options,
-                                  lambda row: row[1], lambda row: row[0], options[0], refresh=False)[0]
+        def choose(title, options, *, policy=False):
+            shortcuts = (tr('i. View and save the read-only IAM policy'),) if policy else ()
+            return self.ui.choose(title, lambda: options, lambda row: row[1], lambda row: row[0],
+                                  options[0], refresh=False, shortcuts=shortcuts)[0]
 
-        menu_title = tr('How do you want to continue configuring AWS resources?')
-        use_current = ('current', tr('Continue with current permissions and enter values manually if needed'))
-        manual_entry = ('manual', tr('Plan manually and export (no cloud permissions required)'))
-        view_policy = ('policy', tr('View and export the read-only IAM policy'))
+        manual_entry = ('manual', tr('Enter resources manually and export Terraform configuration (no AWS access required)'))
 
         def save_policy(account):
             policy = discovery_policy(region, platform, console_mode, account=account, features=features)
             write_private(policy_path, policy)
             return policy
 
-        def choose_with_policy(options):
+        def show_policy():
             condition_text = {
                 'aws:RequestedRegion': 'Requests must target AWS Region {0}.',
                 'route53:VPCs': 'The VPC filter must match {0}.',
                 's3:ResourceAccount': 'The S3 bucket must belong to AWS account {0}.',
             }
+            if not self.state.get('account'):
+                self.manual_discovery_account()
+            account = self.state['account']
+            policy = save_policy(account)
+            self.ui.section(tr('AWS read-only policy for the wizard'))
+            self.ui.explain(tr('AWS account: {0} · Region: {1}', account, region))
+            self.ui.explain(tr('Share this JSON with your AWS administrator. Request the read permissions '
+                               'needed for the checks you want the wizard to run.'))
+            self.ui.show(str(policy_path))
+            self.ui.explain(tr('An asterisk covers all matching resources. Where a permission has a condition, that condition also applies.'))
+            for title, purpose, grants in discovery_policy_groups(policy, platform, console_mode, features=features):
+                self.ui.section(tr(title))
+                self.ui.explain(tr(purpose))
+                for actions, resource, conditions in grants:
+                    self.ui.show(', '.join(actions))
+                    self.ui.explain(tr('Resource scope · {0}', resource))
+                    for entries in conditions.values():
+                        for key, value in entries.items():
+                            self.ui.explain(tr(condition_text.get(key, '{0}'), value))
             while True:
-                action = choose(menu_title, options)
-                if action != 'policy':
-                    return action
-                if not self.state.get('account'):
-                    try:
-                        self.manual_discovery_account()
-                    except Back:
-                        continue
-                account = self.state['account']
-                policy = save_policy(account)
-                self.ui.section(tr('AWS read-only policy for the wizard'))
-                self.ui.explain(tr('AWS account: {0} · Region: {1}', account, region))
-                self.ui.explain(tr('Share this JSON with your AWS administrator. Request the read permissions '
-                                   'needed for the checks you want the wizard to run.'))
-                self.ui.show(str(policy_path))
-                self.ui.explain(tr('An asterisk covers all matching resources. Where a permission has a condition, that condition also applies.'))
-                for title, purpose, grants in discovery_policy_groups(policy, platform, console_mode, features=features):
-                    self.ui.section(tr(title))
-                    self.ui.explain(tr(purpose))
-                    for actions, resource, conditions in grants:
-                        self.ui.show(', '.join(actions))
-                        self.ui.explain(tr('Resource scope · {0}', resource))
-                        for entries in conditions.values():
-                            for key, value in entries.items():
-                                self.ui.explain(tr(condition_text.get(key, '{0}'), value))
-                while True:
-                    try:
-                        choice = choose(tr('Read-only policy'), [
-                            ('json', tr('Show the complete policy JSON')),
-                            ('back', tr('Return to the permissions check')),
-                        ])
-                    except Back:
-                        break
-                    if choice == 'back':
-                        break
-                    self.ui.section(tr('Complete read-only policy JSON'))
-                    self.ui.show(policy_path.read_text().rstrip())
+                try:
+                    choice = choose(tr('Read-only policy'), [
+                        ('json', tr('Show the complete policy JSON')),
+                        ('back', tr('Return to the permissions check')),
+                    ])
+                except Back:
+                    break
+                if choice == 'back':
+                    break
+                self.ui.section(tr('Complete read-only policy JSON'))
+                self.ui.show(policy_path.read_text().rstrip())
 
-        action = choose_with_policy([('prepare', tr('Let the wizard check permissions (recommended)')),
-                                     use_current, manual_entry, view_policy])
-        while True:
+        def recovery_choice(options, denied):
+            while True:
+                action = choose(tr('How do you want to resolve the AWS check?'), options, policy=denied)
+                if action != 'i':
+                    return action
+                try:
+                    show_policy()
+                except Back:
+                    continue
+
+        # Older checkpoints did not disclose the preflight in the first choice.
+        intent = self.state.get('discovery_intent')
+        if intent == 'review' or (self.checkpoint and intent != 'automatic'):
+            if intent == 'review':
+                show_policy()
+            else:
+                self.ui.explain(tr('• Automatic discovery · Check your AWS CLI identity and read access. Choose resources from lists without copying IDs.'))
+                self.ui.explain(tr('No AWS resources are changed.\nDeployment requires separate permissions and confirmation.'))
+            while True:
+                action = choose(tr('How should the wizard get your AWS resources?'),
+                                [('automatic', tr('Start read-only discovery')), manual_entry], policy=True)
+                if action != 'i':
+                    break
+                show_policy()
             if action == 'manual':
                 self.switch_to_manual_configuration()
                 return
+            if intent == 'review' and console_mode != 'software':
+                self.check_subscription(after_review=True)
+            self.state['discovery_intent'] = 'automatic'
+
+        while True:
             with operation(self.ui.show, tr('Checking the wizard’s read-only AWS access'), stage='aws.permissions_preflight'):
                 result = run_discovery_preflight(self.aws, self.state.get('account'), platform, console_mode,
                                                  features=features)
@@ -1180,15 +1231,15 @@ class Wizard:
                 failed=sum(row['status'] == 'failed' for row in result['checks']),
             )
             if identity_error:
-                self.ui.show_error(
-                    tr('Could not verify the AWS identity for discovery'),
-                    SetupError(identity_error, recovery=(
-                        tr('Sign in to the deployment account and check again. To change the AWS CLI profile, restart with the same output directory.'),
-                    )),
-                )
-                if choose_with_policy([('retry', tr('Check the current AWS CLI identity again')),
-                                       view_policy, manual_entry]) == 'manual':
-                    action = 'manual'
+                recovery = result.get('identity_recovery', ())
+                if result.get('identity_category') == 'account_mismatch':
+                    recovery = (tr('Sign in to the deployment account and check again. To change the AWS CLI profile, restart with the same output directory.'),)
+                self.ui.show_error(tr('Could not verify the AWS identity for discovery'),
+                                   SetupError(identity_error, recovery=recovery))
+                options = [('retry', tr('Check the current AWS CLI identity again')), manual_entry]
+                if recovery_choice(options, result.get('identity_category') == 'denied') == 'manual':
+                    self.switch_to_manual_configuration()
+                    return
                 continue
             identity = result['identity']
             self.state['account'] = identity['Account']
@@ -1196,7 +1247,7 @@ class Wizard:
             self.ui.explain(tr('Caller ARN: {0}', identity['Arn']))
             save_policy(identity['Account'])
             failed = [check for check in result['checks'] if check['status'] == 'failed']
-            if not failed or action == 'current':
+            if not failed:
                 break
 
             self.ui.section(tr('Read-only checks that need attention'))
@@ -1206,14 +1257,32 @@ class Wizard:
                     self.ui.explain(check['reason'])
                 if check.get('command'):
                     self.ui.show(check['command'])
-            action = choose_with_policy([view_policy,
-                                         ('retry', tr('Check the current AWS CLI identity and access again')),
-                                         use_current, manual_entry])
+            for hint in dict.fromkeys(h for row in failed for h in row.get('recovery', ())):
+                self.ui.explain(hint)
+            denied = [row for row in failed if row.get('category') == 'denied']
+            options = [('retry', tr('Check the current AWS CLI identity and access again')), manual_entry]
+            if len(denied) == len(failed):
+                if any(row['action'] == 'eks:ListClusters' for row in denied):
+                    self.ui.explain(tr('To discover clusters, you need eks:ListClusters. Retry with read access or use manual entry.'))
+                elif any(row['action'] == 'ec2:DescribeVpcs' for row in denied) and self.state.get('deploy_type') == 'K8S':
+                    options.insert(0, ('vpc', tr('Choose EKS and enter its VPC CIDR manually')))
+                elif any(row['action'] == 'ec2:DescribeVpcs' for row in denied):
+                    options.insert(0, ('vpc', tr('Enter the VPC manually and continue discovery (recommended)')))
+                else:
+                    options.insert(0, ('current', tr('Continue discovery and enter values manually where available')))
+            action = recovery_choice(options, bool(denied))
+            if action == 'manual':
+                self.switch_to_manual_configuration()
+                return
+            if action == 'vpc':
+                self.state['manual_vpc'] = True
+                break
             if action == 'current':
                 break
+        self._fixed_step = True
         self.state.pop('manual_groups', None)
         if failed:
-            self.ui.explain(tr('The wizard will keep discovering resources with your current permissions. If a query is denied, you can enter and verify the value at that step.'))
+            self.ui.explain(tr('Discovery stays on. Where manual entry is available, you can supply missing values at that step.'))
         else:
             self.ui.explain(tr('Read-only checks passed. Checks that need a selected resource or Kubernetes access run at the relevant step.'))
 
@@ -1380,14 +1449,22 @@ class Wizard:
         with locked(self.directory):
             self.checkpoint = ConfigurationCheckpoint(self.directory)
             initial, index = self.checkpoint.restore(self) if resume else (deepcopy(self.state), 0)
+            # Older unfinished deployments predate this private-state ignore rule.
+            if bundle_root(self.directory) != self.directory:
+                try:
+                    with (self.directory.parent / '.gitignore').open('x') as ignore:
+                        ignore.write('*\n')
+                except FileExistsError:
+                    pass
             if resume and supplied_configs is not None and supplied_configs != initial.get('instance_configs', {}):
                 raise SetupError(tr('The supplied instance settings differ from the saved configuration. Resume without --instance-configs to keep the confirmed values, or start a new output folder to use the changed file.'))
             if (resume and self.state.get('configuration_mode') == 'automatic' and 'discovery_preflight' in self.nodes
                     and index > self.nodes.index('discovery_preflight')):
                 try:
                     caller = self.aws.read('sts', 'get-caller-identity')
-                except SetupError:
-                    raise SetupError(tr('AWS could not verify the current identity for this saved configuration. Sign in to the target AWS account, then run the same resume command. Your confirmed steps are saved.')) from None
+                except SetupError as error:
+                    hint = tr('Run the same resume command after correcting the problem. Your confirmed steps are saved.')
+                    raise SetupError(error.message, recovery=(*error.recovery, hint)) from None
                 if not isinstance(caller, dict) or caller.get('Account') != self.state.get('account'):
                     raise SetupError(tr('This configuration targets AWS account {0}. Switch the AWS CLI to that account and run the same resume command. Your confirmed steps are saved.', self.state.get('account')))
             if resume:
@@ -1405,7 +1482,13 @@ class Wizard:
     def _run_steps(self, initial_state, index):
         from step_info import reference_lines, summary_lines
 
+        # Returning to an automatic step would run it again and bounce forward.
+        self.fixed_nodes.update({'console_password', 'discovery_preflight'}.intersection(self.nodes[:index]))
+        # Editing the resource list at review must not renumber already visited screens.
+        displayed = {n for n in self.nodes[:index] if self.enabled_step(n) and self.show_step(n)}
         while index < len(self.nodes):
+            self._fixed_step = False
+            self.fixed_nodes.intersection_update(self.nodes[:index])
             if self.checkpoint:
                 self.checkpoint.save(self, initial_state, index)
             try:
@@ -1414,9 +1497,11 @@ class Wizard:
                     self.snapshots[index:] = [deepcopy(self.state)]
                     index += 1
                     continue
-                visible_nodes = [node for node in self.nodes[:index + 1]
-                                 if self.enabled_step(node)]
-                title = self.NODE_TITLES.get(node, node)
+                displayed.intersection_update(self.nodes[:index])
+                if self.show_step(node):
+                    displayed.add(node)
+                visible_nodes = [n for n in self.nodes[:index + 1] if n in displayed]
+                title, purpose = self.step_text(node)
                 confirmed = self.snapshots[index - 1] if index else initial_state
                 input_scope = self.input_scope(node, confirmed)
                 self.ui.step_inputs = (None if node in self.TRANSIENT_INPUT_NODES
@@ -1425,12 +1510,15 @@ class Wizard:
                 account = self.state.get('account')
                 region = self.state.get('home', {}).get('region')
                 self.ui.preparation_target = {'account': account, 'region': region} if account and region else None
-                self.ui.set_step_info(summary_lines(confirmed), reference_lines(node, self.state))
+                summary = summary_lines(confirmed, include_schedule=visible_nodes[-2:-1] == ['eks_schedule'])
+                self.ui.set_step_info(summary, reference_lines(node, self.state))
                 diagnostics.begin_step(node, len(visible_nodes), self.state)
-                self.ui.heading(tr('Step {0} | {1}', len(visible_nodes), tr(title)), step=True)
-                purpose = self.NODE_PURPOSES.get(node)
-                if purpose:
-                    self.ui.step_overview(tr(purpose), supplementary=node in self.NODE_BACKGROUND_OVERVIEWS)
+                if node in displayed:
+                    self.ui.heading(tr('Step {0} | {1}', len(visible_nodes), tr(title)), step=True)
+                    if purpose:
+                        self.ui.step_overview(tr(purpose), supplementary=node in self.NODE_BACKGROUND_OVERVIEWS)
+                else:
+                    self._fixed_step = True
                 with track_generated_files() as paths:
                     try:
                         getattr(self, node)()
@@ -1447,6 +1535,8 @@ class Wizard:
                 self.snapshots.append(deepcopy(self.state))
                 if self.ui.step_inputs is not None:
                     self.input_drafts[input_scope] = self.ui.step_inputs
+                if self._fixed_step:
+                    self.fixed_nodes.add(node)
                 diagnostics.complete_step(self.state)
                 index += 1
             except Back as back:
@@ -1460,9 +1550,13 @@ class Wizard:
                     index = self.nodes.index(back.target, 0, index)
                 else:
                     index = max(0, index - 1)
-                    while index > 0 and not self.enabled_step(self.nodes[index]):
+                    while index > 0 and (self.nodes[index] in self.fixed_nodes or not self.enabled_step(self.nodes[index])):
                         index -= 1
                 diagnostics.record_event('navigation', action='back', target_step=self.nodes[index])
+                # Preserve a completed login from an older checkpoint before
+                # discarding downstream snapshots. Never prefill a visible input.
+                if 'console_password' in self.state or 'console_config' in self.state:
+                    self._console_login_draft()
                 # Keep the target node's prior selection, discard every later result.
                 self.state = deepcopy(self.snapshots[index] if index < len(self.snapshots) else initial_state)
                 self.snapshots = self.snapshots[:index + 1]
@@ -1481,7 +1575,7 @@ class Wizard:
             except (EOFError, KeyboardInterrupt):
                 if self.checkpoint:
                     self.checkpoint.save(self, initial_state, index)
-                    paused = self.NODE_TITLES.get(self.nodes[index], self.nodes[index])
+                    paused = self.step_text(self.nodes[index])[0]
                     self.ui.explain(tr('Configuration paused at “{0}”. The unfinished step will open again.', tr(paused)))
                 raise
             except InteractiveTerminalRequired:
@@ -1492,6 +1586,12 @@ class Wizard:
         self.ui.step_inputs = None
         self.configuration_exported()
         return self.state
+
+    def step_text(self, node):
+        return self.NODE_TITLES.get(node, node), self.NODE_PURPOSES.get(node)
+
+    def show_step(self, node):
+        return True
 
     def enabled_step(self, node):
         if node == 'discovery_account' and self.state.get('configuration_mode') == 'automatic':
@@ -1521,15 +1621,15 @@ class Wizard:
         self.ui.explain(tr('Sign in to AutoMQ Cloud to get the installation command for your environment.'))
         self.ui.show(HOME_ORIGIN)
         if self.state.get('console_mode') == 'existing':
-            self.ui.explain(tr('Open the environment for your existing Console. In Environment Details, copy the full Docker command under Installation Script.'))
-            self.ui.explain(tr('The wizard reads the deployment settings from this command. It submits the Kafka '
-                               'creation request through your existing Console.'))
+            self.ui.explain('• ' + tr('Open the environment for your existing Console. In Environment Details, copy the full Docker command under Installation Script.'))
+            self.ui.explain(tr('Use the command from the environment where you want to add Kafka. You do not '
+                               'need to reinstall Console.'))
         else:
-            self.ui.explain(tr('For a new environment, select Create Environment. Choose AWS and your target region, then copy the full Docker command from the setup page.'))
-            self.ui.explain(tr('If you already registered the environment, copy the command under Installation Script in Environment Details.'))
+            self.ui.explain('• ' + tr('For a new environment, select Create Environment. Choose AWS and your target region, then copy the full Docker command from the setup page.'))
+            self.ui.explain('• ' + tr('If you already registered the environment, copy the command under Installation Script in Environment Details.'))
         self.ui.show('')
         self.ui.explain(tr(
-            'The guide reads deployment settings from the command, including the AWS region and the S3 bucket for metrics and logs (Ops Bucket).'
+            'Check the Region and the S3 bucket for metrics and logs (Ops Bucket) in the settings read from this command.'
         ))
         retry = False
         while True:
@@ -1558,7 +1658,10 @@ class Wizard:
         self.configure_aws()
         self.check_subscription()
 
-    def check_subscription(self):
+    def check_subscription(self, *, after_review=False):
+        # A policy preview may still end in fully offline manual entry.
+        if self.state.get('discovery_intent') == 'review' and not after_review:
+            return
         if self.state.get('configuration_mode') == 'manual':
             self.ui.explain(tr('Check that the environment has an active subscription or trial before deploying.'))
             return
@@ -1567,18 +1670,22 @@ class Wizard:
         self.ui.show(tr('AutoMQ Cloud confirmed an available subscription or trial for this environment.'))
 
     def context(self):
-        self.resource('network', self._discover_context, self._manual_context)
+        self._vm_coverage.clear()
+        if self.state.get('manual_vpc'):
+            self._manual_context()
+        else:
+            self.resource('network', self._discover_context, self._manual_context)
         if self.state['console_mode'] == 'existing':
             self.ui.confirm(tr('Confirm the existing Console manages this VPC. You will provide its address and service-account credentials before submitting the cluster request.'))
 
-    def _manual_context(self):
+    def _manual_context(self, *, cluster_vpc=None):
         from manual_resource_values import ipv4_cidr, pattern
 
         region = self.state['home']['region']
         current = self.state.get('vpc', {})
 
         def commands(values):
-            vpc = values['VpcId']
+            vpc = cluster_vpc or values['VpcId']
             return [
                 VerificationCommand(
                     aws_command(region, 'ec2', 'describe-vpcs', '--vpc-ids', vpc, '--output', 'json',
@@ -1600,19 +1707,28 @@ class Wizard:
         ]
         if self.state.get('deploy_type') == 'K8S':
             requirements.append(tr('For EKS, verify that the selected Kubernetes cluster uses this VPC.'))
-        self.state['vpc'] = self.manual_fields('VPC', [
-            ('VpcId', tr('VPC ID'), current.get('VpcId'),
-             pattern(r'vpc-(?:[0-9a-f]{8}|[0-9a-f]{17})', 'vpc-0123456789abcdef0')),
-            ('CidrBlock', tr('VPC IPv4 CIDR'), current.get('CidrBlock'), ipv4_cidr),
-        ], requirements, commands, source=(
+        fields = []
+        if cluster_vpc:
+            self.ui.explain(tr('EKS uses VPC {0}. Enter its primary IPv4 CIDR and verify its DNS settings.', cluster_vpc))
+        else:
+            fields.append(('VpcId', tr('VPC ID'), current.get('VpcId'),
+                           pattern(r'vpc-(?:[0-9a-f]{8}|[0-9a-f]{17})', 'vpc-0123456789abcdef0')))
+        fields.append(('CidrBlock', tr('VPC IPv4 CIDR'), current.get('CidrBlock'), ipv4_cidr))
+        self.state['vpc'] = self.manual_fields('VPC', fields, requirements, commands, source=(
             tr('In Amazon VPC → Your VPCs, select the Region and VPC for this deployment. In Details, copy VPC ID and the primary IPv4 CIDR from the same VPC.'),
             tr('If you use the command, take VpcId and CidrBlock from the same record. Name and VPC ID can help you distinguish VPCs with the same CIDR.'),
         ), lookup=aws_command(region, 'ec2', 'describe-vpcs', '--output', 'json',
                               '--query', 'Vpcs[].{VpcId:VpcId,CidrBlock:CidrBlock,Tags:Tags[?Key==`Name`].Value}'))
 
-    def _discover_context(self):
+        if cluster_vpc:
+            self.state['vpc']['VpcId'] = cluster_vpc
+
+    def _check_discovery_identity(self):
         self.configure_aws()
         region = self.aws.region
+        eks = self.state.get('deploy_type') == 'K8S'
+        failure = (tr('Could not verify the AWS identity for EKS selection') if eks
+                   else tr('Could not verify the AWS identity for VPC selection'))
         while True:
             try:
                 caller = self.aws.read('sts', 'get-caller-identity')
@@ -1623,18 +1739,30 @@ class Wizard:
                 if self.manual_supported and account != self.state['account']:
                     raise SetupError(tr('AWS CLI is using account {0}. This deployment targets account {1}.',
                                         account, self.state['account']),
-                                     recovery=(tr('Switch to the correct AWS CLI profile or enter the VPC manually.'),))
+                                     recovery=(tr('Switch to the correct AWS CLI profile or go back to manual entry.') if eks
+                                               else tr('Switch to the correct AWS CLI profile or enter the VPC manually.'),))
                 break
             except AWSReadError as error:
-                self.ui.retry_after_error(tr('Could not verify the AWS identity for VPC selection'),
-                                          self.vpc_read_failure(error))
+                self.ui.retry_after_error(failure, error if eks else self.vpc_read_failure(error))
             except SetupError as error:
-                self.ui.retry_after_error(tr('Could not verify the AWS identity for VPC selection'), error)
+                self.ui.retry_after_error(failure, error)
         self.state['account'] = account
         self.ui.explain(tr('AWS account: {0} · Region: {1}', account, region))
-        self.ui.explain(tr('If Kafka will run on EKS, use the VPC where that EKS cluster already runs. Verify the VPC ID, since names and CIDR ranges can be similar.'))
+        return caller
+
+    def _discover_context(self):
+        caller = self._check_discovery_identity()
+        region = self.aws.region
+        account = self.state['account']
+
+        vm = self.state.get('configuration_mode') == 'automatic' and self.state.get('deploy_type') == 'IAAS'
+        coverage, excluded = {}, []
 
         def vpcs():
+            from resources import vm_subnet_coverage
+
+            coverage.clear()
+            excluded.clear()
             while True:
                 try:
                     result = self.aws.read('ec2', 'describe-vpcs')
@@ -1651,9 +1779,28 @@ class Wizard:
                     self.ui.retry_after_error(tr('Could not read the VPC list in {0}', region),
                                               self.vpc_read_failure(error, caller=caller, listing=True))
             self.state['vpc_names'] = {row['VpcId']: name_of(row) for row in rows}
-            if rows:
+            if not rows:
+                self.ui.explain(empty)
+                return []
+            if not vm:
                 self.ui.explain(tr('Found {0} VPCs. Each row is one VPC.', len(rows)))
-            return rows
+                return rows
+            try:
+                coverage.update(vm_subnet_coverage(self.aws, rows))
+            except SetupError as error:
+                self.ui.explain(error.message)
+            if len(coverage) < len(rows):
+                self.ui.explain(tr('Some subnet counts are unknown. Check ec2:DescribeSubnets access and refresh, or verify the subnets manually.'))
+            available = []
+            for row in rows:
+                if coverage.get(row['VpcId']) == {}:
+                    excluded.append(tr('{0} · No available subnet with a free IPv4 address.', vpc_label(row)))
+                else:
+                    available.append(row)
+            self.ui.explain(tr('Checked {0} · Selectable {1} · Excluded {2}', len(rows), len(available), len(excluded)))
+            if excluded:
+                self.ui.explain(tr('VPCs excluded for lack of available IPv4 subnets · {0}. Prepare subnets and refresh, or go back to change the Region.', len(excluded)))
+            return available
 
         def vpc_label(row):
             name = name_of(row, default=None)
@@ -1663,12 +1810,17 @@ class Wizard:
                 name_label = tr('Name tag is empty')
             else:
                 name_label = tr('Name tag {0}', name)
-            return tr('VPC ID {0} · {1} · IPv4 CIDR {2}', row['VpcId'], name_label, row['CidrBlock'])
+            zones = coverage.get(row['VpcId'])
+            if not vm or zones == {}:
+                return tr('VPC ID {0} · {1} · IPv4 CIDR {2}', row['VpcId'], name_label, row['CidrBlock'])
+            hint = (tr('AZs {0} · Subnets {1}', len(zones), sum(zones.values())) if zones
+                    else tr('Subnets unverified'))
+            return f"{row['VpcId']} · {hint} · {name or name_label} · {row['CidrBlock']}"
 
         empty = tr('AWS returned no VPCs for account {0} in {1}. Verify the account and Region and confirm the target VPC exists there. After it is available, select Refresh.', account, region)
         while True:
             vpc = self.ui.choose(tr('Select VPC'), vpcs, vpc_label, lambda x: x['VpcId'],
-                                 self.state.get('vpc'), empty_text=empty)
+                                 self.state.get('vpc'), empty_text='', check_details=excluded)
             try:
                 validate_vpc(self.aws, vpc)
             except AWSReadError as error:
@@ -1679,6 +1831,10 @@ class Wizard:
             else:
                 break
         self.state['vpc'] = vpc
+        zones = coverage.get(vpc['VpcId'])
+        if zones:
+            self._vm_coverage = {(account, region, vpc['VpcId']): len(zones)}
+            self.ui.explain(tr('Candidate subnets by AZ · {0}', ', '.join(f'{key} × {zones[key]}' for key in sorted(zones))))
         self.ui.explain(tr('VPC {0} is available. DNS resolution and DNS hostnames are enabled.', vpc['VpcId']))
 
     def vpc_read_failure(self, error, *, caller=None, listing=False):
@@ -1855,7 +2011,8 @@ class Wizard:
                 (diagnostics / 'prepare-s3-endpoint.sh').unlink(missing_ok=True)
                 policy_file.unlink(missing_ok=True)
             else:
-                command = s3_command(diagnostics, self.state, result)
+                if not vars(self).get('delivery'):
+                    command = s3_command(diagnostics, self.state, result)
                 missing = result['s3MissingRouteTables']
                 if missing:
                     uncovered = [subnet for subnet, table in result['subnetRouteTables'].items() if table in missing]
@@ -1878,10 +2035,25 @@ class Wizard:
                 ])
                 if command:
                     assessment['s3Preparation'] = command
-            report = write_network_preflight(diagnostics, self.state, result or {}, assessment)
-            self.ui.show(tr('Network preflight report: {0}', report))
-
+            from native_endpoint_rule import auto_plan, candidate, consent
             blockers = assessment['blockers']
+            ingress = candidate(self.aws, self.state, blockers) if blockers and vars(self).get('delivery') else None
+            planned = ingress and auto_plan(self.state)
+
+            def record_network(rule=None):
+                if rule:
+                    assessment['plannedIngress'] = rule
+                path = write_network_preflight(diagnostics, self.state, result or {}, assessment)
+                if rule:
+                    self.state['service_access'] = {k: v for k, v in result.items() if k != 'routeTables'}
+                    self.state['service_access'].update(verification='pending-terraform', route53Ingress=rule,
+                                                        preflightReport=path.name)
+                return path
+
+            report = record_network(ingress if planned else None)
+            self.ui.show(tr('Network preflight report: {0}', report))
+            if planned:
+                return
             if not blockers:
                 routes = result['subnetRouteTables']
                 if assessment['unverified']:
@@ -1927,6 +2099,10 @@ class Wizard:
                     controls.append(label)
                     destinations[key] = node
 
+            if ingress:
+                controls.append(tr('tf. Allow this Console through Terraform (TCP 443)'))
+            elif any('consoleEndpoint' in issue for issue in blockers):
+                self.ui.explain(tr('Ask the endpoint owner to check TCP 443. Separate rules require a single dedicated group, verified ownership and ec2:DescribeNetworkInterfaces. Resolve other blockers first.'))
             action_title = tr('Review network requirements') if local_repair else tr('Next action')
             while True:
                 if self.ui.forms:
@@ -1936,6 +2112,14 @@ class Wizard:
                 else:
                     self.ui.section(action_title)
                     action = self.ui.prompt(action_title, actions=(*controls, *shortcuts), remember=False)
+                if action == 'tf' and ingress:
+                    if not self.ui.confirm_dialog(tr('Plan a separate endpoint rule?'), consent(ingress),
+                                                  accept=tr('Owner permits a separate rule. Add to plan'),
+                                                  decline=tr('Back to network checks')):
+                        continue
+                    record_network(ingress)
+                    self.ui.explain(tr('Rule planned only. Return to the network check to change this choice.'))
+                    return
                 if action == 'r':
                     local_failed = False
                     break
@@ -2045,20 +2229,21 @@ class Wizard:
             tag_diagnostics.clear()
             rows = self.aws.read('route53', 'list-hosted-zones-by-vpc', '--vpc-id', vpc,
                                  '--vpc-region', region)['HostedZoneSummaries']
-            candidates = {}
-            other_accounts = {}
-            for row in rows:
+            from candidate_filter import inventory
+            def reason(row):
                 owner = row.get('Owner', {})
                 if owner.get('OwningService'):
-                    continue
-                if not requires_wildcard or supports_wildcard_zone(row['Name']):
-                    zone_id = row['HostedZoneId'].split('/')[-1]
-                    if account and owner.get('OwningAccount', account) != account:
-                        other_accounts[zone_id] = owner['OwningAccount']
-                    candidates[zone_id] = row
-
-            zone_ids = [zone_id for zone_id in candidates if zone_id not in other_accounts]
+                    return tr('Zone managed by an AWS service')
+                if account and owner.get('OwningAccount', account) != account:
+                    return tr('Zone owned by another account')
+                if requires_wildcard and not supports_wildcard_zone(row['Name']):
+                    return tr('Zone name cannot support a TLS wildcard')
+                if cmp_managed(zone_tags.get(zone_id(row), [])):
+                    return tr('AutoMQ-managed zone')
+            def zone_id(row):
+                return row['HostedZoneId'].split('/')[-1]
             zone_tags = {}
+            zone_ids = [zone_id(row) for row in rows if not reason(row)]
             tag_error = None
             for start in range(0, len(zone_ids), 10):  # Route 53 allows 10 IDs per request.
                 try:
@@ -2076,21 +2261,20 @@ class Wizard:
 
             options = []
             created_zone_id = self.created_private_zone(receipt)
-            for zone_id, row in candidates.items():
-                if cmp_managed(zone_tags.get(zone_id, [])):
-                    continue
+            eligible = inventory(self.ui, rows, reason, unknown=lambda row: zone_id(row) not in zone_tags
+                                 or not row.get('Owner', {}).get('OwningAccount'))
+            for row in eligible:
+                identifier = zone_id(row)
                 domain = row['Name'].rstrip('.').lower()
-                if zone_id in other_accounts:
-                    rank, note = 4, tr('AWS account {0} · use a zone in the selected account', other_accounts[zone_id])
-                elif zone_id == created_zone_id:
+                if identifier == created_zone_id:
                     rank, note = -1, tr('Created by this guide')
                 elif domain == 'automq.private' or domain.endswith('.automq.private'):
                     rank, note = 3, tr('AutoMQ default domain. Verify its purpose before reuse.')
                 elif domain == new_zone_name:
                     rank, note = 0, tr('Matches this Kafka cluster name')
-                    if zone_id not in zone_tags:
+                    if identifier not in zone_tags:
                         note += ' · ' + tr('Tags to verify after selection')
-                elif zone_id not in zone_tags:
+                elif identifier not in zone_tags:
                     rank, note = 2, tr('Tags to verify after selection')
                 else:
                     rank, note = 1, ''
@@ -2098,11 +2282,14 @@ class Wizard:
                 options.append((rank, label, {**row, 'label': label + (f' · {note}' if note else '')}))
             return [row for _, _, row in sorted(options, key=lambda option: option[:2])]
 
-        choices = [('reuse', tr('Reuse an existing private hosted zone')),
-                   ('create', tr('Have the wizard create a private hosted zone'))]
+        native = vars(self).get('delivery')
         while True:
-            action, _ = self.ui.choose(tr('How should Kafka get a private hosted zone?'), lambda: choices,
-                                       lambda row: row[1], lambda row: row[0], choices[0], refresh=False)
+            action = 'reuse'
+            if not native:
+                choices = [('reuse', tr('Reuse an existing private hosted zone')),
+                           ('create', tr('Have the wizard create a private hosted zone'))]
+                action, _ = self.ui.choose(tr('How should Kafka get a private hosted zone?'), lambda: choices,
+                                           lambda row: row[1], lambda row: row[0], choices[0], refresh=False)
             created = None
             if action == 'create':
                 if not self.prepare_private_zone(receipt):
@@ -2114,9 +2301,13 @@ class Wizard:
             try:
                 zone = self.ui.choose(
                     tr('Select private hosted zone'), fetch_zones, lambda row: row['label'], lambda row: row['HostedZoneId'],
+                    require_selection=bool(self.state.get('resource_strategy')),
                     check_details=tag_diagnostics,
-                    empty_text=tr('No private hosted zones are available. Go back to create one or select another VPC.'))
+                    empty_text=tr('Go back to create a dedicated private zone at deployment, or refresh after your administrator associates a zone with this VPC.')
+                    if vars(self).get('delivery') else tr('No private hosted zones are available. Go back to create one or select another VPC.'))
             except Back:
+                if native:
+                    raise
                 continue
             break
         owner_account = zone.get('Owner', {}).get('OwningAccount', account)
@@ -2145,6 +2336,8 @@ class Wizard:
             return None
 
     def prepare_private_zone(self, receipt):
+        if vars(self).get('delivery'):
+            raise SetupError(tr('This Terraform bundle uses an existing private hosted zone. Ask your network administrator to associate it with this VPC, then select it here.'))
         state = self.state
         domain, account = private_zone_name(state), state['account']
         vpc, region = state['vpc']['VpcId'], self.aws.region
@@ -2254,22 +2447,31 @@ class Wizard:
             path = self.directory / 'prepare-console-sg.sh'
             write_private(path, '\n'.join(lines) + '\n')
             return path
-        sg = self.ui.choose(tr('Select Console security group'),
-            lambda: self.aws.read('ec2', 'describe-security-groups', '--filters', f'Name=vpc-id,Values={self.state["vpc"]["VpcId"]}')['SecurityGroups'],
+        def candidates():
+            from candidate_filter import security_groups
+            vpc = self.state['vpc']['VpcId']
+            rows = self.aws.read('ec2', 'describe-security-groups', '--filters', f'Name=vpc-id,Values={vpc}')['SecurityGroups']
+            return security_groups(self.ui, rows, vpc, [(22, cidr), (8080, cidr)], single=True)
+        sg = self.ui.choose(tr('Select Console security group'), candidates,
             lambda x: f'{x["GroupName"]} | {x["GroupId"]}', lambda x: x['GroupId'], self.state.get('console_security_group'),
-            prepare=prepare_sg, prepare_label=tr('c. Have the wizard create a Console security group'))
+            require_selection=bool(vars(self).get('delivery')),
+            prepare=None if vars(self).get('delivery') else prepare_sg, prepare_label=tr('c. Have the wizard create a Console security group'))
         with operation(self.ui.show, tr('Checking: Console security group rules'), stage='network.console_security_group'):
             validate_console_sg(sg, self.state['vpc']['VpcId'], cidr)
         self.ui.explain(tr('Security group {0} passed the Console rule checks. After installation, open Console from the management network on TCP 8080 or through an SSH tunnel.', sg['GroupId']))
         self.state['console_security_group'] = sg
 
-    def console_key(self, key=None):
+    def console_key(self, key=None, *, key_only=False):
         if key is None:
             previous = self.state.get('console_key_pair', {})
             key = self.ui.choose(tr('Select SSH key pair (private key stays with you)'), lambda: self.aws.read('ec2', 'describe-key-pairs')['KeyPairs'],
                 lambda x: f'{x["KeyName"]} | {x["KeyPairId"]}', lambda x: x['KeyName'],
                 previous if previous.get('KeyName') and not previous.get('CreateAtInstall') else None,
+                require_selection=bool(vars(self).get('delivery')),
                 empty_text=tr('AWS returned no EC2 key pairs in {0}. Press Esc and choose to let the wizard create one, or refresh after a key pair is available.', self.aws.region))
+        if key_only:
+            self.state['console_key_pair'] = key
+            return
         ami_id = self.aws.read('ssm', 'get-parameter', '--name', '/aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64')['Parameter']['Value']
         images = self.aws.read('ec2', 'describe-images', '--image-ids', ami_id)['Images']
         ami = images[0] if images else {}
@@ -2286,12 +2488,31 @@ class Wizard:
             raise SetupError(tr('AWS does not list {0} in {1}, the availability zone of the selected Console subnet. Return to Console subnet selection and choose a subnet in an availability zone that offers {0}.',
                                 CONSOLE_EC2_INSTANCE_TYPE, subnet['AvailabilityZone']))
 
+    def _console_login_draft(self):
+        state = self.state
+        home = state.get('home', {})
+        scope = ('private-console-login', home.get('environmentId'), home.get('region'),
+                 state.get('account'), state.get('console_deploy'), state.get('console_eks', {}).get('arn'))
+        draft = self.input_drafts.setdefault(scope, {})
+        password = state.get('console_password') or state.get('console_config', {}).get('password')
+        if password:
+            draft['private', 'initial-password'] = password
+        return draft
+
     def console_password(self):
-        self.ui.show(tr('Set the initial admin password for the new Console.'))
-        password = self.ui.secret(tr('Console initial admin password'))
-        if len(password) < 12 or any(c in password for c in '\r\n\x00'):
-            raise SetupError(tr('Enter a Console admin password of at least 12 characters on one line, then submit it again.'))
-        self.state['console_config'] = {'security_group': self.state['console_security_group'], 'key_name': self.state['console_key_pair']['KeyName'], 'ami': self.state['console_ami'], 'password': password}
+        self._fixed_step = True
+        draft = self._console_login_draft()
+        key = ('private', 'initial-password')
+        if key not in draft:
+            draft[key] = generate_initial_password()
+            self.ui.explain(tr('The wizard generated an initial password for admin. Change it when you first sign in.'))
+        else:
+            self.ui.explain(tr('The wizard kept the initial password for admin. Change it when you first sign in.'))
+        password = self.state['console_password'] = draft[key]
+        if self.state.get('console_deploy', 'IAAS') == 'IAAS':
+            self.state['console_config'] = {'security_group': self.state['console_security_group'],
+                                            'key_name': self.state['console_key_pair']['KeyName'],
+                                            'ami': self.state['console_ami'], 'password': password}
 
     def identity(self, key, purpose, *, allow_create=True):
         existing_console = key == 'console_role' and self.state.get('console_mode') == 'existing'
@@ -2303,8 +2524,24 @@ class Wizard:
             prepare = lambda: role_commands(self.directory, self.aws.region, self.state['name'], purpose)
         else:
             self.ui.explain(tr('Select the existing IAM role for this workload. It must allow EC2 to assume it and have an instance profile.'))
-        role = self.ui.choose(tr('Select Role'), lambda: self.aws.read('iam', 'list-roles')['Roles'],
+        def candidates():
+            from core import ec2_trust
+            from candidate_filter import inventory
+            roles = self.aws.read('iam', 'list-roles')['Roles']
+            kafka_role = (self.state.get('cluster_role', {}).get('Arn')
+                          if key == 'console_role' and self.state.get('deploy_type') == 'K8S' else None)
+
+            def reason(role):
+                if kafka_role and role['Arn'] == kafka_role:
+                    return tr('Already used by Kafka')
+                if not existing_console and ec2_trust(role) is False:
+                    return tr('Missing explicit EC2 trust')
+
+            return inventory(self.ui, roles, reason,
+                             unknown=lambda role: not existing_console and ec2_trust(role) is None)
+        role = self.ui.choose(tr('Select Role'), candidates,
             lambda x: f'{x["RoleName"]} | {x["Arn"]}', lambda x: x['RoleName'], self.state.get(key),
+            require_selection=bool(vars(self).get('delivery')),
             prepare=prepare, prepare_label=tr('c. Create an IAM role and EC2 instance profile'))
         # Re-read only the selected Role; list attributes are not a validation result.
         role = self.aws.read('iam', 'get-role', '--role-name', role['RoleName'])['Role']
@@ -2358,8 +2595,9 @@ def print_quick_start(language):
     examples = (
         (tr('Start a new setup'), ['--output', directory]),
         (tr('Resume setup or deployment'), ['--deploy-from', directory]),
+        (tr('Export ordinary Terraform variables (offline)'), ['--terraform-handoff', './automq-terraform-handoff']),
         (tr('Open Console in a browser'), ['--open-console-from', directory]),
-        (tr('Preview uninstall'), ['--cleanup-from', directory, '--preview']),
+        (tr('Uninstall this deployment'), ['--cleanup-from', directory]),
         (tr('Show all options'), ['--help']),
     )
     print(tr('AutoMQ setup on AWS'))
@@ -2386,9 +2624,32 @@ def main(argv=None):
                              help=tr('Terminal forms (default: auto)'))
         mode = options.add_mutually_exclusive_group(required=True)
         mode.add_argument('--output', help=tr('Start in a new local output folder or resume its unfinished configuration'))
+        mode.add_argument('--check-ready-from', type=Path, help=tr('Check only the recorded Kafka deployment. Do not apply or send messages.'))
         mode.add_argument('--deploy-from', type=Path, help=tr('Resume configuration or continue deployment from the saved output folder'))
-        mode.add_argument('--cleanup-from', type=Path, help=tr('Uninstall the Kafka cluster and its dedicated Console from a saved deployment folder'))
+        mode.add_argument('--cleanup-from', type=Path, help=tr('Review remaining wizard resources together and confirm uninstall once. Keep S3 data and shared resources.'))
+        mode.add_argument('--check-console-ssh', type=Path, help=tr('Check SSH access to the original EC2 Console without deploying'))
+        mode.add_argument('--verify-from', type=Path, help=tr('Verify Kafka independently from the original deployment folder'))
+        options.add_argument('--with-verification', action='store_true',
+                             help=tr('Ask in advance about a post-deployment message test. Requires --deploy-from and separate test access.'))
+        options.add_argument('--verification-client', choices=('auto', 'custom'),
+                             help=tr('For a new independent check, use the built-in client or supply an approved client without replacing a saved one.'))
+        options.add_argument('--verification-action', choices=('run', 'retry', 'status', 'cleanup'),
+                             help=tr('Run a client check, retry, inspect its report or clean up only the verification resources'))
+        options.add_argument('--run-id', help=tr('Verification run ID for status, retry or cleanup'))
         mode.add_argument('--open-console-from', type=Path, help=tr('Check and open Console in a browser from a saved deployment folder'))
+        mode.add_argument('--terraform-native-deploy', type=Path, help=tr('Review and install a native phase or ordered bundle on prepared targets'))
+        mode.add_argument('--terraform-native-resume', type=Path, help=tr('Resume a saved native Terraform plan without replanning'))
+        mode.add_argument('--terraform-native-uninstall', type=Path, help=tr('Review and uninstall a recorded native phase or ordered bundle'))
+        mode.add_argument('--terraform-native-status', type=Path, help=tr('Check the local native Terraform lifecycle record'))
+        mode.add_argument('--terraform-native-check', type=Path, help=tr('Check an exported native Terraform phase and local version metadata'))
+        mode.add_argument('--terraform-native-bundle', type=Path, help=tr('Export the reviewed native deployment bundle into a new folder'))
+        mode.add_argument('--terraform-native-console-package', type=Path, help=tr('Export a native Console phase from the original reviewed configuration'))
+        mode.add_argument('--terraform-native-package', type=Path, help=tr('Export a native Terraform Kafka phase into a new folder (prepared target required)'))
+        mode.add_argument('--terraform-handoff', type=Path, help=tr('Export ordinary Terraform variables into a new folder (offline; not a deployment package)'))
+        options.add_argument('--terraform-console-ssh-key', type=Path, help=argparse.SUPPRESS)
+        options.add_argument('--terraform-console-vars', type=Path, help=tr('Original external Console variable file for a native bundle'))
+        options.add_argument('--terraform-vars', type=Path, help=tr('Original reviewed external Terraform variable file for native lifecycle operations'))
+        options.add_argument('--terraform-input', type=Path, help=tr('Read explicit ordinary JSON inputs for --terraform-handoff instead of prompting'))
         options.add_argument('--preview', action='store_true', help=tr('Show the uninstall targets without deleting resources'))
         options.add_argument('--cleanup-timeout', type=int, default=900, help=argparse.SUPPRESS)
         options.add_argument('--legacy-console-launch', type=Path, help=argparse.SUPPRESS)
@@ -2403,8 +2664,37 @@ def main(argv=None):
         options.add_argument('--instance-configs', type=Path,
                             help=tr('Optional JSON file mapping instance config keys to strings'))
         args = parser.parse_args(argv)
-        if not args.cleanup_from and (args.preview or args.cluster_only or args.receipt or args.include_created_resources):
+        if args.with_verification and not args.deploy_from:
+            parser.error(tr('--with-verification requires --deploy-from.'))
+        if args.check_ready_from:
+            from native_terraform_delivery import dispatch
+            from huh_ui import HuhForms
+            if any(value for key, value in vars(args).items()
+                   if key not in {'check_ready_from', 'lang', 'ui', 'cleanup_timeout'}):
+                parser.error(tr('Run the Kafka readiness check separately.'))
+            return dispatch(UI(forms=HuhForms.for_terminal(args.ui)), args.check_ready_from, 'readiness', args)
+        if args.check_console_ssh:
+            from native_console_ssh import check
+            from huh_ui import HuhForms
+            if any(value for key, value in vars(args).items()
+                   if key not in {'check_console_ssh', 'lang', 'ui', 'cleanup_timeout'}):
+                parser.error(tr('Run the Console SSH check separately from deployment and verification.'))
+            return check(UI(forms=HuhForms.for_terminal(args.ui)), args.check_console_ssh)
+        if args.verify_from:
+            from verification_flow import independent
+            from huh_ui import HuhForms
+            action = args.verification_action or 'run'
+            if (action != 'run' and args.verification_client) or (action == 'run') != (args.run_id is None) or any(
+                    value for key, value in vars(args).items()
+                    if key not in {'verify_from', 'lang', 'ui', 'run_id', 'verification_action', 'verification_client', 'cleanup_timeout'}):
+                parser.error(tr('Use --run-id only for verification status, retry or cleanup. Do not combine verification with deployment options.'))
+            return independent(UI(forms=HuhForms.for_terminal(args.ui)), args.verify_from, action, args.run_id, client=args.verification_client)
+        if args.run_id or args.verification_action or args.verification_client:
+            parser.error(tr('Verification options require --verify-from.'))
+        if not args.cleanup_from and (args.cluster_only or args.receipt or args.include_created_resources):
             parser.error(tr('Uninstall options require --cleanup-from.'))
+        if args.preview and not (args.cleanup_from or args.deploy_from or args.terraform_native_deploy or args.terraform_native_uninstall or args.terraform_native_resume):
+            parser.error(tr('--preview requires an uninstall or native lifecycle plan.'))
         if args.cluster_only and args.include_created_resources:
             parser.error(tr('--include-created-resources requires a full uninstall. Omit --cluster-only.'))
         if args.console_url and not (args.cleanup_from or args.open_console_from):
@@ -2413,6 +2703,67 @@ def main(argv=None):
             parser.error(tr('--repair-eks-access requires --open-console-from with the saved EKS connection.'))
         if args.execute_reviewed_deployment and args.deploy_from is None:
             parser.error(tr('Terraform execution requires the reviewed deployment folder.'))
+        if args.terraform_input and args.terraform_input.parent.name == 'terraform-ordinary-handoff':
+            original = args.terraform_input.parent.parent
+            if os.path.lexists(original / 'terraform' / '.wizard-delivery'):
+                print(tr('This review already belongs to a deployment. Keep its original folder and use --deploy-from.'))
+                return 1
+        if args.terraform_input and not (args.terraform_handoff or args.terraform_native_package or args.terraform_native_console_package or args.terraform_native_bundle):
+            parser.error(tr('--terraform-input requires --terraform-handoff or --terraform-native-package.'))
+        lifecycle_modes = ((args.terraform_native_deploy, 'deploy'), (args.terraform_native_resume, 'resume'),
+                           (args.terraform_native_uninstall, 'uninstall'), (args.terraform_native_status, 'status'))
+        selected = next(((directory, operation) for directory, operation in lifecycle_modes if directory), None)
+        if (args.terraform_vars or args.terraform_console_vars or args.terraform_console_ssh_key) and not (args.deploy_from or args.cleanup_from) and (selected is None or selected[1] == 'status'):
+            parser.error(tr('--terraform-vars requires a native install, resume or uninstall operation.'))
+        if selected:
+            directory, operation = selected
+            if args.instance_configs or args.legacy_console_launch:
+                parser.error(tr('Native lifecycle operations cannot be combined with legacy execution or instance configuration options.'))
+            from huh_ui import HuhForms
+            from native_terraform_lifecycle import lifecycle
+            from native_terraform_bundle import MARKER, bundle_lifecycle
+            ui = UI(forms=HuhForms.for_terminal(args.ui))
+            from native_terraform_delivery import CONTRACT, dispatch
+            if (os.path.lexists(directory / CONTRACT) or os.path.lexists(directory / '.wizard-delivery')) and operation != 'status':
+                if directory.name != 'terraform':
+                    parser.error(tr('Use the original deployment folder.'))
+                return dispatch(ui, directory.parent, operation, args)
+            if os.path.lexists(directory / MARKER):
+                return bundle_lifecycle(ui, directory, operation, args.terraform_vars,
+                                        console_variables=args.terraform_console_vars, preview=args.preview,
+                                        console_ssh_key=args.terraform_console_ssh_key)
+            if args.terraform_console_vars or args.terraform_console_ssh_key:
+                parser.error(tr('--terraform-console-vars requires a native deployment bundle.'))
+            return lifecycle(ui, directory, operation, args.terraform_vars, preview=args.preview)
+        if args.terraform_native_check:
+            if args.instance_configs or args.legacy_console_launch:
+                parser.error(tr('Terraform handoff accepts only ordinary input fields.'))
+            from native_terraform_check import run_check
+            from native_terraform_bundle import MARKER, check_bundle
+            if os.path.lexists(args.terraform_native_check / MARKER):
+                return check_bundle(args.terraform_native_check)
+            return run_check(args.terraform_native_check)
+        if args.terraform_native_bundle:
+            if not args.terraform_input or args.instance_configs or args.legacy_console_launch:
+                parser.error(tr('Native Terraform package export requires --terraform-input with an ordinary handoff manifest.'))
+            from native_terraform_bundle import export_bundle
+            return export_bundle(args)
+        if args.terraform_native_console_package:
+            if not args.terraform_input or args.instance_configs or args.legacy_console_launch:
+                parser.error(tr('Native Terraform package export requires --terraform-input with an ordinary handoff manifest.'))
+            from native_terraform_handoff import run_native_console_package
+            return run_native_console_package(args)
+        if args.terraform_native_package:
+            if not args.terraform_input or args.instance_configs or args.legacy_console_launch:
+                parser.error(tr('Native Terraform package export requires --terraform-input with an ordinary handoff manifest.'))
+            from native_terraform_handoff import run_native_package
+            return run_native_package(args)
+        if args.terraform_handoff:
+            if args.instance_configs or args.legacy_console_launch:
+                parser.error(tr('Terraform handoff accepts only ordinary input fields.'))
+            from huh_ui import HuhForms
+            from native_terraform_handoff import run_handoff
+            return run_handoff(args, UI(forms=HuhForms.for_terminal(args.ui)), Back)
         return run_setup(args)
 
 
@@ -2425,6 +2776,8 @@ def run_setup(args):
 def run_setup_workflow(args, report):
     try:
         from configuration_checkpoint import deployment_started, exists as has_checkpoint
+        from deployment_operation import NATIVE_CLAIM
+        from native_terraform_foundation import present as native_preparation_present
         from deployment_layout import records_directory
         from flows import AWSWizard
         from huh_ui import HuhForms
@@ -2433,12 +2786,29 @@ def run_setup_workflow(args, report):
         configs = load_instance_configs(args.instance_configs) if args.instance_configs else {}
         ui = UI(forms=HuhForms.for_terminal(args.ui))
         if args.open_console_from:
+            if getattr(args, 'repair_eks_access', False):
+                raise SetupError(tr('Access repair cannot be applied from this wizard. Review the original installation and ask the EKS owner to check access.'))
             report.start(bundle_root(records_directory(args.open_console_from)).resolve(), 'open_console')
             from console_access import open_console
             return open_console(ui, args.open_console_from, args.console_url,
                                 repair_eks_access=getattr(args, 'repair_eks_access', False))
+        from native_terraform_delivery import dispatch, is_delivery
+        source = args.cleanup_from or args.deploy_from
+        if source and is_delivery(source):
+            report.start(bundle_root(records_directory(source)).resolve(),
+                         'uninstall' if args.cleanup_from else 'continue_console_deployment')
+            return dispatch(ui, source, 'uninstall' if args.cleanup_from else 'deploy', args)
+        if args.with_verification:
+            raise SetupError(tr('Use a saved native deployment for client checks.'))
+        if args.deploy_from and args.preview:
+            raise SetupError(tr('A preview requires the original native Terraform bundle. No operation was submitted.'))
         if args.cleanup_from:
             directory = records_directory(args.cleanup_from)
+            if not args.preview:
+                report.start(bundle_root(directory).resolve(), 'uninstall')
+                raise SetupError(tr('This folder has no verified native deployment. Use the original installer to remove its resources. Nothing was deleted.'))
+            if os.path.lexists(directory / NATIVE_CLAIM) or native_preparation_present(directory):
+                raise SetupError(tr('This review belongs to a native Terraform bundle. Use the native bundle lifecycle instead.'))
             report.start(bundle_root(directory).resolve(), 'uninstall_preview' if args.preview else 'uninstall')
             if (directory / SOFTWARE_PLAN).is_file():
                 from software_deployment import uninstall_software
@@ -2450,34 +2820,33 @@ def run_setup_workflow(args, report):
                                         timeout=getattr(args, 'cleanup_timeout', 900),
                                         console_launch=getattr(args, 'legacy_console_launch', None))
         directory = records_directory(args.deploy_from or args.output)
-        if (directory / SOFTWARE_PLAN).is_file():
-            if not args.deploy_from or getattr(args, 'execute_reviewed_deployment', False):
-                raise SetupError(tr('Use --deploy-from with the original deployment folder.'))
-            report.start(bundle_root(directory).resolve(), 'continue_helm_deployment')
-            from software_deployment import deploy_software
-            return deploy_software(ui, directory)
+        if os.path.lexists(directory / NATIVE_CLAIM):
+            raise SetupError(tr('This review belongs to a native Terraform bundle. Use the native bundle lifecycle instead.'))
         resume = has_checkpoint(directory)
-        if resume and deployment_started(directory):
-            if not args.deploy_from:
-                raise SetupError(tr('This folder already contains deployment records. Use --deploy-from with this folder to continue the recorded deployment.'))
-            resume = False
-        execute_reviewed = getattr(args, 'execute_reviewed_deployment', False)
-        if execute_reviewed and resume:
-            raise SetupError(tr('Terraform execution requires the reviewed deployment folder.'))
-        if args.deploy_from and not resume:
+        if (args.deploy_from and not getattr(args, 'execute_reviewed_deployment', False) and not resume
+                and directory != bundle_root(directory) and (
+                    (directory / SOFTWARE_PLAN).is_file() or (
+                        (directory / 'review.json').is_file()
+                        and (bundle_root(directory) / 'terraform' / 'deploy.sh').is_file()))):
             from final_deployment import finish_deployment
-            if (not (directory / 'review.json').exists()
-                    and not (directory / 'deployment-preparation' / 'preparation-plan.json').exists()):
-                raise SetupError(tr('This folder contains neither a configuration checkpoint nor a prepared deployment. Earlier wizard versions did not save unfinished configurations. Start with --output and a new folder, or pass the prepared deployment folder to --deploy-from.'))
-            report.start(bundle_root(directory).resolve(), 'continue_console_deployment')
-            if execute_reviewed:
-                return 0 if finish_deployment(ui, directory, start_local=True) else 1
-            finish_deployment(ui, directory)
+            finish_deployment(ui, directory, inspect_only=True)
             return 0
+        if getattr(args, 'execute_reviewed_deployment', False) or (directory / SOFTWARE_PLAN).is_file() or (
+                resume and deployment_started(directory)) or (args.deploy_from and not resume):
+            report.start(bundle_root(directory).resolve(), 'continue_console_deployment')
+            raise SetupError(tr('No native deployment or unfinished configuration was found. Earlier wizard versions used separate deployment records. Keep the original directory and use the original installer. Nothing was submitted.'))
         if not resume:
-            ui.show.introduction()
-            if sys.stdin.isatty() and sys.stdout.isatty():
-                ui.read(tr('Press Enter to start') + ' ')
+            pause = sys.stdin.isatty() and sys.stdout.isatty()
+            # Restore the shell's screen on Enter, EOF or interrupt without clearing its history.
+            with ui.show.console.screen(hide_cursor=False) if pause and ui.show.interactive else nullcontext():
+                ui.show.introduction()
+                if pause:
+                    prompt = tr('Press Enter to start setup')
+                    if ui.read is _read_visible_line and ui.show.interactive:
+                        ui.show.start_prompt(prompt)
+                        ui.read('')
+                    else:
+                        ui.read(prompt + ' ')
         try:
             wizard = AWSWizard(directory, ui=ui, resume=resume, organized=not resume)
         except FileExistsError:
@@ -2486,6 +2855,9 @@ def run_setup_workflow(args, report):
             raise SetupError(tr('The wizard could not create the output folder. Choose a new --output path under a directory where your terminal user can create files.')) from None
         report.start(bundle_root(wizard.directory), 'resume_configuration' if resume else 'configure')
         wizard.state['instance_configs'] = configs
+        from native_terraform_delivery import deliver
+        wizard.delivery = deliver
+        ui.native_delivery = True
         wizard.enable_configuration_modes()
         wizard.run(persist=True, resume=resume, supplied_configs=configs if args.instance_configs else None)
         return getattr(wizard, 'software_exit', 0)

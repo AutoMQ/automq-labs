@@ -1,9 +1,11 @@
 """Rich presentation; literal output preserves commands, IDs and policies."""
 from contextlib import contextmanager
+import re
 from time import monotonic
-from i18n import setup_language_guidance, tr
+from i18n import tr
 try:
     from rich import box
+    from rich.cells import cell_len
     from rich.console import Console
     from rich.console import Group
     from rich.live import Live
@@ -15,6 +17,9 @@ try:
     from rich.text import Text
 except ImportError:
     raise SystemExit(tr('Install the dependencies listed in the interactive setup requirements.txt.')) from None
+
+
+OVERVIEW_URL = 'https://docs.automq.com/automq/what-is-automq/overview'
 
 
 class ErrorInput:
@@ -116,6 +121,11 @@ class ErrorInput:
 class Display:
     def __init__(self, console=None):
         self.console = console or Console(markup=False, highlight=False)
+        if self.console.no_color:
+            # Rich otherwise keeps bold and dim ANSI sequences in NO_COLOR mode.
+            self.console = Console(file=self.console.file, width=self.console.width, height=self.console.height,
+                                   force_terminal=self.console.is_terminal, color_system=None,
+                                   markup=False, highlight=False, no_color=True)
         self.progress = None
         self.depth = 0
 
@@ -137,24 +147,98 @@ class Display:
         return 'dim' if self.interactive and not self.console.no_color else None
 
     def introduction(self):
-        self.console.print()
-        self.console.print(Text(tr('AutoMQ setup on AWS'), style='bold blue'))
-        self.console.print(Text(setup_language_guidance()))
-        self.console.print()
-        self.console.print(Text(tr('Choose a deployment method'), style='bold'))
-        for line in (
-            tr('Use AutoMQ Console on EC2 or EKS to manage Kafka. This is recommended if your team wants a managed experience with less day-to-day operational work.'),
-            tr('Deploy Kafka directly to EKS with Helm, without Console. This is for teams that need extensive control over deployment and can manage operations and governance themselves.'),
-        ):
-            self.console.print(Text('• ' + line))
-        self.console.print()
-        self.console.print(Text(tr('Deployment · Run locally or hand off'), style='bold'))
-        self.console.print(Text(tr('Review the deployment files and IAM policies before deploying. Run from this machine if it has the required access, or give the files to your administrator.')))
-        self.console.print()
+        compact = self.console.width < 80
+        write = self.console.print
+
+        def section(title):
+            write()
+            write(Text(title, style='bold blue'))
+
+        def option(title, *details):
+            self.bullet(title, style='bold cyan')
+            for detail in details:
+                self._hanging(detail, '  ')
+
+        write(Text(tr('AutoMQ AWS setup wizard'), style='bold blue'))
+        self.prose(tr('Deploy an Apache Kafka-compatible AutoMQ cluster in your AWS account.'))
+        section(tr('How it works'))
+        self.prose(tr('Configure → Review → Terraform files') if compact else
+                   tr('Configure → Review plan → Generate Terraform files'))
+        self.prose(tr('Use the recommendations to choose the architecture, network, size and storage.'))
+        section(tr('Deployment options'))
+        option(tr('Export Terraform · No AWS access needed') if compact else tr('Export Terraform files · No AWS access needed'),
+               tr('Give the files, permission list and instructions to an administrator, or deploy with AWS permissions.'))
+        write()
+        option(tr('Wizard deploys · AWS access required') if compact else tr('Let the wizard deploy · AWS access required'),
+               tr('For supported setups, confirm before the wizard runs Terraform locally.') if compact else
+               tr('For supported setups, the wizard runs Terraform locally after you confirm deployment.'))
+        write()
+        self.prose(tr('New to AutoMQ? Explore the components.') if compact else
+                   tr('New to AutoMQ? Learn what each component does.'))
+        self.console.out(Text(OVERVIEW_URL, style='blue underline'))
+        if not compact:
+            write()
+
+    def start_prompt(self, text):
+        self.console.print(Text('→ ' + text + ' ', style='bold green'), end='')
+
+    def _prose_text(self, text, style, *, indent=0):
+        # Rich wraps at spaces. In Chinese that often leaves an English product
+        # name alone on a line. Allow breaks between Chinese characters too.
+        width = max(1, self.console.width - indent)
+        if not re.search(r'[\u4e00-\u9fff]', text):
+            return Text(text, style=style)
+        lines = []
+        for paragraph in text.split('\n'):
+            line, size = '', 0
+            for token in re.findall(r'(?:[!-~]+|.)[，。；：、？！）」]*', paragraph):
+                cells = cell_len(token)
+                if size and size + cells > width:
+                    lines.append(line.rstrip())
+                    line, size = '', 0
+                    if token.isspace():
+                        continue
+                line += token
+                size += cells
+            lines.append(line)
+        return Text('\n'.join(lines), style=style)
+
+    def _hanging(self, text, marker, style=None):
+        indent = cell_len(marker)
+        accent = {'! ': 'bold yellow', '→ ': 'bold green'}.get(marker, 'bold cyan')
+        body = (self._prose_text(text, style, indent=indent) if style else
+                self._labelled(text, indent=indent, accent=accent))
+        width = max(1, self.console.width - indent)
+        rows = [body] if '\n' not in body.plain and body.cell_len <= width else body.wrap(self.console, width)
+        for index, part in enumerate(rows):
+            prefix = ' ' * indent if index else marker
+            self.console.print(Text.assemble((prefix, accent), part), soft_wrap=True)
+
+    def bullet(self, text, *, style=None):
+        self._hanging(text, '• ', style)
 
     def prose(self, value):
         text = str(value)
-        self.console.print(Text(text, style=self._status_style(text)))
+        if text.startswith('  ') and '\n' not in text:
+            self._hanging(text[2:], '  ')
+        elif text.startswith(('• ', '! ', '→ ')):
+            for line in text.splitlines():
+                if line.startswith(('• ', '! ', '→ ')):
+                    self._hanging(line[2:], line[:2])
+                else:
+                    self._hanging(line, '  ')
+        else:
+            self.console.print(self._labelled(text))
+
+    def _labelled(self, text, *, indent=0, accent='bold cyan'):
+        # Keep commands and raw output out of this path. Emphasize short field
+        # names only, never entire paragraphs or the value after the separator.
+        result = self._prose_text(text, self._status_style(text), indent=indent)
+        if not result.style:
+            match = re.match(r'^([^\n:：]{1,32}?)(?: · |: |：)', result.plain)
+            if match:
+                result.stylize(accent, 0, match.end(1))
+        return result
 
     @staticmethod
     def _status_style(text):
@@ -166,6 +250,8 @@ class Display:
             style = 'green'
         elif clean.startswith(('Current:', 'Current/default:', '当前选择：', '当前值或默认值：')):
             style = 'cyan'
+        elif clean.startswith(('Selected: ', '已选：')):
+            style = 'bold green'
         return style
 
     def __call__(self, value):
@@ -179,7 +265,7 @@ class Display:
         if self.interactive and step and separator:
             self.console.print(Text(f'{number} · {label}', style='bold blue'))
         else:
-            self.console.print(Text(title, style='bold'))
+            self.console.print(Text(title, style='bold blue' if step else 'bold cyan'))
 
     def result_heading(self, title):
         if not self.interactive:
@@ -190,7 +276,7 @@ class Display:
                            width=min(self.console.width, 72))
 
     def label(self, text):
-        self.console.print(Text(text, style='bold'))
+        self.console.print(self._prose_text(text, 'bold cyan'))
 
     def notice_heading(self, title, kind):
         marker, style = {
@@ -232,9 +318,9 @@ class Display:
                 control = notice['collapseLabel'] if expanded == index else notice['expandLabel']
             bar.add_row(Text(heading), Text(control), style=style)
             rows.append(bar)
-            rows.append(Padding(Text(section['summary']), (0, 1, 0, 2)))
+            rows.append(Padding(self._prose_text(section['summary'], None, indent=self.console.width - width + 5), (0, 1, 0, 2)))
             if not expandable and section['plainDetail']:
-                rows.append(Padding(Text(section['plainDetail']), (0, 1, 0, 2)))
+                rows.append(Padding(self._prose_text(section['plainDetail'], None, indent=self.console.width - width + 5), (0, 1, 0, 2)))
             elif expanded == index:
                 rows.append(Padding(detail, (1, 1, 0, 2)))
         return Panel(
@@ -244,8 +330,12 @@ class Display:
 
     def step_overview(self, title, text, *, supplementary=False):
         self.console.print()
-        self.console.print(Text(title, style='cyan'))
-        self.console.print(Text(text, style=self.supplementary_style if supplementary else None))
+        self.console.print(Text(title, style='bold cyan'))
+        if text.startswith('• '):
+            self.prose(text)
+        else:
+            self.console.print(self._prose_text(text, self.supplementary_style if supplementary else None))
+        self.console.print()
 
     def shortcut_hint(self, title, bindings):
         style = self.supplementary_style
@@ -258,12 +348,13 @@ class Display:
         self.console.print(text)
 
     def form_prompt(self, text):
-        self.console.print(Text(text, style='bold'))
+        self.console.print(self._prose_text(text, 'bold cyan'))
 
     def step_view(self, title, lines):
         self.console.print()
         self.console.print(Panel(
-            Text('\n'.join(lines)), title=Text(title, style='bold blue'), title_align='left',
+            Text('\n').join(self._labelled(line, indent=max(self.console.width - 112, 0) + 4)
+                            for line in lines), title=Text(title, style='bold blue'), title_align='left',
             box=box.ROUNDED, border_style='blue', width=min(self.console.width, 112),
         ))
         self.console.print()
@@ -277,7 +368,10 @@ class Display:
         table.add_column(justify='right', no_wrap=True)
         table.add_column(overflow='fold')
         for key, label in rows:
-            table.add_row(Text(f'{key}.', style='bold blue'), Text(label))
+            item = self._prose_text(label, None, indent=6)
+            if self.interactive and not self.console.no_color:
+                item.highlight_words(['推荐', 'Recommended', 'recommended'], style='bold green')
+            table.add_row(Text(f'{key}.', style='bold blue'), item)
         if table.row_count:
             self.console.print()
             self.console.print(Padding(table, (0, 0, 0, 2)))
@@ -294,7 +388,21 @@ class Display:
         self.console.print(Text('   ').join(actions))
 
     @contextmanager
-    def operation(self, label, interval=10):
+    def discovery(self, label):
+        # The full read/check history stays in diagnostics. A fast list call
+        # should not leave one or two permanent terminal rows per API.
+        if self.interactive and self.console.is_interactive and not self.depth:
+            with self.operation(label, transient=True):
+                yield
+        else:
+            try:
+                yield
+            except BaseException:
+                self.prose(tr('Read failed: {0}', label))
+                raise
+
+    @contextmanager
+    def operation(self, label, interval=10, *, transient=False):
         if not self.interactive:
             from progress import operation
             # A plain callback retains periodic log feedback without an animation.
@@ -316,9 +424,13 @@ class Display:
             outcome = 'Stopped'
             raise
         finally:
-            self.progress.remove_task(task)
             self.depth -= 1
-            if self.depth == 0:
+            if self.depth:
+                self.progress.remove_task(task)
+            else:
+                # Rich measures the final frame on stop. Removing the last
+                # row first leaves it with zero lines to clear on the terminal.
                 self.progress.stop()
                 self.progress = None
-            self(tr('{0}: {1} ({2:.1f}s)', tr(outcome), label, monotonic() - started))
+            if not transient or outcome != 'Done':
+                self.prose(tr('{0}: {1} ({2:.1f}s)', tr(outcome), label, monotonic() - started))

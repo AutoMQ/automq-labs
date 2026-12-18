@@ -2,6 +2,7 @@
 from deployment_layout import section_directory
 from pathlib import Path
 from contextlib import contextmanager
+from contextvars import ContextVar
 import ipaddress
 import re
 import shlex
@@ -17,6 +18,13 @@ CONSOLE_KNOWN_HOSTS = '.console-known-hosts'
 CONSOLE_HTTPS_FILES = ('install-console-https.sh', 'console-https.conf', 'console-https-chain.pem', 'console-https-key.pem')
 PUBLIC_EC2_MODES = ('public-ssh', 'public-https', 'public-http')
 CONSOLE_EC2_INSTANCE_TYPE = 't3.large'
+
+# A native EC2 bundle claims the original review before planning. These legacy
+# helpers must not create another Console from the same reviewed directory.
+LEGACY_NATIVE_GUARD = """if [[ -e .automq-native-ec2-claim.json || -L .automq-native-ec2-claim.json || -e ../records/.automq-native-ec2-claim.json || -L ../records/.automq-native-ec2-claim.json ]]; then
+  echo "This review belongs to a native Terraform bundle. Use the native bundle lifecycle instead." >&2
+  exit 1
+fi"""
 
 
 def console_launch_query(public=False):
@@ -140,6 +148,7 @@ PY
     # The generated helper remains self-contained for handoff. Reuse the exact
     # pure polling implementation, without adding a runtime SDK dependency.
     wait_source = Path(__file__).with_name('readiness_wait.py').read_text()
+    script = script.replace('python3 - ARGUMENTS', LEGACY_NATIVE_GUARD + '\npython3 - ARGUMENTS', 1)
     write_private(directory / PREPARE_CONSOLE_GROUP,
                   script.replace('READINESS_WAIT_SOURCE', wait_source).replace('ARGUMENTS', arguments))
 
@@ -196,6 +205,7 @@ fi
 [[ "$public" == "$remote" ]] ||
   fail "The EC2 key pair name is already registered with a different public key. Resume from the installation folder that owns that key, or review the key pair in the target Region."
 '''
+    script = script.replace('actual_account=$(ACCOUNT_COMMAND)', LEGACY_NATIVE_GUARD + '\nactual_account=$(ACCOUNT_COMMAND)', 1)
     write_private(directory / PREPARE_SSH_KEY, script.replace('ACCOUNT_COMMAND', account_command)
                   .replace('EXPECTED_ACCOUNT', shlex.quote(account)).replace('PRIVATE_KEY_FILE', shlex.quote(CONSOLE_SSH_KEY))
                   .replace('DESCRIBE_COMMAND', describe).replace('IMPORT_COMMAND', import_key))
@@ -246,7 +256,7 @@ sudo systemctl reload nginx
 ''')
 
 
-def generate_console(directory, state):
+def generate_console(directory, state, *, native_only=False):
     from templates.console_efs import PLAN, SCRIPT, SQLITE_JOURNAL, standalone_source
 
     directory = Path(directory)
@@ -258,69 +268,77 @@ def generate_console(directory, state):
     https = access.get('mode') == 'public-https'
     http = access.get('mode') == 'public-http'
     public = access.get('mode') in PUBLIC_EC2_MODES
-    if generated_key:
-        write_ssh_key_preparation(directory, region, state['account'], config['key_name'])
-    name = f'automq-setup-{state["name"]}-console'
-    group = config['security_group']
-    generated_group = group.get('CreateAtInstall')
-    if public and not (generated_group and group.get('PublicSSH') and generated_key):
-        raise ValueError('Public Console access needs the dedicated SSH key and security group.')
-    if http and (not group.get('PublicHTTP') or group.get('PublicHTTPS')):
-        raise ValueError('Public HTTP needs the reviewed HTTP security group.')
-    if https:
-        if not group.get('PublicHTTPS'):
-            raise ValueError('Public HTTPS needs the reviewed HTTPS security group.')
-        write_console_https(directory, state['console_https_tls'])
-    if generated_group:
-        write_console_group_preparation(directory, region, state['account'], group, state['name'])
-    groups = ['AUTOMQ_CONSOLE_SECURITY_GROUP_ID' if generated_group else group['GroupId']]
-    # All identifiers are actual selected values. No host shell expansion is used to serialize JSON.
-    devices = [
-        {'DeviceName': config['ami']['RootDeviceName'], 'Ebs': {'VolumeSize': 20, 'VolumeType': 'gp3', 'Encrypted': True, 'DeleteOnTermination': True}},
-        {'DeviceName': '/dev/sdf', 'Ebs': {'VolumeSize': 20, 'VolumeType': 'gp3', 'Encrypted': True, 'DeleteOnTermination': False}},
-    ]
-    if efs:
-        devices.pop()
-        write_private(directory / PLAN, efs)
-        write_private(directory / SCRIPT, standalone_source())
-    else:
-        for filename in (PLAN, SCRIPT):
-            (directory / filename).unlink(missing_ok=True)
-    spec = []
-    for resource in ['instance', 'volume']:
-        purpose = 'console' if resource == 'instance' else 'console-volume'
-        spec.append({'ResourceType': resource, 'Tags': [{'Key': 'Name', 'Value': name}] + tags(state['name'], purpose)})
-    write_private(directory / 'console-devices.json', devices)
-    write_private(directory / 'console-tags.json', spec)
-    cmd = aws_command(region, 'ec2', 'run-instances', '--image-id', config['ami']['ImageId'], '--instance-type', CONSOLE_EC2_INSTANCE_TYPE,
-        '--subnet-id', state['subnet']['SubnetId'], '--security-group-ids', *groups,
-        '--iam-instance-profile', 'Arn=' + state['console_role_profile']['Arn'],
-        '--key-name', config['key_name'], '--associate-public-ip-address' if public else '--no-associate-public-ip-address',
-        '--block-device-mappings', 'file://console-devices.json', '--tag-specifications', 'file://console-tags.json',
-        '--metadata-options', 'HttpTokens=required,HttpEndpoint=enabled', '--client-token', state['name'] + '-console',
-        '--count', '1', '--query', 'Instances[0].InstanceId', '--output', 'text')
-    if generated_group:
-        cmd = cmd.replace('AUTOMQ_CONSOLE_SECURITY_GROUP_ID', '"$SETUP_SG_ID"')
-    wait = aws_command(region, 'ec2', 'wait', 'instance-running') + ' --instance-ids "$SETUP_INSTANCE_ID"'
-    launch_result = console_launch_query(public)
-    query = aws_command(region, 'ec2', 'describe-instances', '--query', launch_result, '--output', 'json') + ' --instance-ids "$SETUP_INSTANCE_ID"'
-    write_private(directory / 'prepare-console-ec2.sh', '\n'.join([
-        '#!/usr/bin/env bash', 'set -euo pipefail', 'umask 077', 'cd -- "$(dirname -- "$0")"',
-        *([f'SETUP_SG_ID=$(bash {PREPARE_CONSOLE_GROUP})'] if generated_group else []),
-        *([f'bash {PREPARE_SSH_KEY}'] if generated_key else []),
-        *([f'python3 {SCRIPT} {PLAN}' +
-           (' --client-security-group "$SETUP_SG_ID"' if generated_group and efs['source'] == 'create' else '')] if efs else []),
-        'SETUP_INSTANCE_ID=$(' + cmd + ') || { status=$?; echo "EC2 instance launch was not confirmed. Check the AWS error and this deployment’s instances in the reviewed account and Region. Reuse this directory and its original launch command after verifying the target." >&2; exit "$status"; }',
-        '[[ "$SETUP_INSTANCE_ID" =~ ^i-[a-f0-9]+$ ]] || { echo "AWS did not return a usable instance ID. Verify the launch in the reviewed account and Region before retrying from this directory." >&2; exit 1; }',
-        """printf '{"InstanceId":"%s"}\\n' "$SETUP_INSTANCE_ID" > console-launch.json.tmp""",
-        'mv console-launch.json.tmp console-launch.json',
-        wait + ' || { status=$?; echo "EC2 has not confirmed that the recorded Console instance is running. Keep console-launch.json. Check the instance by ID in EC2, then resume with deploy-console-ec2.sh." >&2; exit "$status"; }',
-        query + ' > console-launch.json.tmp || { status=$?; echo "The instance ID is saved but its private IP and EBS volume could not be verified. Use the same AWS identity to check the recorded instance, then resume with deploy-console-ec2.sh." >&2; exit "$status"; }',
-        'mv console-launch.json.tmp console-launch.json',
-        'cat console-launch.json', '',
-    ]))
-    ec2_install_entry(directory, region, state['account'], generated_key=generated_key, public=public, http=http,
-                      https_host=state['console_https_tls']['host'] if https else None, efs=bool(efs))
+    generated_group = config['security_group'].get('CreateAtInstall')
+    if native_only and (https or (http and not (generated_group and generated_key and config['security_group'].get('PublicHTTP')))):
+        raise ValueError('Unsupported native EC2 access or storage')
+    if not native_only:
+        if generated_key:
+            write_ssh_key_preparation(directory, region, state['account'], config['key_name'])
+        name = f'automq-setup-{state["name"]}-console'
+        group = config['security_group']
+        if public and not (generated_group and group.get('PublicSSH') and generated_key):
+            raise ValueError('Public Console access needs the dedicated SSH key and security group.')
+        if http and (not group.get('PublicHTTP') or group.get('PublicHTTPS')):
+            raise ValueError('Public HTTP needs the reviewed HTTP security group.')
+        if https:
+            if not group.get('PublicHTTPS'):
+                raise ValueError('Public HTTPS needs the reviewed HTTPS security group.')
+            write_console_https(directory, state['console_https_tls'])
+        if generated_group:
+            write_console_group_preparation(directory, region, state['account'], group, state['name'])
+        groups = ['AUTOMQ_CONSOLE_SECURITY_GROUP_ID' if generated_group else group['GroupId']]
+        # All identifiers are actual selected values. No host shell expansion is used to serialize JSON.
+        devices = [
+            {'DeviceName': config['ami']['RootDeviceName'], 'Ebs': {'VolumeSize': 20, 'VolumeType': 'gp3', 'Encrypted': True, 'DeleteOnTermination': True}},
+            {'DeviceName': '/dev/sdf', 'Ebs': {'VolumeSize': 20, 'VolumeType': 'gp3', 'Encrypted': True, 'DeleteOnTermination': False}},
+        ]
+        if efs:
+            devices.pop()
+            write_private(directory / PLAN, efs)
+            write_private(directory / SCRIPT, standalone_source())
+        else:
+            for filename in (PLAN, SCRIPT):
+                (directory / filename).unlink(missing_ok=True)
+        spec = []
+        for resource in ['instance', 'volume']:
+            purpose = 'console' if resource == 'instance' else 'console-volume'
+            spec.append({'ResourceType': resource, 'Tags': [{'Key': 'Name', 'Value': name}] + tags(state['name'], purpose)})
+        write_private(directory / 'console-devices.json', devices)
+        write_private(directory / 'console-tags.json', spec)
+        cmd = aws_command(region, 'ec2', 'run-instances', '--image-id', config['ami']['ImageId'], '--instance-type', CONSOLE_EC2_INSTANCE_TYPE,
+            '--subnet-id', state['subnet']['SubnetId'], '--security-group-ids', *groups,
+            '--iam-instance-profile', 'Arn=' + state['console_role_profile']['Arn'],
+            '--key-name', config['key_name'], '--associate-public-ip-address' if public else '--no-associate-public-ip-address',
+            '--block-device-mappings', 'file://console-devices.json', '--tag-specifications', 'file://console-tags.json',
+            '--metadata-options', 'HttpTokens=required,HttpEndpoint=enabled', '--client-token', state['name'] + '-console',
+            '--count', '1', '--query', 'Instances[0].InstanceId', '--output', 'text')
+        if generated_group:
+            cmd = cmd.replace('AUTOMQ_CONSOLE_SECURITY_GROUP_ID', '"$SETUP_SG_ID"')
+        wait = aws_command(region, 'ec2', 'wait', 'instance-running') + ' --instance-ids "$SETUP_INSTANCE_ID"'
+        launch_result = console_launch_query(public)
+        query = aws_command(region, 'ec2', 'describe-instances', '--query', launch_result, '--output', 'json') + ' --instance-ids "$SETUP_INSTANCE_ID"'
+        write_private(directory / 'prepare-console-ec2.sh', '\n'.join([
+            '#!/usr/bin/env bash', 'set -euo pipefail', 'umask 077', 'cd -- "$(dirname -- "$0")"',
+            LEGACY_NATIVE_GUARD,
+            *([f'SETUP_SG_ID=$(bash {PREPARE_CONSOLE_GROUP})'] if generated_group else []),
+            *([f'bash {PREPARE_SSH_KEY}'] if generated_key else []),
+            *([f'python3 {SCRIPT} {PLAN}' +
+               (' --client-security-group "$SETUP_SG_ID"' if generated_group and efs['source'] == 'create' else '')] if efs else []),
+            'SETUP_INSTANCE_ID=$(' + cmd + ') || { status=$?; echo "EC2 instance launch was not confirmed. Check the AWS error and this deployment’s instances in the reviewed account and Region. Reuse this directory and its original launch command after verifying the target." >&2; exit "$status"; }',
+            '[[ "$SETUP_INSTANCE_ID" =~ ^i-[a-f0-9]+$ ]] || { echo "AWS did not return a usable instance ID. Verify the launch in the reviewed account and Region before retrying from this directory." >&2; exit 1; }',
+            """printf '{"InstanceId":"%s"}\\n' "$SETUP_INSTANCE_ID" > console-launch.json.tmp""",
+            'mv console-launch.json.tmp console-launch.json',
+            wait + ' || { status=$?; echo "EC2 has not confirmed that the recorded Console instance is running. Keep console-launch.json. Check the instance by ID in EC2, then resume with deploy-console-ec2.sh." >&2; exit "$status"; }',
+            query + ' > console-launch.json.tmp || { status=$?; echo "The instance ID is saved but its private IP and EBS volume could not be verified. Use the same AWS identity to check the recorded instance, then resume with deploy-console-ec2.sh." >&2; exit "$status"; }',
+            'mv console-launch.json.tmp console-launch.json',
+            'cat console-launch.json', '',
+        ]))
+        ec2_install_entry(directory, region, state['account'], generated_key=generated_key, public=public, http=http,
+                          https_host=state['console_https_tls']['host'] if https else None, efs=bool(efs))
+    if not native_only and not (generated_key or generated_group or public or efs):
+        ec2_install_entry(directory, region, state['account'], native_bootstrap=True)
+    elif not native_only and access.get('mode') == 'public-ssh' and generated_key and generated_group and not efs:
+        ec2_install_entry(directory, region, state['account'], generated_key=True, public=True, native_bootstrap=True)
     disk = (TEMPLATES / ('console-data-efs.sh' if efs else 'console-data-disk.sh')).read_text()
     check_mount = (TEMPLATES / ('automq-console-check-efs' if efs else 'automq-console-check-mount')).read_text()
     unit = (TEMPLATES / 'automq-console.service').read_text()
@@ -334,6 +352,8 @@ def generate_console(directory, state):
         'CONSOLE_INITIAL_SECRET_KEY=' + state['api_credentials']['secretKey'],
         *(['SPRING_DATASOURCE_URL=jdbc:sqlite:/root/.cmp/data/sqlite.db?' + SQLITE_JOURNAL] if efs else []),
     ]) + '\n')
+    if native_only:
+        return
     preamble = '''#!/usr/bin/env bash
 set -euo pipefail
 cd -- "$(dirname -- "$0")"
@@ -401,7 +421,7 @@ Back in the output directory, run bash generate-curl.sh CONSOLE_URL signed-creat
 
 
 def ec2_install_entry(directory, region, account, *, generated_key=False, public=False, http=False, https_host=None,
-                      efs=False):
+                      efs=False, native_bootstrap=False):
     """Run the instance-side installer over SSH or hand the same entry to an operator."""
     query = console_launch_query(public)
     wait = aws_command(region, 'ec2', 'wait', 'instance-running')
@@ -457,11 +477,48 @@ ssh "${ssh_args[@]}" "$target" "cd '$remote_dir' && trap 'rm -f runtime.env HTTP
 cp console-launch.json console-installed.json
 ACCESS_RESULT
 '''
-    path = Path(directory) / 'deploy-console-ec2.sh'
+    if native_bootstrap:
+        if generated_key != public or http or https_host or efs:
+            raise ValueError("Native bootstrap requires the reviewed private or public-SSH EBS Console target")
+        # Bootstrap only: the Terraform-owned receipt is required, and this
+        # entry can never fall through to the legacy EC2 launch or preparation.
+        start = commands.index('ssh_args=(-o ConnectTimeout=10)')
+        end = commands.index('target="ec2-user@$target"', start)
+        commands = commands[:start] + r'''[ "$#" -ge 1 ] || { echo "A verified native Console launch receipt is required." >&2; exit 1; }
+native_launch="$1"
+shift
+[ -f "$native_launch" ] && [ ! -L "$native_launch" ] || { echo "Restore the verified native launch receipt." >&2; exit 1; }
+ssh_args=(-o ConnectTimeout=10)
+SSH_OPTIONS
+instance_id=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["InstanceId"])' "$native_launch")
+[[ "$instance_id" =~ ^i-[a-f0-9]+$ ]] || { echo "Invalid native instance receipt." >&2; exit 1; }
+WAIT_COMMAND --instance-ids "$instance_id"
+actual=$(DESCRIBE_COMMAND --instance-ids "$instance_id")
+python3 - "$native_launch" "$actual" <<'AUTOMQ_NATIVE_VERIFY'
+import json,sys
+expected=json.load(open(sys.argv[1]))
+actual=json.loads(sys.argv[2])
+if expected != actual:
+    sys.exit("The current instance or attachment differs from the native Terraform receipt.")
+AUTOMQ_NATIVE_VERIFY
+target=$(python3 -c 'import ipaddress,json,sys; print(ipaddress.IPv4Address(json.load(open(sys.argv[1]))["IP_FIELD"]))' "$native_launch")
+volume=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["DataVolumeId"])' "$native_launch")
+[[ "$volume" =~ ^vol-[a-f0-9]+$ ]] || { echo "Invalid native data volume receipt." >&2; exit 1; }
+''' + commands[end:]
+        commands = commands.replace('cp console-launch.json console-installed.json', 'echo "The native Console application initialization completed."')
+        commands = commands.replace('Keep console-launch.json.', 'Keep the native launch receipt.')
+        commands = commands.replace('The launch receipt', 'The native launch receipt')
+    if not native_bootstrap:
+        marker = 'actual_account=$(ACCOUNT_COMMAND)'
+        commands = commands.replace(marker, LEGACY_NATIVE_GUARD + '\n' + marker, 1)
+    path = Path(directory) / ('bootstrap-console-ec2-native.sh' if native_bootstrap else 'deploy-console-ec2.sh')
     account_command = aws_command(region, 'sts', 'get-caller-identity', '--query', 'Account', '--output', 'text')
     commands = commands.replace('ACCOUNT_COMMAND', account_command).replace('EXPECTED_ACCOUNT', shlex.quote(account))
-    ssh_options = (f'ssh_args+=(-o IdentitiesOnly=yes -i {shlex.quote(CONSOLE_SSH_KEY)})' if generated_key
-                   else 'if [[ $# -gt 0 ]]; then ssh_args+=(-i "$1"); fi')
+    if native_bootstrap and generated_key:
+        ssh_options = '[ "$#" -eq 1 ] && [ -f "$1" ] && [ ! -L "$1" ] || { echo "Restore the original native SSH key." >&2; exit 1; }\nssh_args+=(-o IdentitiesOnly=yes -i "$1")'
+    else:
+        ssh_options = (f'ssh_args+=(-o IdentitiesOnly=yes -i {shlex.quote(CONSOLE_SSH_KEY)})' if generated_key
+                       else 'if [[ $# -gt 0 ]]; then ssh_args+=(-i "$1"); fi')
     if public:
         ssh_options += f'\nssh_args+=(-o StrictHostKeyChecking=accept-new -o UserKnownHostsFile={CONSOLE_KNOWN_HOSTS})'
     commands = commands.replace('SSH_OPTIONS', ssh_options)
@@ -502,27 +559,77 @@ ACCESS_RESULT
     return path
 
 
+_endpoint_route = ContextVar('reviewed_console_endpoint', default=None)
+
+
 @contextmanager
-def public_console_tunnel(directory):
+def reviewed_console_endpoint(native_receipt, instance, private_ip, endpoint, region):
+    """Scope an operator-verified Instance Connect endpoint to one native launch."""
+    ip = ipaddress.IPv4Address(private_ip)
+    if (not ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_unspecified
+            or not re.fullmatch(r'i-[0-9a-f]{17}', instance)
+            or not re.fullmatch(r'eice-[0-9a-f]{17}', endpoint)
+            or not re.fullmatch(r'[a-z]{2}-[a-z]+-[0-9]+', region)):
+        raise ValueError('Invalid Console endpoint binding')
+    token = _endpoint_route.set((native_receipt, instance, str(ip), endpoint, region))
+    try:
+        yield
+    finally:
+        _endpoint_route.reset(token)
+
+
+def _endpoint_options(native_receipt, receipt):
+    route = _endpoint_route.get()
+    if route is None:
+        return []
+    path, instance, private_ip, endpoint, region = route
+    if (not native_receipt or native_receipt != path or receipt['InstanceId'] != instance
+            or receipt['PrivateIp'] != private_ip):
+        raise ValueError('Console endpoint target changed')
+    command = ['aws', 'ec2-instance-connect', 'open-tunnel', '--region', region,
+               '--instance-connect-endpoint-id', endpoint, '--private-ip-address', private_ip,
+               '--remote-port', '22', '--max-tunnel-duration', '900', '--no-cli-pager']
+    return ['-o', 'ProxyCommand=' + shlex.join(command)]
+
+
+@contextmanager
+def public_console_tunnel(directory, *, native_receipt=None, native_key=None, local_port=None):
     directory = section_directory(directory, 'console')
     from deployment_preparation import PreparationError
     from final_deployment import forward_console_process
 
     try:
-        receipt = json.loads((directory / 'console-launch.json').read_text())
+        receipt = json.loads((native_receipt or directory / 'console-launch.json').read_text())
         address = ipaddress.IPv4Address(receipt['PublicIp'])
     except (OSError, ValueError, TypeError, KeyError):
         raise PreparationError(tr('The Console launch receipt has no usable public IPv4 address. Resume the EC2 installation to recover it.')) from None
-    key = directory / CONSOLE_SSH_KEY
+    key = native_key or directory / CONSOLE_SSH_KEY
     if not key.is_file() or key.is_symlink():
         raise PreparationError(tr('The Console SSH key is missing. Run this command in the original installation folder or restore the original key.'))
     with socket.socket() as listener:
-        listener.bind(('127.0.0.1', 0))
+        try:
+            # Match OpenSSH when reopening the recorded loopback port after a
+            # completed request. Never attach to an existing listener.
+            if native_receipt is not None and local_port:
+                listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            listener.bind(('127.0.0.1', local_port or 0))
+            if native_receipt is not None and local_port:
+                listener.listen(1)
+        except OSError as error:
+            import errno
+            if error.errno != errno.EADDRINUSE:
+                raise
+            raise PreparationError(tr('The local Console tunnel port is in use.'), category='port') from None
         port = listener.getsockname()[1]
     command = ['ssh', '-NTv', '-o', 'ExitOnForwardFailure=yes', '-o', 'BatchMode=yes',
                '-o', 'ConnectTimeout=10', '-o', 'IdentitiesOnly=yes', '-o', 'StrictHostKeyChecking=yes',
                '-o', f'UserKnownHostsFile={CONSOLE_KNOWN_HOSTS}', '-i', str(key),
                '-L', f'127.0.0.1:{port}:127.0.0.1:8080', f'ec2-user@{address}']
+    if native_receipt is not None:
+        command[2:2] = _endpoint_options(native_receipt, receipt)
+        command[2:2] = ['-F', '/dev/null', '-o', 'GlobalKnownHostsFile=/dev/null',
+                        '-o', 'IdentityAgent=none', '-o', 'HostKeyAlgorithms=ssh-ed25519',
+                        '-o', 'UpdateHostKeys=no', '-o', 'VerifyHostKeyDNS=no']
     with forward_console_process(
         directory, command, None, ready=rb'Local forwarding listening on 127[.]0[.]0[.]1 port (\d+)[.]',
         failure=tr('The SSH tunnel could not start. Check the Console public IP, power state, SSH key and permitted source IPv4, then retry.'),

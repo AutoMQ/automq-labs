@@ -1,10 +1,24 @@
 ---
-last_updated: 2026-12-09
+last_updated: 2026-12-18
 ---
 
 # AWS setup operations guide
 
 Use the [setup wizard README](README.md) to choose a deployment mode and launch the wizard. This guide covers manual configuration, handoff, access, and cleanup.
+
+## When changes can start
+
+Configuration, Back, retry, resume of an unfinished configuration and export never change cloud resources or run Terraform. Automatic discovery uses read-only calls. For local VM deployment with a current EC2 Console bundle or an existing Console, review the remaining changes once per run. Choosing local execution alone grants no access. Check charges, IAM, network rules, local key storage, private state and the selected client check. Stop to keep the export without deploying.
+
+Each stage uses verified outputs from its dependencies. The wizard prints the path and SHA-256 of each saved plan as it becomes available. It checks the exact create actions and inputs before applying the same file. A mismatch stops execution. Keep the original directory. Restart with `--deploy-from` to approve the remaining work again. Completed stages stay in place.
+
+Helm workloads, external client infrastructure, grants for a newly created group on an external Console role and older secret-based bundles require separate reviews. Preview, independent verification and removal never inherit deployment consent.
+
+For a new EC2 Console with Kafka on EC2, optional `cluster-sg` and `fs-sg` roots run after any new data bucket and before Console. Each root owns one dedicated security group. The wizard verifies its output and rules and supplies the actual ID to Kafka. For an external Console role, have its administrator review `iam/console-cluster-sg.json` after the group is created. For a dedicated Console role, the IAM plan includes the exact group ARN. Remove Kafka, then Console, then dedicated runtime identities, then the new groups in reverse order. Keep the data bucket.
+
+**EC2 roles.** The optional `runtime-iam` stage uses one role and matching instance profile per selected workload. Check `iam/create-runtime-roles.json` for deployer permissions. Review the runtime grants separately, including the Console compute policy, and the Kafka role Console can pass to EC2. For independent deployment, copy the references listed in `terraform/runtime-iam/inputs.example.json` into `state/records/runtime-iam.inputs.json` and follow the generated README. Wait for each profile to contain its reviewed role. The wizard checks this for up to 90 seconds per profile. If propagation is delayed, continue from the original directory. Stop on a name collision or an identity mismatch. Never import an existing role.
+
+Earlier sessions may already own groups under `state/records/native-foundation`. Keep these records. Resume in the original directory to verify an installed group. A completed removal lets you choose again without reusing the old state. Resolve uncertain operations before continuing.
 
 ## Terminal controls
 
@@ -16,214 +30,136 @@ The wizard starts with numbered prompts when the Huh executable is unavailable. 
 
 Use `--ui plain` to keep numbered prompts or `--ui huh` to require interactive forms.
 
+Use F2 to check the current summary and F3 to compare options. Press Esc to go back where offered. Ctrl+C stops the local wait. If an operation was submitted, check its recorded outcome before doing anything else.
+
 ## Deployment files and handoff
 
-Open the generated deployment folder’s `README.md` for commands and handoff instructions. The generated files reflect the choices you made for this deployment; they are not evidence that the resources have been created.
+Choose **one owner** for a new deployment before the first plan. Use either the wizard or your own Terraform workflow through removal. Never import other infrastructure to make a deployment appear complete.
 
-| Mode | Handoff and continuation |
+**Portable EC2 handoff.** Follow the package README. For fresh exports with `console-init`, Terraform uses a pinned host key and the SSH agent to transfer the runtime file. Never mix the administrator and wizard paths. As an optional alternative to manual file selection, run `python3 -IB prepare.py pack ../automq-handoff` before initialization. Use `--with-server-key` only with permission to transfer a supplied key. Add `--with-client` only when the same operator is authorized to use the generated mTLS identity. Keep the original wizard folder offline. The copy contains no wizard state, original directory links, AWS login files or CA signing key. Its `secrets/` holds initialization settings and the reviewed server files. Never share these with a verification-only user. A separate tester needs only the client, connection details and test credentials.
+
+**Other routes and older exports.** Transfer the reviewed export with its original layout. You can relocate a fresh export before planning. Keep started deployments in the same protected location. The Terraform folder alone excludes private inputs and some chart files.
+
+| Location under the output directory | What to do |
 | --- | --- |
-| New Console | Review the generated permission preparation and installation files, then the Kafka creation instructions. Keep installation and creation results in the original deployment folder for continuation. |
-| Existing Console | Review permission preparation and Kafka creation instructions. Skip Console installation. Keep the returned creation result for continuation. |
-| Direct EKS | Review Helm settings and the generated README. Complete any recorded manual checks with the appropriate operator before installation. Resume from the original folder to check the existing Helm release and choose the next verification or installation action. |
+| `terraform/README.md`, `delivery.json` and `permissions.json` | Check the account, Region, resource owners, outputs, dependency versions and permissions for the selected stages. |
+| `terraform/console` and `terraform/kafka` | Use only stages present in the export. Each root owns its local state and provider lock. Review the saved plan before each apply. |
+| `state/records`, `state/console` and `state/credentials` | Private review data and inputs. Transfer required material separately through an approved secret channel. Keep directories owner-only and files at mode 0600. |
+| `helm/values.json` and the Console chart under `state/console` | Preserve relative paths and contents when supplied. Terraform owns the Helm release. Running Helm separately would create a second owner. |
+| `iam/` | Review the workload policies with your administrator. Having these files grants no access. |
 
-For each handoff, distinguish the person preparing the deployment from the person executing it. Give the operator only the relevant generated files, and retain the original folder. For Console deployments, review `iam/README.md` for the configure and create, run and maintain, and delete and uninstall policy groups. The default preparation attaches all reviewed policies so operators can continue to create and delete Kafka clusters through Console.
+Use Terraform 1.9 or later in the 1.x series. Install the providers listed for your stages. The current roots reference AWS 6.13.0, Helm 2.17.0 or AutoMQ 0.4.10 directly. They do not require a separate AutoMQ environment module. The wizard checks local metadata and offers to initialize missing dependencies. A matching lock does not confirm account access or network connectivity.
 
-Keep the output folder outside the Git checkout. It can contain Console and AutoMQ Cloud credentials, TLS private keys, SSH keys, kubeconfig files and deployment records. Keep the original output for resume and uninstall. Share only the specific files needed for a handoff.
+### Prepare each stage
 
-Newly generated `cleanup.sh` scripts use the wizard's uninstall preview and ownership checks. On another machine, set `AUTOMQ_SETUP_EXECUTABLE` to the wizard executable or `AUTOMQ_SETUP_SOURCE` to `setup.py` in a working source installation.
+**Dedicated Kafka bucket (optional for Console deployments).** Review `iam/create-data-bucket.json` with the operator and check the workload policies against the generated name. No permissions are granted by exporting files. Apply the retained `terraform/data` stage first using the generated guide. It needs no external inputs. Verify that `bucket_name` matches `retained_data_bucket.name` in `terraform/delivery.json`. Stop on a conflict or uncertain result and reconcile the original state. Never import another bucket or retry in a new directory. An existing bucket has no data stage and remains under its current ownership.
 
-Use one terminal at a time for changes to the same deployment folder. The wizard, current uninstall entry point, and generated IAM preparation runner share a local lock. A new signed creation package uses the same lock when run from its original deployment folder. A copied preparation folder has its own lock, and a copied signed creation package keeps its own submission record. Return that record before continuing in the wizard.
+For a portable copy, use the generated guide to prepare inputs under `secrets/` from the preceding stage outputs. For other stages with a nonempty input template, supply missing values from the review and the matching `inputs.example.json`. Keep completed inputs under `state/records/STAGE.inputs.json`. A new EC2 Console needs no Console input file. Keep any prepared input the wizard has already filled in. Protect plans, backups, logs and state. The AutoMQ provider may retain TLS keys, metrics credentials or custom configuration in state. Use approved protected storage or stop before planning.
 
-For Console deployments, the output can include AWS CLI scripts and a Terraform configuration. Choose one entry point for the same reviewed deployment. Run `terraform -chdir=terraform init`, `terraform -chdir=terraform plan` and `terraform -chdir=terraform apply` from the output directory to use Terraform. Terraform calls the setup wizard for permission preparation, Console installation and Kafka creation through the Console OpenAPI. Keep the wizard available on the execution machine. `terraform/README.md` describes how to transfer the output and select the wizard executable. Terraform state records execution only. Use the setup wizard to uninstall the cloud resources.
+### EC2 initialization
 
-### Provide AWS resources
+Terraform configures first boot on the reviewed Amazon Linux 2023 image. The instance needs the package repositories and the Console image. Cloud-init mounts the dedicated volume after verifying its serial number. A systemd path unit waits for the original settings. The service checks the digest and mount before startup. Verify the Console API before starting Kafka.
 
-- **Automatic discovery.** Choose how the wizard uses AWS permissions. The wizard identifies the target account from the local AWS CLI identity once you continue with automatic checks. The preflight shows the account and caller ARN and reports which reads need attention. You can review the account-scoped policy in `discovery-read-policy.json` by entering the target account before any AWS checks. Request only the reads you need, continue with your existing permissions, or switch to manual planning. Deployment roles and Kubernetes access are prepared separately.
-- **Manual entry.** Plan the deployment without AWS or Kubernetes credentials, AWS CLI or kubectl. Enter the resource values the wizard asks for and use the displayed commands to verify them. An administrator can run the commands from a machine with read access and confirm the expected results with you. For deployments through Console, provide the Console installation command and the hosted zone required for your selected DNS option. The wizard shows where it will save the verification checklist and commands when it generates the deployment files. Run `--deploy-from` on a machine with the necessary permissions when you are ready to deploy.
+**Public IP trial.** Only the approved public IPv4 /32 may reach the dedicated group's TCP 22 and 8080. Use the verified `http://<public_ip>:8080/auth/login` link for the browser only. Passwords and session cookies travel in cleartext. Use test credentials only. The browser needs no terminal. The wizard opens a temporary encrypted connection for management API calls during deployment, readiness checks and removal. For independent Terraform operations, follow the API forwarding instructions in the exported guide.
 
-During configuration, go back to change an earlier choice. When you return to a step, press Enter to accept the previous input if it still applies to the current resources. The wizard asks you to confirm the checks again.
+**SSH initialization.** The wizard checks the host key published by the recorded instance using `ec2:GetConsoleOutput` and requires an exact SSH match. Terraform delivers the reviewed settings through the console-init file provisioner. No remote installer runs. The receiver accepts only the reviewed digest and atomically installs a root-only file. Repeating the same delivery is safe. A different file or host key stops the operation. Keep the original folder and local SSH key. Check first boot and SSH access before resuming with `--deploy-from`.
 
-Press Ctrl+C at a configuration prompt to pause. The wizard prints the unfinished step and a command with the full output path. Rerun that command, or repeat the original `--output` command on this machine. The wizard restores confirmed values. Reuse the printed resume command, including its language option, to keep recorded check descriptions consistent. To use a changed certificate or other input file, return to its step and select the file again.
+**Independent execution.** For new packages with `console-init`, use the administrator runbook. The file provisioner pins the instance host key and sends the original file. Keep the SSH agent private. The local receipt records delivery only. Confirm the Console service before Kafka. For a private wizard deployment the administrator can perform this transfer stage only using the existing approved route. Keep its receipt with the deployment and remove it separately before the Console root. For older packages follow their original receiver instructions. Keep the original file private and preserve every byte. No additional ports or cloud services are provisioned for delivery.
 
-The output directory is private to your user. During configuration, `.configuration-resume.private.json` contains the confirmed settings, including credentials already supplied. Keep this recovery file on this machine. The wizard removes it once the deployment files are ready to hand off. Older versions can resume from completed deployment files. An unfinished directory made by an older version has no configuration checkpoint and needs a fresh `--output` folder.
+**Earlier exports.** For an unused export, review the local update offered by `--deploy-from`. It backs up the old definitions and archives an unapplied settings stage. Never apply an archived plan. Existing administrator-managed versions and installed deployments keep their original reader and ownership. Restore their original references if missing. An existing wizard-managed secret retains its original removal and recovery policy. Stop if the prior apply is uncertain.
 
-In manual mode, the guide uses its bundled AutoMQ instance catalog to recommend a Kafka instance type and node count. The list includes CPU, memory and architecture for each candidate. Check that the selected EC2 Availability Zones, EKS node group or Karpenter NodePool can provide the chosen type and capacity.
+After the wizard confirms the new EC2 Console, use `python3 setup.py --open-console-from ./my-deployment` to reopen it. For direct public trials, the wizard checks the instance and access rules, opens the login page and exits. For SSH management, the wizard reads the public host key from the recorded instance via `ec2:GetConsoleOutput` and pins it in `state/console/.console-known-hosts`. SSH checks the server against that key. If an older installed bundle lacks the publisher, the operator must still verify the entry independently. This is the server host key, separate from your SSH client key. Keep strict checking enabled. If first boot stopped at the tunnel check, resume with `--deploy-from` after verifying the entry. Only older SSH-only browser sessions need a terminal to remain open.
 
-For Kafka on EKS, the wizard generates placement rules from the selected NodePool or managed node group and its taints. Use **View Kafka scheduling YAML** to review the configuration. The wizard shows the full path where it will save `kafka-scheduling.yaml` when it generates the deployment files. In manual mode, use the displayed read-only command to collect the required node settings or confirm that the selected capacity has no taints. Startup taints remain subject to node initialization.
+**EKS.** Prepare the existing cluster, namespace and capacity. Set `kubeconfig_path` to the absolute path of the approved configuration on the execution machine. Match the reviewed context and API endpoint. For a new Console, prepare the service account, storage and `automq-console-config` Secret using the reviewed private configuration. Supply its HTTPS origin before the Kafka stage. Direct EKS needs both buckets, workload identity, storage class and any referenced volumes and Secrets. Use internal access. An external load balancer and automatic test certificate generation are outside this release path.
 
-For a new Console EFS file system on EKS, automatic discovery lists security groups shared by all currently eligible Console nodes in the selected zones. It verifies each node's EC2 instance, VPC, zone, state and attached groups, then rechecks the selected group. The deployment creates a separate EFS mount-target group that permits TCP 2049 from that source group. The cluster security group is suggested only when the node checks establish that it applies. If no group covers the nodes, prepare a shared group or revise the selected Console zones. Use manual entry to provide a group ID and confirm the same VPC and node-attachment checks with the displayed commands. New or replacement nodes must retain the reviewed EFS access. The new-EKS-Console discovery policy includes the regional `ec2:DescribeInstances` read for this check.
+**Kafka through Console.** Check the environment ID, subscription, selected network and DNS access. For an existing Console, use its approved HTTPS origin and provide `AUTOMQ_BYOC_ACCESS_KEY` and `AUTOMQ_BYOC_SECRET_KEY` through your protected runtime. For a new Console the wizard uses the service account in the original private review. When running Terraform yourself, prepare the service account separately, supply the verified Console origin and restore redacted feature settings from the protected review. Never substitute example defaults.
 
-### Verify the network and deploy
+### Choose the operator
 
-When you select EKS in automatic discovery, the wizard immediately tests Kubernetes API connectivity and permission to read nodes, kube-system DaemonSets and Deployments, and CSI drivers. Installing a new Console also requires permission to list Pods across namespaces for capacity checks. If a proxy is configured, the wizard also tries a direct route for the exact EKS endpoint after a network failure. It keeps the verified route for local evidence collection. A failed check stays at EKS selection: retry, select another cluster, or explicitly choose to collect results and deploy from another machine. This handoff leaves local access unverified. Manual entry provides the same connectivity and read-permission commands and requires you to confirm their results before accepting EKS.
-
-The guide checks VPC state and DNS when you select a VPC. After subnet selection, the AWS network preflight checks active S3 Gateway Endpoint routes, EC2 Interface Endpoint coverage and HTTPS ingress, and the NAT path for EKS. Resolve blocked checks and select **Recheck network**. Share `network-preflight.md` with the network team for the full list and read-only commands. The report also shows which checks to run from the Console, Kafka, and client networks to verify runtime access. On the EKS route, the operator’s AWS CLI identity needs `ec2:DescribeNatGateways` for preflight. [Prepare your AWS VPC](https://docs.automq.com/automq-cloud/getting-started/install-byoc-environment/aws/prepare-vpc)
-
-At **Review and prepare the deployment**, run preparation in the wizard or send `state/records/deployment-preparation/` to the team that manages AWS and Kubernetes access. The generated `iam/README.md` links to each role’s policy files. To attach policies manually, create one IAM policy per permissions file and attach it to the named role. Apply the trust policy under the role’s trust relationships. Preparation verifies the policy files against `preparation-plan.json` before contacting AWS.
-
-For a new Console, choose **Configure IAM, install Console and create Kafka**; for an existing Console, choose **Configure IAM and create Kafka through the existing Console**. When runtime roles are already prepared, choose **IAM roles ready · Install Console and create Kafka** or **IAM roles ready · Create Kafka through the existing Console**, as applicable. The wizard shows the executing identity’s permissions, checks the existing roles or reads a matching preparation receipt, then continues with installation and Kafka creation. An administrator can run `bash verify-deployment.sh` from the preparation directory to check existing permissions and return `preparation-result.json`. Choose **Keep the files and deploy later or hand off** for the AWS CLI and Terraform handoff instructions. The wizard saves a receipt for each completed stage and uses the original output directory to resume.
-
-For EKS, local execution checks Kubernetes API connectivity and the service account bindings for Console and Kafka. If the wizard can address every detected blocker, it shows one repair plan. Review the changes that apply to this deployment: dedicated identities in a separate deployment directory for occupied service accounts, or a persistent public endpoint rule for this machine’s direct IPv4 address (/32), or both. One confirmation lets the wizard apply them, wait for EKS, and retry preparation. The wizard checks the resulting receipt against the plan it actually ran. If a required check fails or a blocker needs help from an administrator (for example, a private endpoint with no route from this machine), the wizard explains what access is missing and provides the handoff command.
-
-Run `bash prepare-deployment.sh` from that directory. The command can create selected roles, prepare Pod Identity or IRSA, bind service accounts, attach the reviewed AWS policies, and grant the Console role cluster-wide access to Kafka’s EKS when required. It skips matching resources and can be rerun after a partial failure. After a delegated run, import the returned `preparation-result.json` in the wizard.
-
-In the staged path, run the installer from the wizard after permission preparation, or hand the archive and command to a colleague. Helm installs a new EKS Console. The EC2 installer launches the reviewed instance and uses SSH to install Console. Reusing Console skips installation.
-
-After handing off installation, open the installation checks in the wizard. Ask your colleague to verify the Console installed from this package. On EKS, check the Helm release, Ready Pod and Bound PVC in the namespace shown. On EC2, check the Console service and sign-in page on the instance launched for this deployment. Confirm to continue to Kafka setup. Keep the returned installation receipt in the deployment directory for cleanup. To create Kafka with a Console that was already running before this deployment, choose the existing Console when configuring the deployment.
-
-Before handing off submission, confirm in AutoMQ Cloud that the environment is ACTIVE and has an available subscription or trial. Complete browser initialization if Console asks for it. For a new EKS Console, the signed submission script can open its own port forward to the internal service. The recipient needs AWS CLI, kubectl, access to EKS and port-forward permission. For EC2, use a Console URL reachable from the submitting machine. The sender signs with an authorized Console service account. The recipient runs the displayed command with Bash and curl. After an uncertain submission, check the task in Console before attempting another request.
-
-After Console accepts the request, the wizard checks that instance every 10 seconds for up to 20 minutes. When it reaches Running and advertises listeners, a Kafka client on the machine running the wizard requests broker metadata. The wizard prints each listener’s protocol and `bootstrap.servers` and saves the addresses and verification results in `kafka-connection.json`. The check reads metadata without creating topics or sending messages. To check a protected listener, set `AUTOMQ_KAFKA_CLIENT_CONFIG` to a private librdkafka JSON configuration file containing the matching `security.protocol` and Kafka credentials. Private listeners require connectivity from the client network. If this machine cannot verify an anonymous EKS listener, you can start a separate, time-limited Kafka client Job in the selected namespace. It checks the private address, cluster ID and broker response from EKS. Kubernetes cleans it up automatically.
-
-After a timeout or interruption, use the resume command below to follow the same instance. For delegated creation, first put the returned `create-response.json` in the original signed request folder. To reach the same Console through a different address when resuming, set `AUTOMQ_CONSOLE_URL`.
-
-To resume an existing output folder, including one generated by an earlier wizard with a preparation plan:
+For independent execution follow the exact commands in the generated guide from the output directory. For a new EC2 Console, complete the prerequisite stages and key preparation first. Review the instance plan as follows.
 
 ```bash
-python3 setup.py --deploy-from /path/to/existing-output
+terraform -chdir=terraform/console init
+terraform -chdir=terraform/console validate
+terraform -chdir=terraform/console plan -out=review.tfplan
+terraform -chdir=terraform/console show review.tfplan
 ```
 
-### Read the handoff and session result
+After approval, apply that exact saved plan and deliver the private settings as described above. Verify the Console address, environment and subscription before planning Kafka. Use the Kafka root and its own inputs for Kafka. For removal, plan with `-destroy` for Kafka and then any new Console. Review each plan again. Never include `terraform/data` in removal. Keep its state and review ongoing S3 charges. Keep local state backed up and serialize changes in your CI system.
 
-For a newly saved deployment plan, the **Manual deployment handoff** shows the actual deployment file guide path, operator guidance and the resume command for the original output folder. The guide contains the deployment-specific commands and any recorded checks. The handoff does not confirm deployment or verification. A resumed direct EKS session that you choose to pause shows the same guide location and original resume command. If the guide is missing, empty, not a regular file, or cannot be checked, the wizard reports that condition rather than presenting it as a usable file. The displayed path does not confirm the guide contents are valid.
-
-The session result distinguishes **Prepared**, **Paused**, **Completed**, **Finished**, **Failed** and **Interrupted**. See [Resume, troubleshoot, or get help](README.md#6-resume-troubleshoot-or-get-help) for the meaning and exit status of each. On failure, review the error and recovery instructions. If a shareable diagnostic log was saved, the wizard gives its full path and the AutoMQ support contacts. Normal exit and successful deployment do not print support requests.
-
-### Test SASL with TLS in EKS
-
-For a disposable direct EKS deployment using Chart 5.5.16, choose EKS-only client access, **SASL with TLS**, and **Generate certificates and credentials for a quick EKS-only test (recommended)**. After you confirm deployment, Helm generates the server certificate and password; the wizard creates a dedicated test client Secret and checks message delivery using TLS hostname verification. The saved security guide explains the named resources and permissions. No secret values are saved to the deployment files. This option is not for production or NLB access, which requires certificates valid for the actual client addresses.
-
-### Continue a direct EKS deployment
-
-Use the resume command printed by the wizard with the original output folder. The wizard checks the recorded Helm release (the installed instance of a Helm package) before offering a next action. If that status is unknown, it offers read-only checks. If Kafka is installed but its access Service is missing, follow the action offered for that state. If installation is complete but traffic verification has not passed, use **Retry verification for installed Kafka**. A previous successful EKS message test is shown as a previous result; it does not establish connectivity from your application network.
-
-### Open Console from your computer
-
-Choose **Console Web UI access** after choosing where Console runs. For regular use, choose an existing HTTPS address or provision a private HTTPS entry on EKS. The EKS option uses AWS Load Balancer Controller, an issued ACM certificate in the deployment Region, two subnets in different availability zones, and the office or VPN networks you allow on port 443. After Helm installs Console, point its DNS name at the internal ALB. Find the ALB name with the command in `CONSOLE-INSTALL.md`. Your computer must be able to resolve the name and reach the VPC. AWS bills for the ALB. [AWS documentation for ALB Ingress](https://docs.aws.amazon.com/eks/latest/userguide/alb-ingress.html)
-
-For temporary EKS access, run the command below from the computer where you use the browser. The wizard gives the browser its own loopback address and verifies the login page, scripts and stylesheets before opening it. It can download large versioned resources across several EKS connections and reopen an interrupted connection while keeping your browser address. Keep the terminal open while you use Console. To open it again after closing the terminal, rerun the same command. [Kubernetes documentation for port forwarding](https://kubernetes.io/docs/reference/kubectl/generated/kubectl_port-forward/)
+For wizard execution, use these commands from the wizard directory with the original output folder. The preview can contact the target services to prepare the plan. It does not apply resources.
 
 ```bash
-python3 setup.py --open-console-from /path/to/existing-output
+python3 setup.py --terraform-native-check ./my-deployment/terraform
+python3 setup.py --deploy-from ./my-deployment --preview
+python3 setup.py --deploy-from ./my-deployment
+python3 setup.py --terraform-native-status ./my-deployment/terraform
 ```
 
-The same command checks and opens a saved HTTPS address or, for a new EC2 Console, its private address. For deployments configured for browser access, the wizard checks the page automatically before marking the deployment complete, even if you choose to sign in later. If the check stops, keep the Kafka connection details and use this command to retry the browser check. After signing in, complete any first-login password change in the browser. You can then confirm you see the Kafka cluster name and ID shown by the wizard.
+Resolve any mismatch in the account, Region, service, saved inputs, lock, configuration, plan or state before continuing. A changed file invalidates approval. An interrupted apply can leave resources behind. If the outcome is unknown, have the operator reconcile the recorded IDs and the actual service before retrying. Keep the original folder. Do not copy a receipt from another deployment.
 
-### Uninstall a deployment
+## Client verification
 
-After verifying Kafka connectivity, the wizard prints an uninstall command at the end of the deployment. Keep the original deployment folder and run that command from a machine that can reach Console when you want to uninstall.
+After a successful interactive deployment, choose **Verify now** to review test access or **Verify later** to get the independent `--verify-from` command. With `--deploy-from OUTPUT --with-verification`, the wizard asks before deployment and skips the later offer. Each run records its own results and cleanup status in `terraform/verification-runs/RUN_ID/report.json`. A failed test does not roll back the deployment. The wizard can verify a deployment with matching wizard-owned installation records. An independently applied root has no wizard receipt. Use your own authenticated client tests for those deployments. Skipping the wizard check needs no client permissions. A successful deployment or a skipped test provides no evidence of Kafka reads and writes.
+
+### Local client through the EKS API
+
+For Console-managed EKS with a dedicated private zone and a recorded Kafka service account, choose **Verify now** or run `python3 setup.py --verify-from ./my-deployment`. With no saved runner, review the local client once. Keep the original delivery and approved kubeconfig. Use an authenticated operator with access to the EKS API, namespace, broker Service and Pods, Pod port forwarding, and Route 53 zone ownership and record checks. The Console management connection remains separate.
+
+The local client maps the bootstrap Service and every advertised broker to Ready Pods. It connects through loopback-only kubectl forwards, checks the Kafka cluster ID and verifies TLS using each original hostname. This bypasses the load balancer and application network. It cannot establish external reachability. Unknown Pod mappings, changed Pod identities or mismatched ports stop that check.
+
+With approval, Console prepares a temporary SCRAM user per SASL listener. The mTLS check needs the original wizard test identity. Grants cover only the literal temporary topic for that listener from Pod loopback. Plaintext Kafka listeners do not provide application-layer encryption. The wizard never grants anonymous access. If policy denies the observed source or anonymous client, the report shows an unsuccessful check. Afterward, the wizard removes only verified test topics, grants and users. Keep the original directory until cleanup is confirmed.
+
+A saved runner remains the default. Append `--verification-client auto` or `--verification-client custom` to a new independent run to switch clients without replacing the saved one. A new custom configuration is saved only after approval. The advanced Job mounts only listener-specific files from the authorized test Secret. Direct Helm still needs an approved Job and an independently verified Kafka cluster ID.
+
+### Local client through Console SSH
+
+For a new EC2 Console with a pinned public SSH connection and VM Kafka using only TLS, leave `terraform/verification/runner.json` absent. Keep the original wizard directory, local SSH key and approved host record. OpenSSH must support stdio forwarding. Each broker must be reachable from Console by its advertised private name and listener port. The wizard uses TLS with the original hostname, verifies the Kafka cluster ID, and checks all advertised brokers. It never listens on a public port or changes DNS. This tests the Console network path only.
+
+Choose the access for each run, including retries. Missing credentials leave that listener unverified.
+
+- **Use existing test access** (default). Provide a dedicated Kafka user for SASL and select its mechanism. Use the original mTLS test identity or supply an authorized client certificate and private key. Grant metadata access and create, write, read and delete access to the disposable topics. This choice does not manage users or ACLs.
+- **Let Console prepare temporary access**. Review the additional permissions before confirming. The existing Console service account must be able to inspect the cluster, manage test topics and topic ACLs, and manage a test user if SASL is enabled. The wizard does not grant itself these permissions. For SASL it creates a unique user with a password held in memory. For mTLS this option requires the original wizard-generated test identity. Its certificate stays local. Neither the administrator nor the Console service account sends Kafka records.
+
+Each listener uses one literal `automq-verify-<run-id>-<protocol>` topic. Temporary PRODUCE and CONSUME grants are restricted to the Console private address. If the Kafka client cannot remove a topic, the wizard checks its recorded ID, name and cluster in Console before requesting deletion by ID. It then checks and removes only the grants and user it created. If the request outcome is unknown, a receipt is missing or access has changed, keep the directory and review the report before using the cleanup command. Cleanup does not send more records or reset a password.
+
+The local client requires Kafka Metadata v10, CreateTopics v7, Produce v7, Fetch v11 and DeleteTopics v6. It uses uncompressed records and checks the topic UUID before removal. If the creation result is unknown, inspect the run in Console. The wizard never guesses ownership from a name. For an incomplete cleanup use the reported cleanup command before retrying. A fresh run does not redeploy Kafka.
+
+### Managed clients and EKS
+
+Build an approved client image with the exact `terraform/verification/verification_client.py` at `/opt/automq/verification_client.py` and its pinned dependency installed for `/opt/automq/bin/python`. Verify the digest in the generated guide. Keep the image free of credentials. Use `--verify-from` to supply approved references once, or prepare an owner-only `runner.json` from the example. The included SSM document is a template. It does not establish that the same version and digest are registered or authorized. If setup cannot be completed, client verification remains pending. Use the independent command below after preparing the required access.
+
+- **EC2**. Supply a reviewed private subnet from the deployment, an approved AMI, an existing client security group and an instance profile. The temporary t3.small has separate Terraform state and incurs charges until removed. It needs SSM connectivity and an agent supporting environment variable interpolation. Use the supplied `AutoMQ-VerifyKafka-v1` document. If the matching registered default version and SHA-256 cannot be verified, ask your operator for the approved values. For reuse, use `reuse.example.json` with a dedicated managed test instance tagged `AutoMQVerificationClient=dedicated`. Reused instances stay with their owners. Never use the Console or a broker as a client.
+- **EKS**. Use a digest-pinned image in the specified existing namespace. The wizard runs a non-root Job without a service account token and requests deletion by UID. A ten-minute TTL backs up active cleanup. Supply the name of an authorized Secret or leave it empty. For direct EKS, supply the independently verified Kafka cluster ID. If you do not have it before installation, skip the check and run it later.
+
+Make these files available at runtime under `/run/automq-client`. The EC2 operator provisions runtime access. For EKS use keys in the selected Secret. Only grant the test identities the required metadata, create, produce, consume and delete operations on disposable test topics.
+
+| Listener | Runtime file | Fields |
+| --- | --- | --- |
+| PLAINTEXT | None | None |
+| SASL_PLAINTEXT | `SASL_PLAINTEXT.json` | username, password, mechanism |
+| SASL_SSL | `SASL_SSL.json` | username, password, mechanism, ca |
+| SSL with mutual TLS | `SSL.json` | certificate, key, ca |
+
+Use PEM text for the trust chain, client certificate and client private key. A CA certificate alone cannot identify a client. Never provide a CA private key. Missing identities leave the affected listener unverified. TLS hostname checks stay enabled. Each listener has a different topic and 100 records with unique run data. The check compares acknowledgments, partition, offsets and contents. Results apply only to the tested network.
+
+Run these commands from the wizard directory. Use the recorded run ID for status, retry or cleanup. Retry uses the recorded configuration and requires the previous cleanup to be complete. Start a new check after changing client references.
 
 ```bash
-python3 setup.py --cleanup-from /path/to/existing-output
+python3 setup.py --verify-from ./my-deployment
+python3 setup.py --verify-from ./my-deployment --verification-action status --run-id RUN_ID
+python3 setup.py --verify-from ./my-deployment --verification-action retry --run-id RUN_ID
+python3 setup.py --verify-from ./my-deployment --verification-action cleanup --run-id RUN_ID
 ```
 
-The wizard finds the Kafka creation receipt and connects to the saved Console. It opens a temporary port forward for an EKS Console that the wizard installed and accessed through a local tunnel. Review the targets, then type the Kafka cluster ID to confirm. The wizard waits for Kafka deletion, uninstalls the dedicated Console, and removes the deployment-owned resources listed in the preview. While waiting, the wizard retries temporary failures of the read-only Console status check within the deletion timeout (15 minutes by default). It does not resend the deletion request. If Console cannot confirm deletion, the wizard stops and shows how to check progress with the uninstall preview; it does not continue deleting Console or its resources.
+Check `terraform/verification-runs/RUN_ID/report.json` for readiness, each listener and cleanup. Client cleanup never removes the formal cluster. If a topic ID, Job UID or instance ID cannot be verified, stop and reconcile the receipt with the operator. Do not delete by name or prefix. Incomplete cleanup can leave billable resources.
 
-Add `--preview` to see the targets without deleting resources. Use `--cluster-only` to delete Kafka while keeping Console, including a Console that manages other clusters. If the saved Console address has changed, pass `--console-url` with a reachable address for that same Console. After an interruption, rerun the same command to check progress and resume.
+## Remove a wizard deployment
 
-The wizard rechecks ownership and dependencies before removing dedicated resources. A new Console EFS file system is deleted with its data, access point, mount targets, and security group. The wizard empties and deletes the dedicated Kafka data bucket when it verifies that Console or the wizard created the bucket for this deployment. For EKS, the preview also includes eligible Console persistent volumes, Kubernetes resources, and node groups created for the deployment. A private hosted zone is removed when it belongs to this deployment and contains only default records. Reused resources, including EFS and S3, and the existing EKS cluster stay in your account. The original deployment directory retains the records needed to resume an interrupted uninstall.
+### Removal safeguards
 
-Full EKS uninstall also checks Kafka PVCs, PVs and EBS disks against the dedicated namespace's creation UID, the cluster identity, claim bindings and cloud tags. For verified volumes with a CSI `Delete` policy, it removes the PVCs and waits for the CSI driver to delete their PVs and EBS disks. It retains unverified, in-use or `Retain` volumes for storage review. Cleanup records preserve disk identities across interruptions, and the namespace remains until its storage is gone. Independent identity plans inherit matching DNS and bucket creation records so these resources remain visible in uninstall. If an older AWS CLI cannot check Route 53 Global Resolver associations, update it and rerun the preview before removing the dedicated zone. See the [AWS CLI operation reference](https://docs.aws.amazon.com/cli/latest/reference/route53globalresolver/list-hosted-zone-associations.html).
+Resolve pending verification cleanup first. For wizard-managed Terraform deployments, run `.venv/bin/python setup.py --cleanup-from ./my-deployment` from the wizard installation directory. Review the remaining items and confirm once. Append `--preview` only to view the scope without deleting. Check owners, the saved plans and backups. The review covers only this run. The wizard rechecks plan hashes, state and dependencies before applying each approved plan. Keep the original directory on failure. Retry only after resolving the reported issue. Never repeat an uncertain apply. Legacy operator hooks, independent Terraform handoffs and external infrastructure remain with their original lifecycle owners.
 
-For a saved EKS Console kubeconfig, the wizard checks the Kubernetes API before inspecting the Helm release. If the network blocks access, the error shows the target and read-only diagnostic commands. When the current public IPv4 address is outside the EKS allowlist, regular uninstall can offer temporary access for that address. This requires approval and permission to update the EKS endpoint. The wizard revokes its temporary rule after the attempt. If AWS cannot confirm the revocation, the wizard reports the pending access record and how to reconcile it. Use `--preview` to diagnose access without changing the allowlist.
+The wizard retains S3, shared resources and local keys. Removal of a dedicated private zone is deferred until consumers are gone. A cluster can leave private broker A records behind. Only exact records in the review are eligible. The wizard requires the original cluster and dedicated role records, matching CloudTrail writes by the same role ID, a single VPC, an unchanged zone owner and unused addresses. It rechecks the records before deletion. Terraform imports only those records with a no-change plan under the private DNS control directory. A second saved plan may only delete them. The zone itself stays in its original state. No force deletion is allowed.
 
-### Deployment options
-
-Share the preparation directory on its own. Keep the parent output folder, with Console installation files, API credentials and the cluster request, with the deployment operator. Prepare any resources whose actual IDs the wizard needs, such as a new private hosted zone, before final review. Review and apply the preparation plan before installing Console or submitting the cluster request.
-
-After you choose where Kafka and Console run, the first identity step shows how each component obtains its IAM role and what the role allows. If Kafka runs on EKS, the diagram also shows the Console role’s access to the selected Kafka EKS cluster. The final review lists the selected roles, service accounts and clusters. If the deployment uses IRSA and the EKS cluster lacks an IAM OIDC provider, install `eksctl` on the machine running preparation.
-
-In the private DNS step, use a hosted zone you manage or press `c` to create one for Kafka. Verify the domain, AWS account, Region and VPC. Choose to create it with your current AWS credentials or copy the command for an administrator. Confirming creation adds one private hosted zone and associates it with the selected VPC. The guide saves its ID under `private-zone-receipts/` and refreshes the selection list.
-
-At **Choose a deployment method**, select **Install a new Console**, **Use an existing Console**, or **Deploy to EKS without Console**. For either Console option, sign in to AutoMQ Cloud and copy the full Docker command for the target AWS environment from **Environment Details → Installation Script**. For direct EKS deployment, follow the Helm instructions in the generated deployment README. [AutoMQ Cloud](https://console.automq.cloud) · [Install AutoMQ on AWS](https://docs.automq.com/automq-cloud/getting-started/install-byoc-environment/aws/install-automq-on-aws)
-
-The wizard defaults to English even if the operating system uses another language. Select Simplified Chinese explicitly with `--lang zh-CN` before starting. The running wizard has no language switch. Resume an unfinished setup with the original language option; the printed resume command includes it. If you launch with a different language, the current implementation uses that language for new interface text but retains the original recorded check descriptions. Existing deployment files are not translated just by resuming. To use a different language throughout, start a new setup in a new output folder. Menu action keys and AWS CLI parameters are the same in every language.
-
-At **Kafka cluster sizing**, choose **Quick start with three nodes** to evaluate Kafka. It defaults to S3 WAL and uses the smallest suitable instance profile available for the selected deployment. Selecting a file system WAL asks for peak write rate to size that file system. For direct EKS in a single availability zone, EBS WAL creates a separate 20 GiB block disk per Kafka node using the selected EBS storage class; Kafka still stores long-term data in S3. A zone outage can cause loss of acknowledged writes not yet stored in S3. The wizard does not automatically remove EBS WAL volume claims at uninstall; follow the generated README to review them with your EKS administrator.
-
-For Karpenter, the EKS check compares the NodePool CPU limit, allocated CPU across *all* availability zones and the minimum additional matching nodes needed in the selected zones. A pool with enough total CPU for Kafka alone can still lack capacity for new nodes. If the saved evidence lacks current usage or is changing, the wizard reports the check as unverified. CPU headroom is only a lower-bound estimate, not a guarantee of unused capacity, memory, storage, scheduling or AWS instance availability. Direct EKS deployment also repeats the read-only CPU check before Helm installation when access permits.
-
-Choose **Plan capacity from workload** to estimate Kafka nodes and the instance type. Enter cluster-wide peak write and read rates in MiB/s and any additional replay traffic that overlaps the peak. The guide uses the selected WAL, instance profiles and available AWS or EKS capacity to recommend a starting configuration. Check the selected capacity and assumptions before generating the cluster request.
-
-Queries and checks print their current operation immediately, report elapsed time on completion, and emit a waiting message every 10 seconds when using plain-text output. Resource-list Refresh re-queries AWS; fixed/derived choices such as supported instance types have no Refresh action.
-
-In Huh lists, use the arrow keys to move, Enter to select, `/` to search, and Space to toggle a choice in a multi-select list. Use Esc to return. Paste the Console installation command into the hidden input and press Enter when the guide confirms receipt. For plain terminal input, submit on an empty line.
-
-Press `F2` at any prompt to read the choices confirmed so far. When the menu shows **F3 Option details**, press `F3` to expand the highlighted option. Use the up and down arrows to compare the options, and Page Up or Page Down to read longer explanations. Press Esc to return to your original selection. If your Mac uses the function keys for system controls, use `Fn+F2` or `Fn+F3`. Press `Ctrl+L` when the prompt offers official documentation for the current step. In the interactive menu, use the arrow keys to scroll and `Esc` to return with your input, highlighted option and checked items intact. Numbered prompts accept `:summary`, `:options` and `:docs` when offered.
-
-Show preparation command opens a dedicated view with the complete command and its file path. Run it in another terminal, then use `r` to refresh resources or go back with Esc (Huh) or `b` (numbered prompts).
-
-Each numbered Step covers one decision. Subnet and instance type, and Console access source, security group, SSH key and password have separate Steps. Back returns to the previous applicable Step and clears later decisions. Resource preparation, refresh and required policy confirmation stay within their resource Step.
-
-With private DNS and TLS, use a Route 53 private hosted zone such as `kafka.example.internal`. For a short-lived trial with server TLS (not mutual TLS), select **Generate a local test TLS certificate**. The wizard generates a 90-day certificate, matching private key and separate test CA, validates them, and uses them without prompting for file paths. The deployment folder includes `kafka-test-ca.pem`: configure only your test Kafka clients to trust this CA. It is not publicly trusted or intended for production; do not add it to system-wide trust stores. For production, provide existing certificates from your CA or generate a certificate signing request (CSR). The CSR preparation script saves the request and private key in a domain-specific directory beside the output folder. Run it as the same user as the guide. Send the CSR to your CA and enter the path to the issued PEM certificate chain. If the generated private key is still readable on this machine, press Enter to use its prefilled path; otherwise enter the path to the matching private key. The wizard checks that the key matches the certificate. Back preserves certificate material you prepared.
-
-The guide queries AWS to select resources. Public DNS selection calls Home after confirmation. All Kafka workload subnets need outbound internet access for Public DNS. This does not require public inbound Kafka access. The network preflight reports the selected subnets’ default routes; a route or S3 endpoint alone does not prove internet reachability. Verify access from each actual workload subnet using the generated network report. A new Console bundle includes persistent storage installation and CMP API credentials. When reusing Console, fill in the private `cmp-credentials.json` before signing.
-
-The service-access step checks that an available S3 gateway endpoint covers the selected subnet route tables. If an association is missing, run `prepare-s3-endpoint.sh` and refresh. Use **View network details** to see the expected outbound path, which APIs use private DNS, and which deployment operations depend on HTTPS access to other AWS endpoints. Verify API access from the networks where Console and Kafka will run. Kafka client access depends on its listeners, load balancer and inbound rules. [AWS service endpoints](https://docs.aws.amazon.com/vpc/latest/privatelink/privatelink-access-aws-services.html)
-
-Generate a signed request **offline** from the output directory:
-
-```bash
-bash generate-curl.sh http://cmp.internal:8080 signed-create
-```
-
-The URL is the address reachable from the eventual execution machine. This command only reads the local key file and generates files. Copy the `signed-create` directory to that machine, then execute:
-
-```bash
-bash create-cluster.sh
-```
-
-The transferred directory contains a JSON request snapshot, signed curl configuration, and the curl command. It does not contain the secret key or need Python. Keep the original `cmp-credentials.json` local; handle the signed bundle as sensitive. Changing request contents or the destination requires regenerating the bundle. Do not retry an unknown creation result before checking the Console task.
-
-Build the Huh executable before running the offline suite to include both terminal modes.
-
-```bash
-(cd huh-ui && go build -o automq-setup-huh .)
-python3 -m unittest discover -s tests -v
-```
-
-The tests exercise EC2/EKS selections, quick start and workload-based sizing, command generation, Helm rendering, and language parity. The terminal tests send paste sequences and keystrokes through a pseudo-terminal and check the submitted value, selection, and hidden output. Run them after changes to prompts or terminal dependencies. Helm is required for the full suite. The [EC2 regression cases](tests/EC2.md) record the available cloud verification paths.
-
-The [EKS regression case](tests/EKS.md) uses an existing EKS and managed node
-group to install a Helm Console and create a three-AZ EFS instance.
-
-### Check Console and subscription readiness before creating Kafka
-
-Initialize the new Console and wait for its environment to show `ACTIVE` in AutoMQ Cloud. Confirm that the environment has an available usage-based subscription or trial before submitting the Kafka creation request. Console writes environment metadata to the operations bucket, and AutoMQ Cloud reads it asynchronously. Console refreshes subscription information on a separate schedule.
-
-If the environment stays `INSTALLED`, check Console initialization, cross-account access to the operations bucket, and environment metadata synchronization. If Console returns `Instance.NoAvailableSubscription`, check the actual subscription or trial in AutoMQ Cloud and wait for Console to refresh it. The signed request package includes these checks in `BEFORE-CREATE.md` and saves the response for troubleshooting.
-
-### Prepare and use an existing EKS cluster
-
-1. Select EKS as the AutoMQ deployment platform. Choose an ACTIVE EKS cluster
-   in the selected VPC with API-based access enabled. Select a managed Node
-   Group or Karpenter capacity and the Kafka NLB subnets.
-2. Run the read-only EKS check in the guide. It uses AWS CLI and kubectl with
-   a kubeconfig in the output directory. You can also run the command from a
-   host that reaches the Kubernetes API, then import its JSON results. The
-   checklist uses component and node readiness. The guide generates preparation
-   commands for supported missing add-ons. Add-on identity preparation uses eksctl.
-3. Select the Kafka and Console roles. The guide checks whether each service
-   account is already bound to its selected role. For missing bindings, run the
-   command in the guide or send it to an administrator and verify the result.
-   Apply the Console Access Entry commands when prompted. Review and attach the
-   generated AWS policies before creating Kafka.
-4. To install a new Console on EKS, run `install-console-eks.sh` and
-   `access-console.sh` with AWS CLI, kubectl and Helm. Follow the generated
-   `CONSOLE-INSTALL.md` and use the printed local address for the signed curl.
-   Keep the bundle's `eks-<cluster>.kubeconfig` and `console-eks.uid` for cleanup.
-
-Generated kubectl and Helm commands target the selected EKS cluster using the
-kubeconfig in the bundle. Your default kubectl context can be used for other
-work while the guide runs.
-
-### Explicit live preparation test
-
-This standalone verification tool creates a private test VPC, subnets, Gateway Endpoint, empty S3 Bucket, security group, Route 53 Zone and IAM Roles/Profiles, then cleans them up in a finally block. Use a new private output directory and review the resource ledger after completion:
-
-```bash
-python3 tests/live_aws_precreate.py --run \
-  --region us-east-1 --output /path/to/new-test-run
-```
-
-Check `results.json`, `resources.json` and `commands.log`. Cleanup failures remain explicit in the ledger and must be resolved; an interrupted process may require manual cleanup using that ledger.
+For this exceptional cleanup the operator needs existing CloudTrail event lookup, EC2 network interface read access and Route 53 record deletion rights. Installation does not grant them. Missing evidence, incomplete history, ownership conflicts, in-use addresses or additional records block removal. Ask the DNS owner to check these dependencies. Preserve the directory including the private state, journals and plans. Check retained volumes, buckets and charges separately.

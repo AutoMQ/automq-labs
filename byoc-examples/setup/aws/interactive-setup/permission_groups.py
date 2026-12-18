@@ -18,7 +18,6 @@ ACTION_LABELS = {
     'route53:ChangeResourceRecordSets': 'ChangeKafkaDnsRecords',
     's3:PutBucketPolicy': 'WriteOpsBucketPolicy',
     's3:PutLifecycleConfiguration': 'WriteOpsBucketLifecycle',
-    'ssm:GetParameters': 'ReadParameterStoreParameters',
     'ec2:DeleteKeyPair': 'DeleteKafkaKeyPair',
 }
 

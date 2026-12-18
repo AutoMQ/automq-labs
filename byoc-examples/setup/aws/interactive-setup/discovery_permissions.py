@@ -49,7 +49,7 @@ EC2 = (
     DiscoveryRead('iam', 'iam', 'list-instance-profiles-for-role', 'iam:ListInstanceProfilesForRole', 'role'),
 )
 NEW_EC2_CONSOLE = (
-    DiscoveryRead('ec2', 'ec2', 'describe-key-pairs', 'ec2:DescribeKeyPairs', field='KeyPairs'),
+    DiscoveryRead('ec2', 'ec2', 'describe-key-pairs', 'ec2:DescribeKeyPairs'),
     DiscoveryRead('ec2', 'ssm', 'get-parameter', 'ssm:GetParameter', 'public-ami', 'Parameter',
                   ('--name', CONSOLE_AMI_PARAMETER)),
 )
@@ -151,7 +151,7 @@ def discovery_policy_groups(policy, platform, console_mode, *, features=()):
     """Show the same grants as the exported JSON, grouped by what users configure."""
     purposes = {
         'network': ('VPC and networking', 'Find VPCs, subnets, routes, endpoints and security groups. Check VPC DNS settings.'),
-        'ec2': ('EC2 instance types and images', 'Find supported instance types and images. For a new EC2 Console, also look up the Amazon Linux image parameter and existing SSH key pairs.'),
+        'ec2': ('EC2 instance types and images', 'Find supported instance types and images. For a new EC2 Console, look up the Amazon Linux image. List SSH key pairs only if you choose reuse.'),
         'eks': ('EKS clusters and compute', 'Find EKS clusters and node groups. Read their configuration and EC2 launch template versions to check Kafka node placement.'),
         'iam': ('IAM roles and instance profiles', 'Find IAM roles and read their trust settings, attached policies and EC2 instance profiles.'),
         'dns': ('Route 53 private DNS', 'Find private hosted zones for the deployment VPC and check their associations and tags.'),
@@ -195,8 +195,11 @@ def run_discovery_preflight(aws, account, platform, console_mode, *, features=()
         result['identity'] = identity
     except SetupError as error:
         result['identity_error'] = error.message
+        result['identity_recovery'] = error.recovery
+        result['identity_category'] = getattr(error, 'reason', 'other')
         return result
     if account is not None and identity['Account'] != account:
+        result['identity_category'] = 'account_mismatch'
         result['identity_error'] = tr('The AWS CLI is using account {0}, but this deployment targets account {1}.',
                                       identity['Account'], account)
         return result
@@ -217,7 +220,8 @@ def run_discovery_preflight(aws, account, platform, console_mode, *, features=()
                     raise AWSReadError(read.service, read.operation, 'UnexpectedResponse')
                 check['status'] = 'ready'
             except SetupError as error:
-                check.update(status='failed', reason=error.message, code=getattr(error, 'code', None))
+                check.update(status='failed', reason=error.message, code=getattr(error, 'code', None),
+                             category=getattr(error, 'reason', 'other'), recovery=error.recovery)
                 if read.group not in result['failed_groups']:
                     result['failed_groups'].append(read.group)
         result['checks'].append(check)

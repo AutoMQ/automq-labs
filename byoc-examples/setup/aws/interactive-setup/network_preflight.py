@@ -133,7 +133,11 @@ def write_network_preflight(directory, state, result, assessment):
         lines.append(tr('AWS account {0}', state['account']))
     if eks and state.get('eks', {}).get('name'):
         lines.append(tr('EKS cluster {0}', state['eks']['name']))
-    if blockers:
+    pending = assessment.get('plannedIngress')
+    if pending:
+        from native_endpoint_rule import consent
+        status = tr('TCP 443 is currently blocked. The Terraform configuration includes a pending rule. No network change has been applied.') + '\n\n' + consent(pending)
+    elif blockers:
         status = tr('Resolve {0} blocking checks, then refresh the wizard.', len(blockers))
     elif assessment['unverified']:
         status = tr('No blocking network issue was found. Review the remaining configuration checks in the report.')
@@ -154,7 +158,11 @@ def write_network_preflight(directory, state, result, assessment):
             lines.append(f"| {role} | `{subnet_id}` | {subnet.get('AvailabilityZone', '-')} | {table or '-'} | {target or '-'} |")
 
     if blockers:
-        lines.extend(['', '## ' + tr('Blocking checks'), ''])
+        title = tr('Observed before deployment') if pending else tr('Blocking checks')
+        lines.extend(['', '## ' + title, ''])
+        if pending:
+            blockers = [dict(issue, recovery=tr('After deployment, verify Route 53 API access from Console.'))
+                        for issue in blockers]
         _issues(lines, blockers)
     if assessment.get('s3Preparation'):
         lines.append(tr('For the missing S3 Gateway Endpoint associations, review the generated AWS command with the network administrator and rerun preflight after the change.'))

@@ -395,7 +395,9 @@ def software_plan(state):
     if plan['wal'] == 'fsx':
         plan['pvc'] = state['software_pvc']
     if plan['protocol'] != 'PLAINTEXT':
-        plan.update(tls=state['software_tls'], clientSecret=state['software_client'])
+        plan['tls'] = state['software_tls']
+        if 'software_client' in state:
+            plan['clientSecret'] = state['software_client']
     if plan['protocol'] == 'SASL_SSL':
         plan.update(sasl=state['software_sasl'], saslUser=state['software_sasl_user'])
     if state.get('software_client_security_source') == 'auto' and plan['protocol'] != 'PLAINTEXT':
@@ -670,6 +672,9 @@ def export_software(directory, state):
     notes += [tr('Run the wizard on a machine with AWS CLI, kubectl and Helm that can reach the target cluster.'), '', '```sh',
               resume_command(directory), '```', '', tr('Preview uninstall'), '', '```sh',
               cleanup_command(directory) + ' --preview', '```', '']
+    from native_terraform_handoff import review_handoff_link
+    if handoff_link := review_handoff_link(root):
+        notes += [handoff_link, '']
     write_private(root / 'README.md', '\n'.join(notes))
     write_private(Path(directory) / PLAN, plan)
 

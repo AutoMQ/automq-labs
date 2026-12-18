@@ -1,8 +1,9 @@
+import io
 from pathlib import Path
 import sys
 from threading import Event
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from progress import operation, ReportingAWS
 from setup import UI
@@ -40,7 +41,6 @@ class ProgressTests(unittest.TestCase):
 
 class RichDisplayTests(unittest.TestCase):
     def test_redirected_output_is_literal_and_has_no_controls(self):
-        import io
         from rich.console import Console
         from display import Display
         stream = io.StringIO()
@@ -61,8 +61,57 @@ class RichDisplayTests(unittest.TestCase):
         self.assertIn('Done: Checking config', output)
 
     @patch.dict("os.environ", {"TERM": "xterm-256color"})
+    def test_aws_reads_restore_the_same_terminal_row(self):
+        from display import Display
+        from i18n import use_language
+        from rich.console import Console
+
+        for width, language in [(36, 'zh-CN'), (54, 'zh-CN'), (80, 'en')]:
+            with self.subTest(width=width), use_language(language):
+                stream = io.StringIO()
+                display = Display(Console(file=stream, force_terminal=True, width=width))
+                aws = ReportingAWS(Mock(), display)
+                for _ in range(7):
+                    aws.read('ec2', 'describe-vpc-endpoints')
+                    output = stream.getvalue()
+                    self.assertIn('ec2', output)
+                    # A transient frame must undo every line feed, including
+                    # the final newline emitted by Rich when the Live ends.
+                    self.assertEqual(output.count('\n'), output.count('\x1b[1A'))
+                self.assertIsNone(display.progress)
+
+    @patch.dict("os.environ", {"TERM": "xterm-256color"})
+    def test_nested_and_plain_reads_stay_quiet_but_keep_errors(self):
+        from display import Display
+        from rich.console import Console
+
+        for tty in (False, True):
+            with self.subTest(tty=tty):
+                stream = io.StringIO()
+                display = Display(Console(file=stream, force_terminal=tty, width=54))
+                client = Mock()
+                aws = ReportingAWS(client, display)
+                with operation(display, 'Outer check'):
+                    for _ in range(6):
+                        aws.read('ec2', 'describe-route-tables')
+                self.assertNotIn('describe-route-tables', stream.getvalue())
+                self.assertIn('Done: Outer check', stream.getvalue())
+                if not tty:
+                    stream.seek(0)
+                    stream.truncate()
+                    aws.read('ec2', 'describe-vpc-endpoints')
+                    self.assertEqual(stream.getvalue(), '')
+                client.read.side_effect = ValueError('mock failure')
+                with self.assertRaisesRegex(ValueError, 'mock failure'):
+                    aws.read('ec2', 'describe-subnets', 'PRIVATE-ARG')
+                self.assertIn('describe-subnets', stream.getvalue())
+                self.assertIn('Stopped:' if tty else 'Read failed:', stream.getvalue())
+                self.assertNotIn('PRIVATE-ARG', stream.getvalue())
+                if not tty:
+                    self.assertNotIn('\x1b', stream.getvalue())
+
+    @patch.dict("os.environ", {"TERM": "xterm-256color"})
     def test_terminal_nested_progress_cleans_up_on_interrupt(self):
-        import io
         from rich.console import Console
         from display import Display
         stream = io.StringIO()

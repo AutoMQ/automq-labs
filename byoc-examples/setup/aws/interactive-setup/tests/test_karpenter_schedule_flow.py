@@ -47,12 +47,15 @@ class KarpenterScheduleFlowTests(unittest.TestCase):
     def test_preview_shows_the_configuration_without_requesting_a_file(self):
         lines = []
         self.wizard.ui.show = lines.append
-        self.wizard.ui.read.side_effect = ['view', '']
+        from step_info import summary_lines
+        self.wizard.ui.read.side_effect = AssertionError('No second decision about the selected pool')
         self.wizard.eks_schedule()
 
         self.wizard.file.assert_not_called()
-        self.assertTrue(any('View Kafka scheduling YAML' in line for line in lines))
-        preview = next(line for line in lines if line.startswith(('affinity:', 'tolerations:')))
+        self.assertTrue(any('summary to review the Kafka scheduling YAML' in line for line in lines))
+        self.assertTrue(self.wizard._fixed_step)
+        summary = summary_lines(self.wizard.state, include_schedule=True)
+        preview = '\n'.join(summary[summary.index('Kafka scheduling YAML') + 1:])
         self.assertEqual(yaml.safe_load(preview), json.loads(self.wizard.state['schedule']))
         self.assertTrue(any(str(self.wizard.directory / 'kafka-scheduling.yaml') in line for line in lines))
         self.assertFalse((self.wizard.directory / 'kafka-scheduling.yaml').exists())

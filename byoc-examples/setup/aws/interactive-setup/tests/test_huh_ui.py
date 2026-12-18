@@ -24,7 +24,8 @@ class HuhTerminalTests(TerminalSession):
                 str(SETUP / 'setup.py'), '--ui', 'huh', '--output', str(folder)], no_color=True)
             expect('Press Enter to start')
             send(b'\r')
-            expect('Discover and check AWS resources using this machine')
+            expect('Discover AWS resources')
+            expect('Enter resources manually')
             send(b'\r')
             expect('Use an existing Console')
             send(b'\x03')
@@ -35,6 +36,8 @@ class HuhTerminalTests(TerminalSession):
                 str(SETUP / 'setup.py'), '--ui', 'huh', '--deploy-from', str(folder)], no_color=True)
             expect('Use an existing Console')
             self.assertNotIn(b'How should the wizard get your AWS resources?', output)
+            self.assertNotIn(b'How will you enter AWS resources?', output)
+            self.assertNotIn(b'Welcome to the AutoMQ setup wizard', output)
             send(b'\x03')
             expect('--deploy-from')
             self.assertEqual(second.wait(timeout=5), 130)
@@ -52,7 +55,7 @@ class HuhTerminalTests(TerminalSession):
                 if mode == 'plain':
                     expect('> ')
                 else:
-                    expect('自动发现资源并核验配置')
+                    expect('自动发现（有只读权限时推荐）')
                 send(b'\r')
                 expect('第 2 步')
                 expect('你想如何部署 AutoMQ？')
@@ -70,18 +73,20 @@ class HuhTerminalTests(TerminalSession):
                 self.assertIn('无需安装 Console（直接部署到 EKS）', step)
                 self.assertNotIn('│', step)
                 if mode == 'huh':
-                    self.assertIn('\n  > 安装新的 Console（推荐：尚无 Console）\n', step)
+                    self.assertIn('\n  > 安装新的 Console（推荐首次搭建时使用）\n', step)
                     self.assertIn('无需安装 Console（直接部署到 EKS）\n\n快捷键', step)
                     self.assertRegex(step, r'\[Esc\] 返回\n[ \t]+\[F2\] 查看摘要')
                 else:
                     self.assertIn('你想如何部署 AutoMQ？\n\n  1. 安装新的 Console', step)
                     self.assertIn('\n\nb. 返回\n快捷键', step)
                 if not no_color:
+                    for label in ('自动发现', '手动填写'):
+                        self.assertIn(f'\x1b[1;36m{label}\x1b[0m', raw)
                     self.assertIn('\x1b[1;34m第 2 步 · 选择部署方式', raw)
-                    self.assertIn('\x1b[36m步骤说明\x1b[0m\r\n\x1b[2mAutoMQ Console 是', raw)
-                    self.assertIn('\x1b[1m你想如何部署 AutoMQ？', raw)
+                    self.assertIn('\x1b[1;36m步骤说明\x1b[0m\r\n\x1b[2mAutoMQ Console 是', raw)
+                    self.assertIn(('\x1b[36;1m' if mode == 'huh' else '\x1b[1;36m') + '你想如何部署 AutoMQ？', raw)
                     if mode == 'huh':
-                        self.assertIn('\x1b[34m  > 安装新的 Console', raw)
+                        self.assertIn('\x1b[34;1m  > 安装新的 Console', raw)
                         self.assertIn('[Enter] \x1b[2m选择', raw)
                     else:
                         self.assertIn('\x1b[0mF2 \x1b[2m查看摘要', raw)
@@ -103,7 +108,7 @@ class HuhTerminalTests(TerminalSession):
             ], columns=48, no_color=True)
             expect('按 Enter 开始')
             send(b'\r')
-            expect('自动发现资源并核验配置')
+            expect('自动发现（有只读权限时推荐）')
             send(b'\r')
 
             for action in (b'\r', b'\x1b', b'\x1b[C\r'):
@@ -207,6 +212,36 @@ with TemporaryDirectory() as directory, use_language(sys.argv[1]):
                 expect('SCHEMA=False')
                 self.assertEqual(process.wait(timeout=5), 0)
 
+    def test_narrow_menu_displays_alternatives_before_enter(self):
+        code = """
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import sys
+from flows import AWSWizard
+from huh_ui import HuhForms
+from i18n import use_language
+from setup import UI
+
+with TemporaryDirectory() as directory, use_language(sys.argv[1]):
+    wizard = AWSWizard(Path(directory) / 'out', UI(forms=HuhForms.for_terminal('huh')))
+    wizard.sizing()
+    print('SIZING=' + wizard.state['sizing_mode'], flush=True)
+    wizard.state.update(console_mode='new', console_deploy='IAAS', deploy_type='IAAS', configuration_mode='manual')
+    wizard.data_bucket()
+"""
+        for language in ('en', 'zh-CN'):
+            zh = language == 'zh-CN'
+            with self.subTest(language=language):
+                process, expect, send, output = self.terminal(['-c', code, language], columns=48, rows=24, no_color=True)
+                expect('快速开始' if zh else 'Quick start')
+                expect('按业务流量规划' if zh else 'Plan capacity')
+                send(b'\r')
+                expect('SIZING=quick')
+                expect('由 Console 代建桶' if zh else 'Console-managed')
+                expect('不支持' if zh else 'Unavailable')
+                expect('填写已有 Kafka 数据桶名称' if zh else 'Enter an existing Kafka data bucket name')
+                self.stop(process)
+
     def test_invalid_saved_planning_choice_requires_huh_selection(self):
         code = '''
 from pathlib import Path
@@ -240,6 +275,9 @@ with TemporaryDirectory() as directory, use_language(sys.argv[1]):
                 self.assertNotIn(b'CHOICE=', output)
                 self.assertNotIn(b'SAVED=', output)
 
+                self.assertNotIn(b'> Compact', output)
+                send(b'\r\x1b[B')
+                expect('> Compact')
                 send(b'\x1b[B')
                 expect('> Detailed')
                 send(b'\r')
@@ -551,6 +589,116 @@ with use_language('zh-CN'), TemporaryDirectory() as temp:
         expect('RETURN=context')
         self.assertEqual(process.wait(timeout=5), 0)
 
+    def test_bucket_focus_and_restore_use_only_real_choices(self):
+        code = """
+from pathlib import Path
+import sys
+from tempfile import TemporaryDirectory
+from flows import AWSWizard
+from huh_ui import HuhForms
+from i18n import use_language
+from setup import UI
+
+with TemporaryDirectory() as directory, use_language(sys.argv[1]):
+    w = AWSWizard(Path(directory) / 'out', UI(forms=HuhForms.for_terminal('huh')))
+    w.delivery = True
+    w.ui.native_delivery = True
+    w.state.update(console_mode='new', deploy_type='IAAS')
+    w.resource = lambda *args: None
+    for _ in range(3):
+        w.data_bucket()
+        print('SAVED=' + w.state['_choices']['kafka.bucket.source'], flush=True)
+"""
+        from i18n import tr, use_language
+        for language in ('zh-CN', 'en'):
+            for width in (54, 80):
+                with self.subTest(language=language, width=width), use_language(language):
+                    process, expect, send, output = self.terminal(['-c', code, language], columns=width, no_color=True)
+                    create = tr('Create a dedicated S3 bucket (recommended)')
+                    existing = tr('Use an existing S3 data bucket')
+                    expect('> ' + create)
+                    expect(existing)
+                    expect('[F3]')
+                    screen = re.sub(r'\x1b\[[0-?]*[ -/]*[@-~]', '', output.decode()).replace('\r', '')
+                    menu = screen.split(tr('Data Bucket') + '\n', 1)[1].split(tr('Keyboard shortcuts'), 1)[0]
+                    self.assertEqual([line.strip() for line in menu.rstrip().splitlines()], ['> ' + create, existing])
+                    send(b'\r')
+                    expect('SAVED=terraform')
+                    expect('> ' + create)
+                    send(b'\x1b[B')
+                    expect('> ' + existing)
+                    send(b'\x1bOR')
+                    expect('▾ ' + existing)
+                    send(b'\x1b')
+                    expect('> ' + existing)
+                    send(b'\r')
+                    expect('SAVED=existing')
+                    expect('> ' + existing)
+                    send(b'\r')
+                    expect('SAVED=existing')
+                    self.assertEqual(process.wait(timeout=5), 0)
+
+    def test_unfocused_filesystem_navigation_and_filtered_choice(self):
+        code = """
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from flows import AWSWizard
+from huh_ui import HuhForms
+from setup import UI
+with TemporaryDirectory() as directory:
+    w = AWSWizard(Path(directory) / 'out', UI(forms=HuhForms.for_terminal('huh')))
+    w.delivery = True
+    w.ui.native_delivery = True
+    w.confirm_deferred_permissions = lambda message: None
+    w.state.update(deploy_type='IAAS', az_count=3, peak=10, wal='FSWAL')
+    w.fs_type()
+    print('FS=' + w.state['filesystem']['fileSystemType'], flush=True)
+"""
+        for keys in (b'\r\x1b[A', b'/FSx'):
+            with self.subTest(keys=keys):
+                process, expect, send, output = self.terminal(['-c', code], columns=54, no_color=True)
+                expect('EFS · P50')
+                expect('FSx for NetApp')
+                expect('[F3]')
+                self.assertNotIn(b'> EFS', output)
+                send(keys)
+                expect('> FSx for NetApp')
+                send(b'\r')
+                expect('FS=ONTAP_V2')
+                self.assertEqual(process.wait(timeout=5), 0)
+
+    def test_direct_wal_enter_keeps_ebs_and_multizone_needs_movement(self):
+        code = """
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from flows import AWSWizard
+from huh_ui import HuhForms
+from setup import UI
+
+with TemporaryDirectory() as temp:
+    wizard = AWSWizard(Path(temp) / 'out', UI(forms=HuhForms.for_terminal('huh')))
+    wizard.state.update(console_mode='software', deploy_type='K8S', az_count=1, sizing_mode='quick')
+    wizard.software_wal()
+    print('SINGLE=' + wizard.state['software_fs'], flush=True)
+    wizard.state['az_count'] = 3
+    wizard.software_wal()
+    print('MULTI=' + wizard.state['software_fs'], flush=True)
+"""
+        process, expect, send, output = self.terminal(['-c', code], columns=48, rows=24, no_color=True)
+        expect('> EBS WAL (recommended)')
+        send(b'\r')
+        expect('SINGLE=ebs')
+        expect('Your saved selection is no longer available')
+        expect('S3 WAL')
+        expect('[F3]')
+        self.assertNotIn(b'> S3 WAL', output)
+        send(b'\r\x1b[B')
+        expect('> S3 WAL')
+        send(b'\r')
+        expect('MULTI=s3')
+        self.assertNotIn(b'S3 WAL (recommended', output)
+        self.assertEqual(process.wait(timeout=5), 0)
+
     def test_script_entrypoint_returns_from_automatic_wal_confirmation(self):
         code = '''
 import runpy
@@ -578,13 +726,17 @@ with patch('flows.AWSWizard', FixtureWizard):
             ], columns=100, no_color=True)
             expect('按 Enter 开始')
             send(b'\r')
-            expect('> EBS WAL')
-            send(b'\x1b[B\x1b[B\r')
-            expect('已选：文件系统 WAL（EFS）')
+            expect('S3 WAL')
+            expect('> EFS WAL（推荐）')
+            expect('[F3]')
+            self.assertNotIn(b'EBS WAL', output)
+            self.assertNotIn(b'> S3 WAL', output)
+            send(b'\r')
+            expect('已选：EFS WAL（推荐） · P50 20–50 ms')
             expect('确认并继续')
             send(b'\x1b')
             expect('已返回上一步')
-            expect('> 文件系统 WAL（EFS）')
+            expect('> EFS WAL（推荐）')
             send(b'\x1b[A\r')
             expect('WAL=S3WAL')
             self.assertNotIn(b'Traceback', output)
@@ -611,7 +763,8 @@ sys.exit(setup.main(sys.argv[1:]))
             self.assertFalse(path.exists())
             send(b'\r')
             expect('How should the wizard get your AWS resources?')
-            expect('Discover and check AWS resources using this machine')
+            expect('Discover AWS resources')
+            expect('Enter resources manually')
             send(b'\r')
             expect('the web interface in your AWS account')
             expect('Use an existing Console')
@@ -919,14 +1072,15 @@ with TemporaryDirectory() as temp, use_language('zh-CN'):
         send(b'm')
         expect('MANUAL')
         expect('可用区 us-east-1c 缺少符合要求的子网。')
-        expect('没有找到资源。')
+        expect('下一步操作')
         expect('手动填写资源信息')
         send(b'\x1b[A\x1b[A\r')
         expect('EMPTY_MANUAL')
         subnet_screen = output.decode(errors='replace').split('CREATE=True', 1)[1]
         self.assertNotIn('[c]', subnet_screen)
         self.assertNotIn('[ ] 手动填写资源信息', subnet_screen)
-        empty_screen = subnet_screen.split('没有找到资源。', 1)[1]
+        self.assertNotIn('没有找到资源。', subnet_screen)
+        empty_screen = subnet_screen.split('下一步操作', 1)[1]
         self.assertNotIn('[m] 手动填写资源信息', empty_screen)
         self.assertEqual(process.wait(timeout=5), 0)
 

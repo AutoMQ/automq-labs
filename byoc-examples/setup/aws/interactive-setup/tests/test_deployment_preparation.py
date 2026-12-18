@@ -243,6 +243,9 @@ class PreparationBundle(unittest.TestCase):
 
         wizard = AWSWizard(self.bundle.parent / 'ec2', UI(read=lambda _: '', show=lambda _: None))
         wizard.state.update(fixture(), deploy_type='IAAS', console_deploy='IAAS', console_mode='new')
+        # This journey starts without roles. Existing ARNs intentionally restore reuse.
+        for role in ('cluster_role', 'console_role'):
+            wizard.state.pop(role)
         wizard.aws = Mock()
         wizard.cluster_identity()
         wizard.console_identity()

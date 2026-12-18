@@ -76,7 +76,7 @@ def console_tunnel(directory, *, command=None, port='0', env=None):
 
 @contextmanager
 def forward_console_process(directory, command, env, *,
-                            ready=rb'^Forwarding from 127[.]0[.]0[.]1:(\d+) ->', failure=None):
+                            ready=rb'^Forwarding from 127[.]0[.]0[.]1:(\d+) ->', failure=None, guarded=False):
     # Wait for kubectl itself to report a bound port. A different process may own 8080.
     with tempfile.TemporaryFile() as log:
         process = subprocess.Popen(command, cwd=directory, stdout=log,
@@ -86,12 +86,15 @@ def forward_console_process(directory, command, env, *,
             while time.monotonic() < deadline and process.poll() is None:
                 match = re.search(ready, os.pread(log.fileno(), 65536, 0), re.M)
                 if match:
-                    yield 'http://127.0.0.1:' + match[1].decode('ascii')
+                    origin = 'http://127.0.0.1:' + match[1].decode('ascii')
+                    yield (origin, process) if guarded else origin
                     return
                 time.sleep(0.15)
             timed_out = process.poll() is None
             if failure:
-                raise PreparationError(failure, timed_out=timed_out)
+                from native_console_ssh import classify
+                reason = classify(os.pread(log.fileno(), 65536, 0), timed_out=timed_out)
+                raise PreparationError(failure, category=reason, timed_out=timed_out)
             output = os.pread(log.fileno(), 65536, 0).decode(errors='replace')
             category = kube_check_category(PreparationError(output, timed_out=timed_out))
             raise PreparationError(tr('Port forwarding did not start. Check access to the EKS API and permission to port-forward.'),
@@ -1196,7 +1199,7 @@ def observe_created(ui, directory, review, signed, response, url=None, *, automa
 
 def await_returned_receipt(ui, directory, review, signed):
     receipt = signed / 'create-response.json'
-    ui.explain(tr('Waiting for {0}. Place the response from your colleague here. You can interrupt and resume later.', receipt))
+    ui.explain(tr('Waiting for {0}. Ask the person who submitted the request to return the original response file and save it here. You can stop waiting and resume from the same folder.', receipt))
     deadline = time.monotonic() + WAIT_SECONDS
     while time.monotonic() < deadline:
         try:
@@ -1365,7 +1368,7 @@ def wait_for_console_metadata(ui, url, credentials, requirements, *, new_console
         return Observation(State.PENDING if retry else State.FAILED,
                            SetupError(reason, recovery=(recovery,)))
 
-    ui.explain(tr('Checking Console metadata for up to {0} seconds. Press Ctrl+C to stop waiting.', CONSOLE_READY_SECONDS))
+    ui.explain(tr('Checking whether Console can return its deployment details. Waiting up to {0} seconds. Press Ctrl+C to stop waiting.', CONSOLE_READY_SECONDS))
     with operation(ui.show, tr('Waiting for AutoMQ Console to be ready'), stage='deploy.console_readiness'):
         result = wait(probe, Policy(CONSOLE_READY_SECONDS, 5, 10),
                       on_progress=lambda progress: record_wait_progress('console_metadata', progress))
@@ -1622,7 +1625,7 @@ def deployment_lock(directory):
     from deployment_operation import DeploymentBusy, operation_lock
 
     try:
-        with operation_lock(records_directory(directory)):
+        with operation_lock(records_directory(directory), legacy_mutation=True):
             yield
     except DeploymentBusy as error:
         raise SetupError(tr('This deployment is already running in another terminal.')) from error
@@ -1716,7 +1719,12 @@ def deployment_execution(ui, directory, review, request, receipt, start_local):
     return mode
 
 
-def finish_deployment(ui, directory, *, start_local=False):
+def finish_deployment(ui, directory, *, start_local=False, inspect_only=False):
+    if inspect_only:
+        ui.show(tr('Deployment files saved to {0}', bundle_root(directory)))
+        ui.explain(tr('This is an earlier deployment. Its files are available for review only. Keep the original installer for changes and removal. No operation was submitted.'))
+        pause()
+        return
     from identity_recovery import selected_revision
     directory = records_directory(directory)
     try:

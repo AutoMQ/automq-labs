@@ -101,9 +101,9 @@ class LanguageTests(unittest.TestCase):
 
         title = 'How do you want to continue?'
         retry = [('retry', 'Retry')]
-        preflight = option_details(title, [*retry, ('policy', 'Review read-only policy')])
+        preflight = option_details('How do you want to resolve the AWS check?', retry)
         browser = option_details(title, [*retry, ('url', 'Use another URL')])
-        self.assertTrue(any('read-only preflight' in line for line in preflight))
+        self.assertTrue(any('repeats the identity check' in line for line in preflight))
         self.assertTrue(any('checks the login page' in line for line in browser))
 
     def test_option_details_follow_the_combined_repair_menu_and_confirmation(self):
@@ -173,9 +173,10 @@ class LanguageTests(unittest.TestCase):
                     self.assertIn(section, result.stdout)
                     self.assertNotIn('Step 1' if language == 'zh-CN' else '第 1 步', result.stdout)
                     self.assertNotIn('Step 2' if language == 'en' else '第 2 步', result.stdout)
-                    self.assertIn('You cannot switch languages while the wizard is running.'
-                                  if language == 'en' else '向导运行期间不可切换语言',
-                                  ' '.join(result.stdout.split()))
+                    self.assertNotIn('--lang', result.stdout.split(section, 1)[0])
+                    self.assertIn('--lang ' + language, result.stdout)
+                    self.assertNotIn('You cannot switch languages', result.stdout)
+                    self.assertNotIn('向导运行期间不可切换语言', result.stdout)
                     self.assertNotIn('1. English', result.stdout)
                     self.assertNotIn('1. 简体中文', result.stdout)
 
@@ -201,8 +202,9 @@ class LanguageTests(unittest.TestCase):
                     else:
                         self.assertNotRegex(result.stdout, r'[\u3400-\u4dbf\u4e00-\u9fff]')
                     for command in ('--output', '--deploy-from', '--open-console-from',
-                                    '--cleanup-from ./automq-deployment --preview', '--help'):
+                                    '--cleanup-from ./automq-deployment', '--help'):
                         self.assertIn(command, result.stdout)
+                    self.assertNotIn('--cleanup-from ./automq-deployment --preview', result.stdout)
                     self.assertEqual(list(Path(cwd).iterdir()), [])
 
     def test_menu_and_aws_error_preserve_ids_and_error_codes(self):

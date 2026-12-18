@@ -1,5 +1,5 @@
 ---
-last_updated: 2026-11-27
+last_updated: 2026-12-18
 ---
 
 # Existing EKS and managed node group
@@ -20,22 +20,22 @@ Use a Home environment in the same region with an active UsageBased subscription
    hosted zone and data-plane namespace.
 3. Select EKS for the new Console and reuse the same cluster. Select the
    system-node subnet. Run both generated evidence collection commands.
-4. Select IRSA for both workloads. Use the generated preparation, IAM binding,
-   EKS Access Entry and authorization scripts. Save the generated bundle.
-5. Execute `install-console-eks.sh` and verify the StatefulSet, Pod readiness
-   and Bound gp3 PVC. Run `bash access-console.sh 18081` if port 8080 is in use.
-6. Verify Console system initialization, the environment's fresh Ops Bucket
-   metadata, and the UsageBased subscription. Run `generate-curl.sh` with the
-   reachable Console URL and execute the generated `create-cluster.sh` once.
-7. Verify the CMP creation receipt and wait for Running. Confirm scheduling
-   on the selected node group, three distinct AZs, EFS mount targets and
-   healthy private Kafka endpoints. Record the cluster ID and any blocked stage.
-8. Preview and run the generated cleanup using the same receipt. Preserve
-   the preexisting EKS, node group, network and storage drivers. Clear only the
-   namespaces, IAM roles, test zone and retained volumes owned by the run before
-   installing another Console.
+4. Use an AWS Home image from 8.4.17 through 8.4.19 on the same EKS cluster.
+   Check the IRSA or Pod Identity bindings for the two workload accounts.
+   Review the dedicated roles and bindings in the Terraform accounts chart.
+   Expect no EKS administrator grant. Check that the broker namespace exists
+   before the Console binding and that file system WAL includes CSI reads.
+5. Follow the generated Terraform guide. Check the Console StatefulSet,
+   mounted service account token, readiness and Bound gp3 PVC.
+6. Check the subscription and Console initialization. Review the saved Kafka
+   plan using the approved Console connection before applying.
+7. Wait for Running. Confirm placement on the selected node group, three AZs,
+   EFS mount targets and healthy private Kafka endpoints.
+8. Review reverse removal. Remove Kafka and Console before accounts, then
+   workload IAM. Preserve the EKS cluster, namespaces, shared components,
+   external grants and retained data.
 
-Offline coverage is `test_complete.py`, including the three-AZ EFS story,
+Offline coverage includes `test_eks_console_rbac.py` and `test_complete.py`, including the three-AZ EFS story,
 Helm rendering, readiness and alternate Console port generation. The
 2026-11-23 cloud run reached Running with Console 8.4.13 and AutoMQ 5.5.9.
 It verified three EFS mounts and a Kafka write/read round trip.
