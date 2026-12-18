@@ -51,16 +51,17 @@ class CleanupError(Exception):
 @contextmanager
 def deployment_operation_lock(directory):
     try:
-        with operation_lock(records_directory(directory)):
+        with operation_lock(records_directory(directory), legacy_mutation=True):
             yield
     except DeploymentBusy as error:
         raise CleanupError(str(error)) from error
 
 
 class CMPRequestError(CleanupError):
-    def __init__(self, message, retryable=False):
+    def __init__(self, message, retryable=False, *, status=None):
         super().__init__(message)
         self.retryable = retryable
+        self.status = status
 
 
 def document(path):
@@ -96,14 +97,24 @@ class CMP:
             handlers.append(urllib.request.ProxyHandler({}))
         self.client = urllib.request.build_opener(*handlers)
 
-    def request(self, method, path, *, missing_ok=False, timeout=30):
+    def request(self, method, path, *, missing_ok=False, timeout=30, payload=None):
         uri, _, query = path.partition('?')
-        stamp, auth = signature(b'', *self.credentials, datetime.now(timezone.utc), method, uri,
+        raw = None
+        if payload is not None:
+            require(method == 'POST' and not query and re.fullmatch(
+                r'/api/v1/instances/kf-[a-z0-9]+/(users|acls|acls/batch:delete)', path),
+                'Unexpected verification endpoint.')
+            raw = json.dumps(payload, separators=(',', ':')).encode()
+        stamp, auth = signature(raw or b'', *self.credentials, datetime.now(timezone.utc), method, uri,
                                 canonical_query=query)
-        request = urllib.request.Request(self.origin + path, method=method,
+        request = urllib.request.Request(self.origin + path, method=method, data=raw,
                                          headers={'Authorization': auth, 'X-automq-date': stamp})
         try:
+            if raw is not None:
+                request.add_header('Content-Type', 'application/json')
             with self.client.open(request, timeout=timeout) as response:
+                if raw is not None and response.status not in (200, 201, 204):
+                    raise ValueError()
                 body = response.read()
                 document = json.loads(body) if body else {}
                 if not isinstance(document, dict):
@@ -116,7 +127,11 @@ class CMP:
                 code = next((code for code in codes if isinstance(code, str)), None)
             except (ValueError, TypeError, AttributeError):
                 code = None
-            if missing_ok and error.code == 404 and code == 'Instance.InstanceNotFound':
+            if (missing_ok == 'verification-topic' and method == 'GET' and error.code == 404
+                    and code == 'Topic.TopicNotFound' and re.fullmatch(
+                        r'/api/v1/instances/kf-[a-z0-9]+/topics/[a-zA-Z0-9_-]{22}', path)):
+                return None
+            if missing_ok is True and error.code == 404 and code == 'Instance.InstanceNotFound':
                 return None
             detail = f' ({code})' if code and re.fullmatch(r'[A-Za-z0-9._-]+', code) else ''
             if error.code in (401, 403):
@@ -130,7 +145,7 @@ class CMP:
                 recovery = ('Cleanup could not read the target state from Console. Verify that the Console URL '
                             'belongs to this deployment and that the service account can read it.')
             raise CMPRequestError(f'{recovery}\nTechnical details: CMP {method} {path} returned HTTP {error.code}{detail}.',
-                                  error.code in (408, 429) or error.code >= 500) from None
+                                  error.code in (408, 429) or error.code >= 500, status=error.code) from None
         except ValueError:
             if method == 'DELETE':
                 recovery = ('Console did not return a usable deletion result. It may already have accepted the request. '

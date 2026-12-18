@@ -250,6 +250,9 @@ def write_deployment_files(directory, *, resume, open_console=None, cleanup=None
                   tr('Read the Terraform setup and handoff instructions at {0}.', f'`{guide}`'),
                   '', '```sh', *terraform_commands(directory), '```', '',
                   tr('Run one deployment method for this configuration.'), '']
+    from native_terraform_handoff import review_handoff_link
+    if handoff_link := review_handoff_link(directory):
+        lines += [handoff_link, '']
     lines += ['## ' + tr('Files and when to use them'), '']
     for name, purpose in files:
         path = directory / name
@@ -305,6 +308,9 @@ def write_bundle_readme(directory, resume, open_console, cleanup, signed, rbac_l
     if (root / KAFKA_SCHEDULING_YAML).is_file():
         lines += [f'[{tr("Kafka scheduling YAML")}]({KAFKA_SCHEDULING_YAML}) · '
                   + tr('Review the placement rules included in the Kafka creation request.'), '']
+    from native_terraform_handoff import review_handoff_link
+    if handoff_link := review_handoff_link(root):
+        lines += [handoff_link, '']
     lines += [
               '## ' + tr('Deploy'), '',
               '- [AWS CLI](aws-cli/README.md) · ' + tr('Run the full deployment or execute the individual steps.'),

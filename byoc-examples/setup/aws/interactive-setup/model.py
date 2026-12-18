@@ -17,7 +17,13 @@ FSX_TIERS = ((384, 150), (768, 300), (1536, 600))
 FSX_MAX_FILE_SYSTEMS = 16
 MAX_NODE_COUNT = 100
 TARGET_UTILIZATION = 0.8
-CONSOLE_DATA_PLANE_VERSIONS = {'8.4.13-aws': '5.5.9'}
+# CMP release aws_5.5.yaml, independent of the chart's appVersion.
+CONSOLE_DATA_PLANE_VERSIONS = {
+    '8.4.7-aws': '5.5.6', '8.4.8-aws': '5.5.7',
+    '8.4.9-aws': '5.5.8', '8.4.10-aws': '5.5.8', '8.4.11-aws': '5.5.8', '8.4.12-aws': '5.5.8',
+    '8.4.13-aws': '5.5.9', '8.4.14-aws': '5.5.11', '8.4.15-aws': '5.5.15', '8.4.16-aws': '5.5.16',
+    '8.4.17-aws': '5.5.16', '8.4.18-aws': '5.5.16', '8.4.19-aws': '5.5.17',
+}
 LEGACY_DATA_PLANE_VERSION = '5.5.6'
 DIRECT_HELM_DEFAULT_VERSION = '5.5.16'
 DIRECT_HELM_MINIMUM_VERSION = (5, 5, 15)
@@ -136,6 +142,8 @@ def request(state):
             'instanceRole': state['cluster_role']['RoleName']}
     if state.get('dns_mode') == 'public':
         spec['dnsZoneType'] = 'PUBLIC'
+    elif state['zone'].get('terraform_owner'):
+        spec['dnsZoneName'] = state['zone']['Name'].rstrip('.')
     else:
         spec['dnsZone'] = state['zone']['Id'].split('/')[-1]
     if state.get('cluster_security_groups'):
@@ -165,7 +173,7 @@ def request(state):
         if ca and ('mtls' in auth or state.get('dns_mode') != 'public'):
             security['certificateAuthority'] = ca
     features = {'walMode': state.get('wal', 'EBSWAL'), 'schemaRegistryEnabled': state.get('schema', False), 'security': security}
-    if spec['deployType'] == 'IAAS' and state.get('client_cidrs') and not spec.get('securityGroups'):
+    if spec['deployType'] == 'IAAS' and state.get('client_cidrs') and not spec.get('securityGroups') and 'cluster-sg' not in state.get('terraform_groups', {}):
         features['inboundRules'] = [
             {'listenerName': SYSTEM_LISTENER_NAMES[listener['protocol']], 'cidrs': state['client_cidrs']}
             for listener in chosen_listeners

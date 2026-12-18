@@ -10,6 +10,7 @@ import uuid
 
 from core import AWSReadError, SetupError, aws_command
 from i18n import tr
+from candidate_filter import inventory
 from option_details import recommendation_label
 from manual_resource_values import bucket_name, ec2_id
 from manual_verification import VerificationCommand
@@ -54,12 +55,13 @@ class SoftwareFlow:
         return self.manual_input(title, default, parse)
 
     def software_target(self):
+        self.ui.explain(tr('Use the AWS Region of the existing EKS cluster where you want to run Kafka.'))
         prior = self.state.get('home', {})
         default_region = os.environ.get('AWS_REGION') or os.environ.get('AWS_DEFAULT_REGION') or 'us-east-1'
         region = self.software_input(tr('AWS Region for Kafka'), r'[a-z]{2}(?:-[a-z]+)+-[0-9]+',
                                      'us-east-1', prior.get('region', default_region))
-        self.ui.explain(tr('Check the data plane release notes for the latest version. Enter one version for both '
-                           'the Helm Chart and the image, or press Enter to keep the displayed version.'))
+        self.ui.explain(tr('Check the data plane release notes for the latest version. Use the same version for'
+                           ' the Helm chart and Kafka image. Press Enter to keep the version shown.'))
         self.ui.show(DATA_PLANE_RELEASES[1])
         version = self.software_input(tr('Helm Chart and image version'), r'[0-9]+\.[0-9]+\.[0-9]+',
                                       DIRECT_HELM_DEFAULT_VERSION, prior.get('softwareVersion', DIRECT_HELM_DEFAULT_VERSION))
@@ -72,17 +74,23 @@ class SoftwareFlow:
         self.configure_aws()
 
     def software_wal(self):
+        if vars(self).get('delivery'):
+            self.resource_strategy()
+        self.ui.explain(tr('The write-ahead log (WAL) holds messages before long-term storage in S3.'))
         choices = [('s3', 'S3 WAL')]
         if self.state['az_count'] == 3:
-            choices += [('efs', 'EFS WAL'), ('fsx', 'FSx for NetApp ONTAP WAL')]
+            self.ui.explain(tr('You can create or reuse EFS. FSxN requires an existing volume claim backed by NetApp ONTAP.'))
+            peak = self.state.get('peak') if vars(self).get('delivery') else None
+            if peak is None or peak <= filesystem_peak_limit('EFS_PROVISIONED'):
+                choices.append(('efs', 'EFS WAL'))
+            if peak is None or (peak <= filesystem_peak_limit('ONTAP_V2') and
+                                filesystem(peak, 'ONTAP_V2')['fileSystemCount'] == 1):
+                choices.append(('fsx', 'FSxN WAL'))
         else:
             choices.append(('ebs', 'EBS WAL'))
             self.ui.explain(tr('Choose three availability zones to configure file system WAL.'))
-        if self.state.get('sizing_mode') == 'quick':
-            choices = [(key, recommendation_label(label, tr('you want a quick start without dedicated WAL disks or a shared file system'))
-                        if key == 's3' else label) for key, label in choices]
-        mode = self.option(tr('Kafka WAL storage'), choices, self.state.get('software_fs'),
-                           option_id='kafka.direct_eks.wal', legacy_titles=('Kafka WAL storage',))
+        mode = self.choose_wal('Kafka WAL storage', choices, self.state.get('software_fs'),
+                               'kafka.direct_eks.wal')
         self.state.update(wal={'s3': 'S3WAL', 'ebs': 'EBSWAL', 'efs': 'FSWAL', 'fsx': 'FSWAL'}[mode],
                           software_fs=mode)
         if mode == 'ebs':
@@ -100,10 +108,11 @@ class SoftwareFlow:
         self.state['filesystem'] = filesystem_plan
         if mode == 'efs':
             previous = self.state.get('software_efs', {})
-            source = self.option(tr('EFS source for the Kafka WAL'), [
-                ('create', tr('Create dedicated Kafka EFS and a mount target security group (recommended)')),
-                ('existing', tr('Use an existing EFS file system and Access Point')),
-            ], previous.get('source'))
+            options = [('existing', tr('Use an existing EFS file system and Access Point'))]
+            options.insert(0, ('create', tr('Create dedicated Kafka EFS and a mount target security group')))
+            source = ({'create': 'create', 'reuse': 'existing'}.get(self.state.get('resource_strategy'))
+                      or self.option(tr('EFS source for the Kafka WAL'), options, previous.get('source'),
+                                 require_selection=True, single=True))
             settings = {
                 'source': source, 'purpose': 'kafka-wal-efs', 'name': self.state['software_instance'],
                 'region': self.state['home']['region'], 'vpc': self.state['vpc']['VpcId'],
@@ -112,11 +121,14 @@ class SoftwareFlow:
             }
             if source == 'existing':
                 settings.update(self.select_software_efs(settings, previous))
+                if vars(self).get('delivery'):
+                    self.ui.explain(tr('Verify TCP 2049 from the worker security group in all selected zones.'))
             else:
                 from deployment_layout import bundle_root
                 from software_deployment import EFS_PREPARATION
 
-                self.ui.show_planned_file(bundle_root(self.directory) / 'helm' / EFS_PREPARATION)
+                if not vars(self).get('delivery'):
+                    self.ui.show_planned_file(bundle_root(self.directory) / 'helm' / EFS_PREPARATION)
                 self.ui.explain(tr('At deployment, the wizard creates a dedicated EFS mount target security '
                                    'group that allows TCP 2049 from the selected Kafka node security group.'))
                 mode = 'manual'
@@ -134,13 +146,17 @@ class SoftwareFlow:
                                        'Kafka managed node group or Karpenter NodePool.'))
             self.state['software_efs'] = settings
 
-    def select_software_efs(self, settings, previous):
+    def select_software_efs(self, settings, previous, *, console=False):
         from templates import console_efs as efs
 
         region = settings['region']
         filesystem_title = tr('Kafka EFS file system ID')
         point_title = tr('Kafka EFS Access Point ID')
         title = tr('Existing EFS for Kafka')
+        if console:
+            title = tr('Console data storage')
+            filesystem_title = tr('Console EFS file system ID')
+            point_title = tr('Console EFS Access Point ID')
         lookup = aws_command(region, 'efs', 'describe-file-systems', '--query', 'FileSystems[].[FileSystemId,Name]',
                              '--output', 'table')
 
@@ -159,7 +175,7 @@ class SoftwareFlow:
                 values = {key: self.manual_input(label, initial, check) for key, label, initial, check in fields}
                 return verified(values)
             return self.manual_fields(title, fields, (), commands, lookup=lookup,
-                                      source=(tr('In Amazon EFS, copy the file system ID and the ID of its dedicated Kafka access point.'),))
+                                      source=(tr('In Amazon EFS, copy the file system ID and the ID of its dedicated access point.'),))
 
         def commands(values):
             fs, point = values['fileSystemId'], values['accessPointId']
@@ -167,6 +183,7 @@ class SoftwareFlow:
             return [
                 VerificationCommand(
                     aws_command(region, 'efs', 'describe-file-systems', '--file-system-id', fs),
+                    tr('Confirm an available, encrypted Regional file system owned by account {0}.', settings['account']) if console else
                     tr('Verify that {0} is encrypted, Regional, available, owned by AWS account {1}, and has at least {2} MiB/s of provisioned throughput.',
                        fs, settings['account'], settings['throughput']),
                 ),
@@ -177,7 +194,7 @@ class SoftwareFlow:
                 ),
                 VerificationCommand(
                     aws_command(region, 'efs', 'describe-mount-targets', '--file-system-id', fs),
-                    tr('Verify an available mount target in each Kafka availability zone ({0}). Each target must belong to VPC {1}.',
+                    tr('Check that each selected zone ({0}) has an available mount target in VPC {1}. Verify TCP 2049 from the selected clients to every target.',
                        zones, settings['vpc']),
                 ),
             ]
@@ -185,6 +202,9 @@ class SoftwareFlow:
         def verified(values):
             try:
                 efs.check_existing({**settings, **values}, self.aws.read)
+                if console:
+                    from native_storage import check_access
+                    check_access(settings, self.aws.read, values['fileSystemId'])
             except efs.EFSError as error:
                 raise SetupError(tr(error.message, *error.values), recovery=tuple(item.command for item in commands(values))) from error
             self.state.get('manual_confirmations', {}).pop(title, None)
@@ -198,24 +218,45 @@ class SoftwareFlow:
             if method == 'manual':
                 return typed(previous, verify=True)
             rows = read_aws_list(self.aws, 'efs', 'describe-file-systems', 'FileSystems', required={'FileSystemId': str})
-            compatible = []
-            for fs in rows:
-                if not (fs.get('LifeCycleState') == 'available' and efs.encrypted_regional_file_system(fs, settings['account'])
-                        and efs.meets_provisioned_throughput(fs, settings['throughput'])):
-                    continue
-                name = fs['FileSystemId']
+            access_points = {}
+
+            def point_reason(point):
+                if point.get('LifeCycleState') != 'available' or not efs.access_point_is_usable(point):
+                    return tr('Requires an available non-root access point with UID/GID 1000')
+
+            def reason(fs):
+                if fs.get('LifeCycleState') != 'available':
+                    return tr('EFS is not available')
+                if not efs.encrypted_regional_file_system(fs, settings['account']):
+                    return tr('Requires an encrypted Regional file system in this account')
+                if not console and not efs.meets_provisioned_throughput(fs, settings['throughput']):
+                    return tr('Insufficient provisioned throughput')
                 try:
-                    efs.check_targets(settings, efs.targets(self.aws.read, name))
-                except efs.EFSError:
-                    continue
-                compatible.append((name, f'{fs.get("Name") or name} · {name}'))
+                    identifier = fs['FileSystemId']
+                    if console:
+                        from native_storage import check_access
+                        check_access(settings, self.aws.read, identifier)
+                    else:
+                        efs.check_targets(settings, efs.targets(self.aws.read, identifier))
+                    points = read_aws_list(self.aws, 'efs', 'describe-access-points', 'AccessPoints',
+                                           '--file-system-id', identifier, required={'AccessPointId': str})
+                    access_points[identifier] = points
+                    if not any(not point_reason(point) for point in points):
+                        return tr('Requires an available non-root access point with UID/GID 1000')
+                except efs.EFSError as error:
+                    if console:
+                        return tr(error.message, *error.values)
+                    return tr('Cannot verify mount targets in the selected VPC and zones')
+            compatible = [(fs['FileSystemId'], f'{fs.get("Name") or fs["FileSystemId"]} · {fs["FileSystemId"]}')
+                          for fs in inventory(self.ui, rows, reason)]
             if not compatible:
+                if vars(self).get('delivery'):
+                    raise SetupError(tr('Check the existing EFS and access point with your administrator. Go back to enter their IDs or change storage.'))
                 raise SetupError(tr('No EFS file system matches the Kafka throughput, VPC and availability zones. Return to create a dedicated file system, or enter an existing file system with your administrator.'))
             fs = self.option(filesystem_title, compatible, previous.get('fileSystemId'))
-            points = read_aws_list(self.aws, 'efs', 'describe-access-points', 'AccessPoints', '--file-system-id', fs,
-                                   required={'AccessPointId': str})
+            usable = inventory(self.ui, access_points[fs], point_reason)
             options = [(item['AccessPointId'], f'{item["AccessPointId"]} · {item["RootDirectory"]["Path"]}')
-                       for item in points if item.get('LifeCycleState') == 'available' and efs.access_point_is_usable(item)]
+                       for item in usable]
             if not options:
                 raise SetupError(tr('EFS file system {0} has no available access point with a non-root directory and POSIX UID/GID 1000. Ask the storage administrator to prepare one, or select another file system.', fs))
             point = self.option(point_title, options, previous.get('accessPointId'))
@@ -241,8 +282,10 @@ class SoftwareFlow:
 
     def complete_software_efs_source_group(self):
         efs = self.state.get('software_efs', {})
-        if self.state.get('software_fs') != 'efs' or efs.get('source') != 'create' or efs.get('securityGroup'):
+        existing = efs.get('source') == 'existing' and vars(self).get('delivery')
+        if self.state.get('software_fs') != 'efs' or (not existing and (efs.get('source') != 'create' or efs.get('securityGroup'))):
             return
+        self._fixed_step = False
         vpc = efs['vpc']
 
         def discover():
@@ -268,6 +311,14 @@ class SoftwareFlow:
             efs['securityGroup'] = self.resource('kafka_efs_security_group', discover,
                                                  lambda: self.manual_software_efs_source_group(vpc))
 
+        if existing and not self.manual_enabled('network') and not self.manual_enabled('efs'):
+            from native_storage import check_access
+            from templates.console_efs import EFSError
+            try:
+                check_access(efs, self.aws.read, efs['fileSystemId'])
+            except EFSError as error:
+                raise SetupError(tr(error.message, *error.values)) from None
+
     def verified_software_efs_source_groups(self, vpc):
         evidence = self.state.get('automq-eks_evidence') or {}
         if evidence.get('clusterArn') != self.state['eks']['arn']:
@@ -275,12 +326,13 @@ class SoftwareFlow:
 
         if self.state['capacity_mode'] == 'karpenter':
             pool = self.state['karpenter_nodepool']
-            node_class_name = next((row.get('spec', {}).get('template', {}).get('spec', {}).get('nodeClassRef', {}).get('name')
-                                    for row in evidence.get('nodepools', {}).get('items', [])
-                                    if row['metadata']['name'] == pool), None)
-            status = next((row.get('status', {}) for row in evidence.get('nodeclasses', {}).get('items', [])
-                           if row['metadata']['name'] == node_class_name), {})
-            groups = status.get('securityGroups')
+            refs = [row.get('spec', {}).get('template', {}).get('spec', {}).get('nodeClassRef', {}).get('name')
+                    for row in evidence.get('nodepools', {}).get('items', [])
+                    if row.get('metadata', {}).get('name') == pool]
+            classes = [row for row in evidence.get('nodeclasses', {}).get('items', [])
+                       if len(refs) == 1 and refs[0] and row.get('metadata', {}).get('name') == refs[0]]
+            status = classes[0].get('status') if len(classes) == 1 else None
+            groups = status.get('securityGroups') if isinstance(status, dict) else None
             if not isinstance(groups, list) or not groups:
                 raise SetupError(tr('The EKS results have no resolved security groups for NodePool {0}. '
                                     'Collect fresh results or verify the EC2NodeClass with your EKS administrator.', pool))
@@ -312,15 +364,20 @@ class SoftwareFlow:
         groups = read_aws_list(self.aws, 'ec2', 'describe-security-groups', 'SecurityGroups',
                                '--group-ids', *sorted(identifiers),
                                required={'GroupId': str, 'GroupName': str, 'VpcId': str})
-        if {group['GroupId'] for group in groups} != identifiers or any(group['VpcId'] != vpc for group in groups):
+        if (len(groups) != len(identifiers) or {group['GroupId'] for group in groups} != identifiers
+                or any(group['VpcId'] != vpc or (self.state.get('account') and group.get('OwnerId', self.state['account'])
+                       != self.state['account']) for group in groups)):
             raise SetupError(tr('The Kafka node security groups could not be verified in the selected VPC.'))
         return sorted(groups, key=lambda row: (row['GroupName'], row['GroupId']))
 
     def software_access(self):
-        self.state['software_access_mode'] = self.option(tr('Kafka client access'), [
-            ('cluster', recommendation_label('Inside the EKS cluster', tr('all clients run inside this cluster'))),
-            ('nlb', tr('VPC access through an internal NLB')),
-        ], self.state.get('software_access_mode'))
+        options = [('cluster', tr('Inside the EKS cluster'))]
+        if not vars(self).get('delivery'):
+            self.ui.explain(tr('Choose based on where your Kafka clients run. Clients outside EKS need a network path into the cluster.'))
+            options = [('cluster', recommendation_label('Inside the EKS cluster', tr('all clients run inside this cluster'))),
+                       ('nlb', tr('VPC access through an internal NLB'))]
+        self.state['software_access_mode'] = self.option(tr('Kafka client access'), options,
+                                                         self.state.get('software_access_mode'), fixed_step=True)
         if self.state['software_access_mode'] == 'nlb':
             self.ui.explain(tr('The load balancer provides the initial Kafka address. Clients also need network access to the Kafka Pod IPs returned by the cluster.'))
             self.ui.explain(tr('Only clients in the IPv4 ranges you enter can reach the internal load balancer. Use the smallest ranges that contain your clients.'))
@@ -339,7 +396,7 @@ class SoftwareFlow:
                 tr('IPv4 CIDRs allowed to reach the Kafka NLB'), ','.join(saved), cidrs)
         protocols = [('SASL_SSL', tr('SASL with TLS')), ('SSL', tr('Mutual TLS')),
                      ('PLAINTEXT', tr('Plaintext without authentication'))]
-        self.ui.explain(tr('SASL with TLS encrypts traffic and uses a username and password. Mutual TLS authenticates clients with certificates. Plaintext leaves traffic unencrypted and accepts clients without credentials.'))
+        self.ui.explain(tr('• SASL with TLS · Encrypt traffic and authenticate with a username and password.\n• Mutual TLS · Authenticate clients with certificates.\n! Plaintext · No encryption or client authentication.'))
         self.state['software_protocol'] = self.option(tr('Kafka client security'), protocols,
                                                        self.state.get('software_protocol', 'PLAINTEXT'))
 
@@ -359,30 +416,43 @@ class SoftwareFlow:
         auto_supported = automatic_test_security_supported(protocol, state['software_access_mode'],
                                                           state['home']['softwareVersion'])
         options = []
-        if auto_supported:
+        can_generate = auto_supported and state.get('resource_strategy') == 'create'
+        if vars(self).get('delivery') and not can_generate:
+            self.ui.explain(tr('Use existing server Secrets for Terraform. Verification uses a separate client identity and never copies your server keys.'))
+        elif auto_supported:
             options.append(('auto', tr('Generate certificates and credentials for a quick EKS-only test')))
         else:
             self.ui.explain(tr('Automatic test certificates require SASL with TLS, EKS-only access and Chart 5.5.16. For NLB or other configurations, provide certificates valid for the client addresses.'))
         options.extend([
-            ('prepare', tr('Show commands to prepare the Kafka TLS and authentication Secrets')),
+            ('prepare', tr('List the Secret names for your administrator to prepare') if vars(self).get('delivery')
+             else tr('Show commands to prepare the Kafka TLS and authentication Secrets')),
             ('existing', tr('Use existing Kafka TLS and authentication Secrets')),
         ])
         source = self.option(tr('How should Kafka’s client security files be prepared?'), options,
-                             state.get('software_client_security_source', 'prepare'))
+                             state.get('software_client_security_source', 'auto' if can_generate else 'prepare'))
         state['software_client_security_source'] = source
+        if vars(self).get('delivery') and source == 'auto' and not can_generate:
+            raise SetupError(tr('Supply a certificate valid for the advertised broker addresses and the reviewed authentication Secrets.'))
         if source == 'auto':
             names = automatic_test_security_names(software_workload_name(state['name']))
             state.update(software_tls=names['tls'], software_sasl=names['sasl'],
                          software_client=names['clientSecret'], software_sasl_user='kafka-admin')
             state.get('manual_confirmations', {}).pop(tr('Kafka TLS and authentication Secrets'), None)
+            if vars(self).get('delivery'):
+                self.ui.explain(tr('The Kafka chart will generate test server Secrets. Use your own trusted material for production. No client check runs during deployment.'))
+                return
             self.ui.explain(tr('Helm will generate the server certificate and password after deployment is confirmed. The wizard will create the test client Secret and verify message delivery without disabling TLS hostname checks.'))
             self.ui.show_planned_file(bundle_root(self.directory) / CLIENT_SECURITY_GUIDE)
             return
         self.ui.explain(tr('The wizard only asks for Secret names. Keep the private keys and client credentials on your own machine.'))
-        if source == 'prepare':
+        if source == 'prepare' and not vars(self).get('delivery'):
             self.ui.explain(tr('Have your security administrator issue the TLS certificate for the advertised Kafka names, and provide the client configuration. Use the file names in the commands below.'))
-        fields = [('software_tls', tr('Kafka TLS Secret name'), 'tls'),
-                  ('software_client', tr('Kafka test client Secret name'), 'test-client')]
+        fields = [('software_tls', tr('Kafka TLS Secret name'), 'tls')]
+        if vars(self).get('delivery'):
+            # The optional native verifier uses its own runner configuration.
+            state.pop('software_client', None)
+        else:
+            fields.append(('software_client', tr('Kafka test client Secret name'), 'test-client'))
         if protocol == 'SASL_SSL':
             fields.append(('software_sasl', tr('Kafka SASL Secret name'), 'sasl'))
         for key, title, suffix in fields:
@@ -391,6 +461,9 @@ class SoftwareFlow:
         if protocol == 'SASL_SSL':
             state['software_sasl_user'] = self.software_input(tr('Kafka SASL username'), r'[A-Za-z0-9_.-]+', 'kafka-admin',
                                                               state.get('software_sasl_user', 'kafka-admin'))
+        if vars(self).get('delivery'):
+            self.ui.explain(tr('Have your administrator prepare the named Secrets before deployment. No keys are read here.'))
+            return
         target = {'region': region, 'cluster': cluster, 'namespace': namespace, 'protocol': protocol,
                   'tls': state['software_tls'], 'clientSecret': state['software_client'], 'sasl': state.get('software_sasl')}
         self.ui.show_planned_file(bundle_root(self.directory) / CLIENT_SECURITY_GUIDE)
@@ -428,18 +501,27 @@ class SoftwareFlow:
         region = self.state['home']['region']
         account = self.state['account']
         self.ui.explain(tr('Kafka stores messages in the data bucket and diagnostic information in the operations bucket. Use two dedicated S3 buckets in AWS account {0} and Region {1}.', account, region))
+        if self.state.get('resource_strategy') == 'create':
+            data, ops = software_bucket_names(self.state['software_instance'])
+            self.state.update(software_bucket_source='create', data_bucket=data, software_ops_bucket=ops)
+            self.ui.explain(tr('Terraform will create and retain both buckets · {0} · {1}', data, ops))
+            self._fixed_step = True
+            return
         current = self.state.get('software_bucket_source')
+        native = vars(self).get('delivery')
+        if native:
+            self.ui.explain(tr('Terraform uses existing data and operations buckets. Neither bucket is removed with Kafka.'))
         if current is None:
             current = 'manual' if self.manual_enabled('buckets') else 'existing'
-            if not self.state.get('data_bucket'):
+            if not native and not self.state.get('data_bucket'):
                 current = 'create'
-        options = [
-            ('create', tr('Create two dedicated S3 buckets at deployment (recommended)')),
-        ]
+        options = [] if native else [('create', tr('Create two dedicated S3 buckets at deployment (recommended)'))]
         if not self.manual_enabled('buckets'):
             options.append(('existing', tr('Select existing dedicated S3 buckets')))
         options.append(('manual', tr('Enter the S3 bucket names manually')))
-        source = self.option(tr('How should Kafka’s S3 buckets be prepared?'), options, current)
+        source = self.option(tr('How should Kafka’s S3 buckets be prepared?'), options, current, single=True)
+        if native and source == 'create':
+            raise SetupError(tr('Use two existing S3 buckets in the reviewed account and Region. Ask an administrator to prepare them if needed.'))
         if self.state.get('software_bucket_source') == 'create' and source != 'create':
             for key in ('data_bucket', 'software_ops_bucket'):
                 self.state.pop(key, None)
@@ -468,14 +550,16 @@ class SoftwareFlow:
         options = []
         if get:
             try:
-                for row in get('pvc')['items']:
-                    if row.get('status', {}).get('phase') == 'Bound' and 'ReadWriteMany' in row.get('spec', {}).get('accessModes', ()):
-                        name = row['metadata']['name']
-                        try:
-                            verify_wal_storage(get, 'fsx', name)
-                        except SetupError:
-                            continue
-                        options.append((f'claim:{name}', tr('Use verified claim {0}', name)))
+                def reason(row):
+                    if row.get('status', {}).get('phase') != 'Bound' or 'ReadWriteMany' not in row.get('spec', {}).get('accessModes', ()):
+                        return tr('Requires a Bound ReadWriteMany claim')
+                    try:
+                        verify_wal_storage(get, 'fsx', row['metadata']['name'])
+                    except SetupError:
+                        return tr('Cannot verify the ONTAP volume driver and binding')
+                for row in inventory(self.ui, get('pvc')['items'], reason):
+                    name = row['metadata']['name']
+                    options.append((f'claim:{name}', tr('Use verified claim {0}', name)))
             except PreparationError as error:
                 if kube_check_category(error) != 'kube_access':
                     raise
@@ -550,9 +634,11 @@ class SoftwareFlow:
 
         current = {'Name': self.state[key]} if self.state.get(key) else None
         while True:
-            row = self.ui.choose(title, lambda: s3_bucket_choices(self.aws, excluded=excluded, region=region),
-                                 describe, lambda bucket: bucket['Name'], current, announce_selection=False,
-                                 empty_text=tr('No matching bucket is listed in {0}. Enter an existing bucket name, or go back to have the wizard create dedicated buckets.', region))
+            row = self.ui.choose(title, lambda: s3_bucket_choices(self.aws, excluded=excluded, region=region, ui=self.ui),
+                                 describe, lambda bucket: bucket['Name'], current, announce_selection=False, require_selection=True,
+                                 empty_text=(tr('No matching bucket in {0}. Refresh or supply an existing bucket in this Region.', region)
+                                             if vars(self).get('delivery') else
+                                             tr('No matching bucket is listed in {0}. Enter an existing bucket name, or go back to have the wizard create dedicated buckets.', region)))
             name = row['Name']
             try:
                 verify_bucket_region(self.aws.read, region, account, name)
@@ -705,6 +791,8 @@ class SoftwareFlow:
                           failure=tr('Could not read Kubernetes storage for this step'))
 
     def choose_metadata_storage_class(self, compatible, *, discovered=False):
+        if self.state.get('resource_strategy') == 'create':
+            return 'create'
         classes = {row['metadata']['name']: row for row in compatible}
         current = self.state.get('software_metadata_class')
         names = sorted(classes)
@@ -718,17 +806,20 @@ class SoftwareFlow:
         create = tr('Create a dedicated gp3 storage class at deployment')
         if discovered and not names:
             create = tr('{0} (recommended)', create)
-        options += [('create', create),
-                    ('manual', tr('Enter an existing storage class name'))]
+        if not vars(self).get('delivery'):
+            options.append(('create', create))
+        options.append(('manual', tr('Enter an existing storage class name')))
         if self.state.get('software_metadata_class_source') == 'create':
             default = 'create'
         elif current in classes or recommended:
             default = f'class:{current if current in classes else recommended}'
         else:
             default = 'create' if not current and not names else 'manual'
+        if vars(self).get('delivery') and default == 'create':
+            default = 'manual'
         if recommended:
             self.ui.explain(tr('The wizard verified the EBS driver and volume binding mode for {0}.', recommended))
-        return self.option(tr('How should Kafka’s metadata disk be configured?'), options, default)
+        return self.option(tr('How should Kafka’s metadata disk be configured?'), options, default, single=True)
 
     def existing_metadata_storage_class(self):
         if self.state.get('software_metadata_class_source') != 'create':
@@ -745,13 +836,16 @@ class SoftwareFlow:
         from deployment_layout import bundle_root
         from software_deployment import METADATA_CLASS_YAML, metadata_class_name
 
+        if vars(self).get('delivery') and self.state.get('resource_strategy') != 'create':
+            raise SetupError(tr('Choose an existing EBS storage class or ask your administrator to prepare one first.'))
         name = metadata_class_name(self.state['software_instance'])
         self.state.update(software_metadata_class=name, software_metadata_class_source='create')
         self.ui.explain(tr('After you confirm deployment, the wizard creates storage class {0} for Kafka. It uses encrypted gp3 disks and leaves the cluster default unchanged.', name))
-        self.ui.show_planned_file(bundle_root(self.directory) / METADATA_CLASS_YAML)
+        if not vars(self).get('delivery'):
+            self.ui.show_planned_file(bundle_root(self.directory) / METADATA_CLASS_YAML)
 
     def choose_software_service_account_source(self):
-        self.ui.explain(tr('If you already have a dedicated Kafka account or your team requires an administrator to create it, choose the second option. You can fill in the configuration without permission to create the account.'))
+        self.ui.explain(tr('Reuse a dedicated Kafka service account if you have one. If you cannot create one, ask an administrator to prepare it. You can still finish configuration.'))
         self.state['software_service_account_source'] = self.option(tr('How should you prepare the Kafka service account?'), [
             ('create', tr('Let the wizard create the account at deployment (recommended)')),
             ('existing', tr('Use an existing account or prepare one with your administrator')),
@@ -759,6 +853,12 @@ class SoftwareFlow:
         return self.state['software_service_account_source']
 
     def software_identity(self):
+        if self.state.get('resource_strategy') == 'create':
+            from eks_identity import assign
+            self.binding('cluster')
+            assign(self.state, 'cluster')
+            return
+        self.ui.explain(tr('Kafka Pods use a Kubernetes service account to access AWS. Use an account dedicated to this deployment.'))
         from deployment_layout import bundle_root
         from eks import SERVICE_ACCOUNT_YAML, workload_identity_trust, workload_trust_matches
         from software_deployment import (IDENTITY_EXECUTION_POLICY, IDENTITY_PREPARATION, kafka_iam_policy,
@@ -808,7 +908,9 @@ class SoftwareFlow:
             state.get('manual_confirmations', {}).pop(role_title, None)
             return arn
 
-        instructions = (tr('In AWS IAM → Roles, open the Kafka role and copy its ARN from Summary. If you have no role, go back and let the wizard prepare a dedicated role.'),)
+        native = vars(self).get('delivery')
+        instructions = (tr('Ask your administrator for the ARN of a role that trusts this Kafka service account.') if native else
+                        tr('In AWS IAM → Roles, open the Kafka role and copy its ARN from Summary. If you have no role, go back and let the wizard prepare a dedicated role.'),)
         denied = {'AccessDenied', 'AccessDeniedException', 'UnauthorizedOperation'}
 
         def checked(arn):
@@ -837,21 +939,23 @@ class SoftwareFlow:
 
         create_choice = ('create', tr('Prepare a dedicated Kafka IAM role (recommended)'))
         manual_choice = ('manual', tr('Enter an existing IAM role ARN'))
-        options = [create_choice]
+        options = [] if native else [create_choice]
         if not self.manual_enabled('iam'):
             options.append(('list', tr('Find an existing role that trusts this Kafka service account')))
-        options.extend((manual_choice, ('policy', tr('Review the saved Kafka identity policies'))))
+        options.append(manual_choice)
         default = 'manual' if state.get('software_role') and not state.get('software_create_role') else 'create'
-        while True:
-            source = self.option(tr('How should Kafka get its AWS role?'), options, default)
-            if source != 'policy':
-                break
-            self.ui.section('cluster-trust-policy.json')
-            self.ui.show(json.dumps(expected, indent=2))
-            self.ui.section('cluster-permissions.json')
-            self.ui.show(json.dumps(kafka_iam_policy(state['data_bucket'], state['software_ops_bucket']), indent=2))
-            state['_choices'].pop(tr('How should Kafka get its AWS role?'), None)
-            self.ui.remember_input('option', tr('How should Kafka get its AWS role?'), default)
+        if native:
+            default = 'manual' if self.manual_enabled('iam') else 'list'
+            self.ui.explain(tr('Use an existing role. Your administrator controls its permissions and service account binding.'))
+        # Policy inspection belongs in the step's summary, not among role sources.
+        if 'summary' in self.ui.step_views:
+            self.ui.step_views['summary'].extend([
+                '', 'cluster-trust-policy.json', *json.dumps(expected, indent=2).splitlines(),
+                '', 'cluster-permissions.json',
+                *json.dumps(kafka_iam_policy(state['data_bucket'], state['software_ops_bucket']), indent=2).splitlines(),
+            ])
+            self.ui.explain(tr('Open the summary to review the Kafka trust and permissions policies.'))
+        source = self.option(tr('How should Kafka get its AWS role?'), options, default, single=True)
         if source == 'list':
             def candidates():
                 try:
@@ -860,18 +964,30 @@ class SoftwareFlow:
                 except AWSReadError as error:
                     if error.code not in denied:
                         raise
-                    self.ui.explain(tr('The current AWS identity could not read IAM roles. Use a known role ARN, or let the wizard prepare a dedicated role.'))
+                    self.ui.explain(tr('The current AWS identity could not read IAM roles. Ask your administrator for the role ARN.')
+                                    if native else tr('The current AWS identity could not read IAM roles. Use a known role ARN, or let the wizard prepare a dedicated role.'))
                     return []
-                return [role for role in roles if role['Arn'].startswith(prefix) and workload_trust_matches(role, expected)]
+                def reason(role):
+                    if not role['Arn'].startswith(prefix):
+                        return tr('Role outside the selected account')
+                    match = workload_trust_matches(role, expected)
+                    if match is None:
+                        return tr('Trust policy unavailable · verify the ARN manually')
+                    if not match:
+                        return tr('Workload trust does not match')
+                return inventory(self.ui, roles, reason)
 
             def discover():
                 roles = candidates()
                 if not roles:
-                    self.ui.explain(tr('No existing role with matching Kafka trust was found. You can prepare a dedicated role or enter an ARN an administrator provides.'))
-                    choice = self.option(tr('No matching Kafka IAM role was found'), [create_choice, manual_choice])
+                    self.ui.explain(tr('Ask your administrator for the ARN of a role that trusts this Kafka service account.')
+                                    if native else tr('No existing role with matching Kafka trust was found. You can prepare a dedicated role or enter an ARN an administrator provides.'))
+                    choice = self.option(tr('No matching Kafka IAM role was found'),
+                                         [manual_choice] if native else [create_choice, manual_choice], single=True)
                     return (prefix + name, True) if choice == 'create' else (manual(), False)
-                selected, _ = self.ui.choose(tr('Select an existing Kafka IAM role'), lambda: roles,
-                                              lambda row: row['Arn'], lambda row: row['Arn'])
+                selected = self.ui.choose(tr('Select an existing Kafka IAM role'), lambda: roles,
+                                          lambda row: row['Arn'], lambda row: row['Arn'],
+                                          refresh=False, require_selection=True)
                 return checked(selected['Arn']), False
 
             arn, create = self.resource('iam', discover, lambda: (manual(), False))
@@ -879,6 +995,8 @@ class SoftwareFlow:
             arn, create = manual(), False
         else:
             arn, create = prefix + name, True
+        if native and create:
+            raise SetupError(tr('Enter a prepared role ARN or ask your administrator to create the role and review its trust policy.'))
         state.update(software_role=arn, software_create_role=create, software_identity_reviewed=True)
         if create:
             state.get('manual_confirmations', {}).pop(role_title, None)
@@ -886,16 +1004,25 @@ class SoftwareFlow:
             self.ui.explain(tr('The wizard will create {0} after you confirm deployment. You can also send the IAM preparation folder to an AWS administrator to run this step.', arn))
         else:
             self.ui.explain(tr('Ask your IAM administrator to review this role against the saved trust and permissions policies. The deployment uses the role with its current IAM policies.'))
+        if native:
+            return
         self.ui.show_planned_file(root / 'iam' / IDENTITY_PREPARATION)
         self.ui.show_planned_file(root / 'iam' / IDENTITY_EXECUTION_POLICY)
         if state['software_service_account_source'] == 'existing':
             self.ui.show_planned_file(root / SERVICE_ACCOUNT_YAML)
 
     def software_review(self):
+        self.ui.explain(tr('Check the EKS cluster, namespace and storage before saving. Saving the plan does not install Kafka.'))
         from software_deployment import deploy_software, export_software, software_summary
         for line in software_summary(self.state):
-            self.ui.show(line)
+            self.ui.explain('• ' + line)
         self.ui.confirm(tr('Save this Kafka deployment plan?'))
+        if vars(self).get('delivery'):
+            self.software_exit = self.delivery(self, self.state['home']['softwareVersion'])
+            return
+        from native_terraform_handoff import save_review_handoff
+        save_review_handoff(self.ui, self.directory, self.state,
+                            kafka_version=self.state["home"]["softwareVersion"])
         export_software(self.directory, self.state)
         self.configuration_exported()
         self.software_exit = deploy_software(self.ui, self.directory, offer_export=True)

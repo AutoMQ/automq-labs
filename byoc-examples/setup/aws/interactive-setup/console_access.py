@@ -13,7 +13,6 @@ import re
 import shlex
 import socket
 import ssl
-import sys
 import time
 from typing import Optional
 import webbrowser
@@ -46,6 +45,10 @@ class ConsoleAcceptance:
     notes: list = field(default_factory=list)
 
 
+def web_warning():
+    return tr('Testing only. HTTP on port 8080 sends passwords and session data in cleartext. Only the approved IPv4 can connect. SSH protects setup and management API calls.')
+
+
 def access_label(mode):
     return {
         'url': tr('Use an existing HTTPS address'),
@@ -54,7 +57,7 @@ def access_label(mode):
         'private': tr('Use the private EC2 address'),
         'public-https': tr('Set up direct public HTTPS on EC2'),
         'public-ssh': tr('Test from a public IP through an SSH tunnel'),
-        'public-http': tr('Try Console directly over HTTP using the EC2 public IP'),
+        'public-http': tr('Direct public IP access (testing only)'),
         'api': tr('Use OpenAPI only'),
     }[mode]
 
@@ -365,26 +368,11 @@ def show_public_console_dns(ui, directory, review, *, check=False):
             raise SetupError(tr('Console DNS does not resolve to the installed EC2 public IPv4 address. Update the A record, then resume deployment.'))
 
 
-def initial_console_login(directory, review):
-    if review.get('consoleMode') != 'new':
-        return None
-    helm = review.get('consoleDeploy') == 'K8S'
-    source = section_directory(directory, 'console') / ('console-secret.json' if helm else 'runtime.env')
-    if source.is_symlink():
-        return None
-    try:
-        if helm:
-            username = 'admin'
-            password = read_object(source).get('stringData', {}).get('password')
-        else:
-            values = dict(line.split('=', 1) for line in source.read_text().splitlines()
-                          if line.startswith(('CONSOLE_INITIAL_USER=', 'CONSOLE_INITIAL_PASSWORD=')))
-            username, password = values.get('CONSOLE_INITIAL_USER'), values.get('CONSOLE_INITIAL_PASSWORD')
-    except (OSError, ValueError, AttributeError):
-        return None
-    if all(isinstance(value, str) and value.isprintable() for value in (username, password)):
-        return username, password
-    return None
+def initial_login_hint(folder, helm):
+    # Never open the credential file just to display sign-in instructions.
+    path = folder / ('console-secret.json' if helm else 'runtime.env')
+    field = 'stringData.password' if helm else 'CONSOLE_INITIAL_PASSWORD'
+    return tr('For your first Console sign-in as admin, use {0} in {1}. Change the password when prompted. Keep this file private.', field, path)
 
 
 def show_console_access(ui, directory, review, *, web_ready=None, tunnel_address=None, retry_check=False):
@@ -401,12 +389,9 @@ def show_console_access(ui, directory, review, *, web_ready=None, tunnel_address
     else:
         ui.explain(tr('Open Console through a temporary connection.') if mode in LOCAL_MODES else
                    tr('Console URL is pending.'))
-    if getattr(ui.show, 'interactive', False) is True and sys.stdin.isatty():
-        login = initial_console_login(directory, review)
-        if login:
-            username, password = login
-            ui.show(tr('Initial username: {0}', username))
-            ui.show(tr('Initial password: {0}', password))
+    if review.get('consoleMode') == 'new':
+        ui.show(tr('Initial username: {0}', 'admin'))
+        ui.explain(initial_login_hint(section_directory(directory, 'console'), review.get('consoleDeploy') == 'K8S'))
     if web_ready is False:
         ui.explain(tr('Console login page check pending.'))
     if tunnel_address:
@@ -473,6 +458,107 @@ def connect_eks_console(ui, directory, review, session, *, repair_allowed):
     return session.enter_context(browser_connection(directory, review))
 
 
+def verified_web_origin(root, info):
+    """Verify a browser destination. Never use it to configure an API client."""
+    import subprocess
+    from core import tags
+    from native_terraform_bundle import _status
+    from native_terraform_ec2_bootstrap import LAUNCH, _read_private, bootstrap_status
+    from native_terraform_lifecycle import NativeError
+    from verification_runners import account, aws, read, require
+    stage = root / 'console'
+    try:
+        require(info.get('console_web') == 'public-http' and _status(stage) == 'installed'
+                and bootstrap_status(stage) == 'completed')
+        launch = _read_private(stage / LAUNCH)
+        origin = public_http_console_origin(launch['PublicIp'])
+        instance = launch['InstanceId']
+        cfg = _read_private(stage / 'ordinary.auto.tfvars.json')['ordinary']
+        require(re.fullmatch('i-[0-9a-f]{8,17}', instance) and cfg['access_mode'] == 'public-http')
+        state = _read_private(stage / 'terraform.tfstate')
+        group, = [row for row in state['resources'] if row['mode'] == 'managed'
+                  and row['type'] == 'aws_security_group' and row['name'] == 'console']
+        owned, = group['instances']
+        sg = owned['attributes']['id']
+        require(re.fullmatch('sg-[0-9a-f]{8,17}', sg) and state['outputs']['instance_id']['value'] == instance
+                and state['outputs']['public_ip']['value'] == launch['PublicIp'])
+        account(info, read)
+        reservation, = read(aws(info['region'], 'ec2', 'describe-instances', '--instance-ids', instance), 10)['Reservations']
+        target, = reservation['Instances']
+        require(reservation['OwnerId'] == info['account'] and target['InstanceId'] == instance
+                and target['State']['Name'] == 'running' and target['PublicIpAddress'] == launch['PublicIp']
+                and target['PrivateIpAddress'] == launch['PrivateIp'] and target['SubnetId'] == cfg['subnet']
+                and target['KeyName'] == cfg['key_name'] and [s['GroupId'] for s in target['SecurityGroups']] == [sg])
+        group, = read(aws(info['region'], 'ec2', 'describe-security-groups', '--group-ids', sg), 10)['SecurityGroups']
+        require(group['OwnerId'] == info['account'] and group['GroupId'] == sg
+                and group['GroupName'] == info['console_group'])
+        for obj, purpose in ((target, 'console'), (group, 'console-sg')):
+            require(obj['VpcId'] == info['vpc'] and all(tag in obj['Tags'] for tag in tags(info['name'], purpose)))
+        require(sorted(r['FromPort'] for r in group['IpPermissions']) == [22, 8080])
+        for rule in group['IpPermissions']:
+            require(rule['IpProtocol'] == 'tcp' and rule['ToPort'] == rule['FromPort']
+                    and [x['CidrIp'] for x in rule['IpRanges']] == [cfg['group_plan']['source']]
+                    and not any(rule.get(k) for k in ('Ipv6Ranges', 'PrefixListIds', 'UserIdGroupPairs')))
+        require(_status(stage) == 'installed' and bootstrap_status(stage) == 'completed')
+        return origin
+    except (NativeError, ValueError, KeyError, TypeError, AttributeError, OSError, subprocess.SubprocessError):
+        raise ConsoleProbeError(tr('Could not verify the Console public IP and access rules. Check AWS sign-in, the original instance and its dedicated security group. Do not use a saved address.')) from None
+
+
+def open_native_ec2(ui, root, info, interactive, on_tunnel_ready):
+    """Open only the Console recorded by the current Terraform delivery."""
+    from native_terraform_ec2_bootstrap import console_connection
+    from native_terraform_lifecycle import _json
+    manifest = _json((root / 'bundle.json').read_bytes())
+    binding = manifest['bootstrap']
+    if manifest['schema_version'] != 3 or binding['source'] != '..' or info['platform'] != 'ec2':
+        raise ValueError('Expected a portable EC2 Console')
+    if info.get('console_web') == 'public-http':
+        try:
+            origin = verified_web_origin(root, info)
+            verify_console_page(origin, direct=True)
+            if interactive:
+                # Page assets can take time. Recheck before handing off to the browser.
+                if origin != verified_web_origin(root, info):
+                    raise ConsoleProbeError(tr('The Console address changed. Do not sign in.'))
+                ui.explain(web_warning())
+                ui.show(origin + LOGIN_PATH)
+                ui.explain(initial_login_hint(root.parent / 'state/console', False))
+                try:
+                    webbrowser.open(origin + LOGIN_PATH)
+                except (OSError, webbrowser.Error):
+                    pass
+            return 0
+        except ConsoleProbeError as error:
+            ui.explain(str(error))
+            return 1
+    with console_connection(root, dict(binding, source=str(root.parent))) as origin:
+        return open_native_page(ui, root, origin, interactive, on_tunnel_ready, helm=False)
+
+
+def open_native_page(ui, root, origin, interactive, on_tunnel_ready, *, helm):
+    tunnel = urlsplit(origin).hostname == '127.0.0.1'
+    with operation(ui.show, tr('Checking the Console login page and its assets'), stage='console.login_page'):
+        verify_console_page(origin, direct=True)
+    if tunnel and on_tunnel_ready:
+        on_tunnel_ready(origin)
+    if interactive:
+        login = origin + LOGIN_PATH
+        ui.explain(initial_login_hint(root.parent / 'state/console', helm))
+        ui.explain(tr('Console login page and assets are reachable. Open {0}.', login))
+        try:
+            webbrowser.open(login)
+        except (OSError, webbrowser.Error):
+            pass
+        if tunnel:
+            ui.explain(tr('Press Enter or Ctrl+C to close the local connection. Console and Kafka keep running.'))
+            try:
+                ui.read('')
+            except (KeyboardInterrupt, EOFError):
+                pass
+    return 0
+
+
 def open_console(ui, directory, override=None, *, interactive=True, diagnostics=None, on_tunnel_ready=None,
                  acceptance=None, repair_eks_access=False):
     from deployment_preparation import PLAN_FILE, PreparationError
@@ -480,6 +566,27 @@ def open_console(ui, directory, override=None, *, interactive=True, diagnostics=
     from identity_recovery import selected_revision
 
     directory = records_directory(directory.resolve())
+    if not override and (bundle_root(directory) / 'terraform' / '.wizard-delivery').exists():
+        from configuration_checkpoint import locked
+        from native_terraform_delivery import load
+        from native_terraform_lifecycle import NativeError
+        root = bundle_root(directory) / 'terraform'
+        try:
+            with locked(root.parent), locked(root):
+                info = load(root)
+                if info.get('eks_forward'):
+                    from native_eks_forward import connection, ForwardError
+                    try:
+                        with connection(root, info, browser=True) as origin:
+                            return open_native_page(ui, root, origin, interactive, on_tunnel_ready, helm=True)
+                    except ForwardError as error:
+                        ui.explain(error.message)
+                        return 1
+                if info.get('initialization') == 'cloud-init-v1':
+                    return open_native_ec2(ui, root, info, interactive, on_tunnel_ready)
+        except (NativeError, ValueError, OSError, KeyError, TypeError, ConsoleProbeError):
+            ui.explain(tr('Could not verify the recorded Console or its login page. Check the original Terraform status, launch record and network access. No deployment was started.'))
+            return 1
     try:
         directory = selected_revision(directory) or directory
     except PreparationError as error:
@@ -598,7 +705,10 @@ def check_console_access(ui, directory, review, mode, origin, cluster_id, sessio
             if mode in LOCAL_MODES:
                 ui.explain(tr('Keep this terminal open while using Console. Press Ctrl+C to close this connection.'))
                 ui.show(open_command(directory))
-            ui.explain(tr('Sign in in your browser. If Console asks you to change the initial password, complete that step there.'))
+            if review.get('consoleMode') == 'new':
+                ui.explain(initial_login_hint(section_directory(directory, 'console'), review.get('consoleDeploy') == 'K8S'))
+            else:
+                ui.explain(tr('Sign in in your browser. If Console asks you to change the initial password, complete that step there.'))
             options = [('leave', tr('Continue without signing in')), ('retry', tr('Reconnect and check the login page again'))]
             if cluster_id:
                 ui.explain(tr('Look for Kafka cluster {0} ({1}) after signing in.', review['name'], cluster_id))

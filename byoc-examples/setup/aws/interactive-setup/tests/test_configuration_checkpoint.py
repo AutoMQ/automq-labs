@@ -29,6 +29,21 @@ class ConfigurationRecovery(unittest.TestCase):
         wizard.nodes = ['first', 'second', 'last']
         return wizard
 
+    def test_back_after_resume_skips_automatic_step_but_forward_still_runs_it(self):
+        first = self.wizard()
+        first.first = Mock()
+        first.second = lambda: setattr(first, '_fixed_step', True)
+        first.last = Mock(side_effect=KeyboardInterrupt)
+        with self.assertRaises(KeyboardInterrupt):
+            first.run(persist=True)
+        retry = self.wizard(resume=True)
+        calls = []
+        retry.first = lambda: calls.append('first')
+        retry.second = lambda: calls.append('second')
+        retry.last = Mock(side_effect=[Back(), None])
+        retry.run(persist=True, resume=True)
+        self.assertEqual(calls, ['first', 'second'])
+
     def test_inserted_step_restarts_at_the_change_and_keeps_prior_inputs(self):
         before = self.wizard()
         before.snapshots = [{'confirmed': True}, {'confirmed': True, 'later': 'old choice'}]
@@ -60,6 +75,38 @@ class ConfigurationRecovery(unittest.TestCase):
             _, index = checkpoint.restore(self.wizard(resume=True))
             self.assertEqual(index, 1)
         self.assertEqual(sum('The configuration steps changed.' in line for line in self.lines), 1)
+
+    def test_old_automatic_eks_identity_resumes_before_manual_binding(self):
+        before = self.wizard()
+        before.nodes = ['placement', 'cluster_binding', 'cluster_identity']
+        saved = dict(console_mode='new', deploy_type='K8S', resource_strategy='create', namespace='automq')
+        before.state = dict(saved, cluster_binding='irsa')
+        before.snapshots = [saved, before.state]
+        checkpoint = ConfigurationCheckpoint(self.directory)
+        with use_language('zh-CN'):
+            with patch('configuration_checkpoint.STEP_REVISIONS', {}):
+                checkpoint.save(before, {}, 2)
+            after = self.wizard(resume=True)
+            after.nodes = before.nodes
+            _, index = checkpoint.restore(after)
+        self.assertEqual(after.nodes[index], 'cluster_binding')
+        self.assertEqual(after.state, saved)
+
+    def test_previous_console_storage_id_prompt_resumes_at_same_step(self):
+        before = self.wizard()
+        before.nodes = ['placement', 'console_storage', 'review']
+        before.state = dict(console_mode='new', console_deploy='K8S', resource_strategy='create',
+                            console_eks_subnets=[{'AvailabilityZone': 'us-east-1b'}])
+        before.snapshots = [before.state]
+        checkpoint = ConfigurationCheckpoint(self.directory)
+        with use_language('zh-CN'):
+            with patch('configuration_checkpoint.STEP_REVISIONS', {}):
+                checkpoint.save(before, {}, 1)
+            after = self.wizard(resume=True)
+            after.nodes = before.nodes
+            _, index = checkpoint.restore(after)
+        self.assertEqual(after.nodes[index], 'console_storage')
+        self.assertEqual(after.state, before.state)
 
     def test_interrupted_field_reopens_and_accepted_values_stay_private(self):
         first = self.wizard()
@@ -177,6 +224,27 @@ class ConfigurationRecovery(unittest.TestCase):
         with self.assertRaises(SetupError):
             self.wizard(resume=True).run(persist=True, resume=True)
         self.assertEqual(external.read_text(), 'kept')
+
+    def test_legacy_preflight_escape_does_not_start_discovery(self):
+        previous = self.wizard()
+        previous.nodes = ['first', 'discovery_preflight']
+        previous.snapshots = [dict(home={'region': 'us-east-1'}, configuration_mode='automatic',
+                                   deploy_type='IAAS', console_mode='new')]
+        checkpoint = ConfigurationCheckpoint(self.directory)
+        checkpoint.save(previous, {}, 1)
+        record = json.loads(checkpoint.path.read_text())
+        record.pop('fixedNodes')
+        write_private(checkpoint.path, record)
+        aws = Mock()
+        retry = Wizard(self.directory, UI(read=lambda _: 'b', show=self.lines.append),
+                       aws_factory=lambda _: aws, resume=True)
+        retry.nodes = previous.nodes
+        retry.first = Mock(side_effect=KeyboardInterrupt)
+        with self.assertRaises(KeyboardInterrupt):
+            retry.run(persist=True, resume=True)
+        retry.first.assert_called_once()
+        aws.read.assert_not_called()
+        self.assertTrue(any('Start read-only discovery' in line for line in self.lines))
 
     def test_automatic_resume_checks_target_account_before_continuing(self):
         nodes = ['discovery_preflight', 'last']

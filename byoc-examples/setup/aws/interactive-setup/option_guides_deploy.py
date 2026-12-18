@@ -1,12 +1,32 @@
 """Option details for AWS workload configuration and deployment."""
 
 GUIDES = {
+    "How do you want to use this Terraform bundle?": (
+        "", {
+            "export": ("Choose this for an offline review or an administrator handoff.", "No deployment plan will run."),
+            "local": ("Choose this when this machine can reach the target and you have deployment permissions.",
+                      "Review the deployment scope next. Selecting this option does not authorize any changes."),
+        }),
+    "How should the wizard access Kafka for verification?": (
+        "", {
+            "verify": ("Use a dedicated identity that already has test access.",
+                       "The wizard will not create users or change ACLs."),
+            "temporary": ("Choose this if you can authorize temporary test access in Console.",
+                          "Grant access only from Console to one test topic per listener. Remove these topics and grants afterward."),
+        }),
+    "Check Kafka reads and writes?": (
+        "", {
+            "verify": ("Choose this to check that clients can write and read messages on each selected listener.",
+                       "Use an approved test identity for each listener. The wizard removes temporary resources after testing."),
+            "skip": ("Choose this if test access or the client network is not ready. Run --verify-from later.",
+                     "Skip client checks. No test client, test topic or verification permissions are needed."),
+        }),
     "How do you want to run this deployment?": (
         "",
         {
             "export": (
-                "Choose this to deploy later or give the files to an administrator with deployment access.",
-                "Keep the generated deployment folder. Its README gives the command and lists the AWS and Kubernetes permissions.",
+                'Choose this to deploy later or hand the files to an administrator. You do not need deployment permissions to save them.',
+                'Keep the deployment folder. Its README lists the commands and AWS and Kubernetes permissions the operator needs.',
             ),
             "install": (
                 "Choose this from a machine that can reach EKS and has the AWS and Kubernetes permissions in the deployment folder.",
@@ -74,7 +94,7 @@ GUIDES = {
         },
     ),
     "Existing EKS cluster": (
-        "Choose the active cluster in the selected VPC that will run Kafka. It must allow EKS access entries. A new EKS Console uses this same cluster.",
+        "Choose an ACTIVE cluster in this Region. Direct Helm and supported same-cluster Console images also accept CONFIG_MAP. Older Console releases need EKS access entries.",
         {},
     ),
     "Choose where Kafka gets its nodes": (
@@ -233,9 +253,13 @@ GUIDES = {
     "How should {0} get its IAM role?": (
         "",
         {
+            "terraform": (
+                "Choose this for a new deployment that needs a dedicated runtime role.",
+                "Review the runtime policies and exact names before applying. Never import a matching name. Remove these identities only after removing the services that use them.",
+            ),
             "new": (
                 "Choose this for a new deployment that needs a dedicated runtime role.",
-                "The wizard saves the plan now and creates the role, instance profile and runtime permissions during deployment preparation.",
+                "An administrator can prepare the proposed names and permissions separately.",
             ),
             "existing": (
                 "Choose this if your IAM team has already provided an EC2 role and instance profile for this workload.",

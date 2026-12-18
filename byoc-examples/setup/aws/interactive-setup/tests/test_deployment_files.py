@@ -146,6 +146,7 @@ class DeploymentFilesTests(unittest.TestCase):
             with patch('final_deployment.finish_deployment') as finish:
                 self.assertEqual(main(['--deploy-from', str(moved)]), 0)
             self.assertEqual(finish.call_args.args[1], records)
+            self.assertEqual(finish.call_args.kwargs, {"inspect_only": True})
             executable = parent / 'fake wizard'
             executable.write_text('#!/bin/bash\nprintf "%s\\n" "$@"\n')
             executable.chmod(0o700)

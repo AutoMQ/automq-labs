@@ -114,6 +114,64 @@ class RequiredNetworkTests(unittest.TestCase):
     def assert_ready(self, platform='IAAS'):
         self.assertEqual(self.inspect(platform), {'blockers': [], 'unverified': []})
 
+    def route53(self, ranges, *, rules=None, **overrides):
+        aws = NetworkInventory()
+        state = dict(aws.state('IAAS'), dns_mode='private', console_mode='new', console_deploy='IAAS',
+                     console_security_group={'CreateAtInstall': True}, transport=['tls'],
+                     terraform_groups={'cluster-sg': {}})
+        state.update(overrides)
+        ep = dict(aws.ec2, ServiceName='com.amazonaws.route53', VpcEndpointId='vpce-dns',
+                  Groups=[dict(GroupId='sg-route53')])
+        group = aws.group('sg-route53', ranges)
+        group['IpPermissions'].extend(rules or [])
+        aws.groups.append(group)
+        read = aws.read
+
+        def discover(service, action, *args):
+            self.assertTrue(action.startswith('describe-'))
+            value = read(service, action, *args)
+            if action == 'describe-vpc-endpoints':
+                value['VpcEndpoints'].append(ep)
+            return value
+
+        aws.read = discover
+        result = inspect_endpoints(aws, aws.vpc, ['subnet-console', 'subnet-kafka'], state)
+        return inspect_required_network(aws, state, result)
+
+    def test_route53_private_dns_blocks_console_even_with_nat_and_kafka_access(self):
+        from i18n import use_language
+        for lang in ('en', 'zh-CN'):
+            with use_language(lang):
+                result = self.route53(['10.1.0.0/24'], rules=[
+                    dict(IpProtocol='-1', UserIdGroupPairs=[dict(GroupId='sg-other')])])
+                issue, = result['blockers']
+                for part in ('443', 'Console', 'subnet-console', 'sg-route53', 'vpce-dns'):
+                    self.assertIn(part, issue['message'])
+                self.assertIn('describe-security-groups', issue['commands'][0])
+                self.assertFalse(result['unverified'])
+
+    def test_route53_matches_reused_groups_and_full_subnet_union(self):
+        rule = dict(IpProtocol='tcp', FromPort=443, ToPort=443,
+                    UserIdGroupPairs=[dict(GroupId='sg-client')])
+        clear = dict(blockers=[], unverified=[])
+        self.assertEqual(self.route53([], rules=[rule], console_security_group=dict(GroupId='sg-client'),
+                                     cluster_security_groups=[dict(GroupId='sg-client')], terraform_groups={}), clear)
+        self.assertEqual(self.route53(['10.1.0.0/24', '10.1.1.0/25', '10.1.1.128/25']), clear)
+        self.assertEqual(self.route53(['10.1.1.0/24'], transport=['plaintext']), clear)
+        public = self.route53([], dns_mode='public')
+        self.assertFalse(public['blockers'])
+        self.assertNotIn('vpce-dns', str(public))
+        issue, = self.route53(['10.1.1.0/24'])['blockers']
+        self.assertIn('Kafka', issue['message'])
+
+    def test_route53_partial_indirect_or_unknown_source_cannot_prove_denial(self):
+        for result in (self.route53(['10.1.0.0/24', '10.1.1.7/32']),
+                       self.route53([], rules=[dict(IpProtocol='-1', PrefixListIds=[dict(PrefixListId='pl-1')])]),
+                       self.route53(['10.1.0.0/24'], console_mode='existing'),
+                       self.route53([], console_deploy='K8S', deploy_type='K8S')):
+            self.assertFalse(result['blockers'])
+            self.assertTrue(result['unverified'])
+
     def test_ec2_checks_union_of_endpoint_security_group_rules_without_requiring_nat(self):
         self.assert_ready()
         self.assertFalse(any(operation == 'describe-nat-gateways' for operation, _ in self.aws.calls))

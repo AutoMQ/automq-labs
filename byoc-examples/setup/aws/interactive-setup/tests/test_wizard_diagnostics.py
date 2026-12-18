@@ -22,6 +22,18 @@ def read_events(root):
 
 
 class WizardDiagnosticTests(unittest.TestCase):
+    def test_uninstall_dns_is_not_anonymous_and_unknown_directories_stay_private(self):
+        from wizard_diagnostics import ACTIVE, terraform_step
+        report = Mock()
+        token = ACTIVE.set(report)
+        try:
+            for name in ('dns', 'dns-records', 'console-init', 'private-name'):
+                terraform_step(Path(name), 'show')
+                self.assertEqual(report.last_terraform_step,
+                                 ('other' if name == 'private-name' else name, 'show'))
+        finally:
+            ACTIVE.reset(token)
+
     def test_interrupt_and_resume_append_ordered_sessions_in_the_original_folder(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp) / 'deployment'

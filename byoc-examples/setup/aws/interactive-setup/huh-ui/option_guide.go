@@ -46,6 +46,9 @@ func (g *optionGuide) render(focus, width, height, offset int) (string, int, int
 	}
 	normal := lipgloss.NewStyle()
 	heading := normal.Bold(true)
+	if os.Getenv("NO_COLOR") == "" {
+		heading = heading.Foreground(lipgloss.Color("6"))
+	}
 	title := heading.Render(ansi.Truncate(g.Title, inner, "…"))
 	var lines []string
 	current := g.Entries[focus]

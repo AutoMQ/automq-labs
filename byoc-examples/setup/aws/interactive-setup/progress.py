@@ -9,6 +9,10 @@ from wizard_diagnostics import check
 @contextmanager
 def operation(show, label, interval=10, *, stage=None, service=None, action=None):
     with check(stage, service=service, action=action):
+        if stage == 'aws.read' and hasattr(type(show), 'discovery'):
+            with show.discovery(label):
+                yield
+            return
         if hasattr(show, "operation"):
             with show.operation(label, interval):
                 yield

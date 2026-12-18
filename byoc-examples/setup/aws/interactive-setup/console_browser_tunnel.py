@@ -24,13 +24,23 @@ HOP_HEADERS = {'connection', 'keep-alive', 'proxy-authenticate', 'proxy-authoriz
 TRANSPORT_ERRORS = (OSError, HTTPException, PreparationError)
 CLIENT_DISCONNECTS = (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, TimeoutError)
 RETRY_DELAY = 0.35
-PERMANENT_START_ERRORS = {'aws_credentials', 'kube_login', 'kube_access', 'kube_tls', 'missing_kubectl'}
+PERMANENT_START_ERRORS = {'aws_credentials', 'kube_login', 'kube_access', 'kube_tls', 'missing_kubectl', 'wrong_target'}
 
 
 def end_to_end_headers(headers):
     hop = HOP_HEADERS | {token.strip().lower() for name, value in headers
                          if name.lower() == 'connection' for token in value.split(',')}
     return [(name, value) for name, value in headers if name.lower() not in hop]
+
+
+class GuardedConnection(HTTPConnection):
+    # Check after connecting, before any signed bytes leave the gateway.
+    # A replacement listener cannot inherit an established TCP connection.
+    def connect(self):
+        super().connect()
+        if self.child.poll() is not None:
+            self.close()
+            raise ConnectionError('Console port forwarding ended')
 
 
 class Forward:
@@ -55,9 +65,16 @@ class Forward:
                                 or self.closed.wait(RETRY_DELAY)):
                             raise
                     else:
+                        self.child = None
+                        if isinstance(address, tuple):
+                            address, self.child = address
                         self.process, self.target = process, urlsplit(address)
                         break
-            return self.target, HTTPConnection(self.target.hostname, self.target.port, timeout=IO_TIMEOUT)
+            cls = GuardedConnection if self.child is not None else HTTPConnection
+            connection = cls(self.target.hostname, self.target.port, timeout=IO_TIMEOUT)
+            if self.child is not None:
+                connection.child = self.child
+            return self.target, connection
 
     def reset(self, target=None):
         with self.lock:
@@ -95,7 +112,7 @@ class Forward:
 
 
 class ConsoleGateway(ThreadingHTTPServer):
-    def __init__(self, start, *, range_size=RANGE_SIZE):
+    def __init__(self, start, *, range_size=RANGE_SIZE, management_port=None):
         self.closed = Event()
         self.range_size = range_size
         self.browser = Forward(start, self.closed)
@@ -107,7 +124,8 @@ class ConsoleGateway(ThreadingHTTPServer):
         self.cache = {}
         self.cache_bytes = 0
         self.cache_lock = Lock()
-        super().__init__(('127.0.0.1', 0), ConsoleRequest)
+        self.management = management_port is not None
+        super().__init__(('127.0.0.1', management_port or 0), ConsoleRequest)
 
     @property
     def origin(self):
@@ -236,6 +254,9 @@ class ConsoleRequest(BaseHTTPRequestHandler):
         self.response_started = False
         expected_host = f'127.0.0.1:{self.server.server_port}'
         origin = self.headers.get('Origin')
+        if self.server.management and (origin or not self.headers.get('Authorization')):
+            self.send_error(403)
+            return
         external_login_link = (self.command == 'GET' and self.path in ('/', '/auth/login')
                                and self.headers.get('Sec-Fetch-Mode') == 'navigate')
         if (self.headers.get('Host') != expected_host or (origin and origin != self.server.origin)
@@ -249,7 +270,8 @@ class ConsoleRequest(BaseHTTPRequestHandler):
             self.send_error(400)
             return
         try:
-            if self.command == 'GET' and ASSET_PATH.fullmatch(self.path) and not self.headers.get('Range'):
+            if (not self.server.management and self.command == 'GET' and ASSET_PATH.fullmatch(self.path)
+                    and not self.headers.get('Range')):
                 status, headers, data = self.server.asset(self.path)
                 self.respond(status, headers, len(data))
                 self.wfile.write(data)
@@ -263,6 +285,9 @@ class ConsoleRequest(BaseHTTPRequestHandler):
             # Read only the advertised body, never to EOF on that socket.
             body = self.request_body(length) if length else None
             with self.server.browser.request(self.command, self.path, headers, body) as response:
+                if self.server.management and 300 <= response.status < 400:
+                    self.send_error(502)
+                    return
                 try:
                     self.respond(response.status, end_to_end_headers(response.getheaders()))
                 except CLIENT_DISCONNECTS:
@@ -288,8 +313,8 @@ class ConsoleRequest(BaseHTTPRequestHandler):
 
 
 @contextmanager
-def browser_gateway(start, *, range_size=RANGE_SIZE):
-    gateway = ConsoleGateway(start, range_size=range_size)
+def browser_gateway(start, *, range_size=RANGE_SIZE, management_port=None):
+    gateway = ConsoleGateway(start, range_size=range_size, management_port=management_port)
     server = Thread(target=gateway.serve_forever, daemon=True)
     server.start()
     try:

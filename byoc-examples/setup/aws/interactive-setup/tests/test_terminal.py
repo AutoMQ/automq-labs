@@ -8,6 +8,7 @@ from pathlib import Path
 import pty
 import select
 import shlex
+import signal
 import struct
 import subprocess
 import sys
@@ -17,17 +18,63 @@ import time
 import unittest
 from unittest.mock import patch
 
+from rich.cells import cell_len
+from rich.text import Text
+
 SCRIPT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(SCRIPT))
 from core import SetupError
 from setup import UI, Wizard, main
 
 
+class StepProseTests(unittest.TestCase):
+    def test_callouts_keep_labels_and_hanging_indent_without_color(self):
+        from display import Display
+        from rich.console import Console
+
+        for tty, mono in ((True, False), (True, True), (False, False)):
+            with self.subTest(tty=tty, mono=mono):
+                stream = io.StringIO()
+                view = Display(Console(file=stream, width=36, force_terminal=tty, no_color=mono))
+                view.prose('• 自动发现 · 只读查询已有资源，选择 VPC 和子网。')
+                view.prose('  只向 AWS 上传 SSH 公钥。请备份本机私钥。')
+                view.prose('! Data retention · Keep the bucket after uninstall.')
+                view.prose('→ 下一步：检查原目录中的部署记录。')
+                raw = stream.getvalue()
+                if tty and not mono:
+                    for label, code in [('自动发现', 36), ('Data retention', 33), ('下一步', 32)]:
+                        self.assertIn(f'\033[1;{code}m{label}\033[0m', raw)
+                else:
+                    self.assertNotIn('\033', raw)
+                lines = Text.from_ansi(raw).plain.splitlines()
+                self.assertEqual([line[0] for line in lines if not line.startswith('  ')], ['•', '!', '→'])
+                self.assertGreater(len(lines), 3)
+                self.assertTrue(all(cell_len(line) <= 36 for line in lines))
+
+
+    def test_chinese_prose_wraps_without_splitting_english_or_touching_literal_output(self):
+        from display import Display
+        from rich.console import Console
+
+        paragraph = 'AutoMQ Console 是用来创建和管理 Kafka 集群的网页工具，运行在你的 AWS 账号中。'
+        for width in (32, 48, 80):
+            stream = io.StringIO()
+            display = Display(Console(file=stream, width=width, force_terminal=True, color_system=None))
+            display.prose(paragraph)
+            rows = stream.getvalue().splitlines()
+            self.assertTrue(all(cell_len(row) <= width for row in rows))
+            self.assertIn('Kafka', stream.getvalue())
+            self.assertNotEqual(rows[0].strip(), 'AutoMQ Console')
+            self.assertEqual(''.join(rows).replace(' ', ''), paragraph.replace(' ', ''))
+            display(paragraph)
+            self.assertEqual(stream.getvalue().splitlines()[-1], paragraph)
+
+
 class TerminalSession(unittest.TestCase):
-    def terminal(self, args, columns=80, no_color=False, extra_env=None):
+    def terminal(self, args, columns=80, no_color=False, extra_env=None, rows=32):
         master, slave = pty.openpty()
         self.addCleanup(os.close, master)
-        fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack('HHHH', 32, columns, 0, 0))
+        fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack('HHHH', rows, columns, 0, 0))
         env = dict(os.environ, TERM='xterm-256color', PYTHONPATH=str(SCRIPT))
         if no_color:
             env['NO_COLOR'] = '1'
@@ -298,6 +345,68 @@ except SetupError as error:
                     self.assertEqual(wizard.file('Certificate path'), (literal if value == str(literal) else path, 'fixture'))
 
 
+class WelcomeTests(TerminalSession):
+    def test_welcome_fits_and_restores_the_terminal_before_step_one(self):
+        for language, title, prompt, first, choice in (
+            ('en', 'AutoMQ AWS setup wizard', 'Press Enter to start setup', 'Step 1', 'Discover AWS resources'),
+            ('zh-CN', 'AutoMQ AWS 安装向导', '按 Enter 开始配置', '第 1 步', '自动发现（有只读权限时推荐）'),
+        ):
+            for columns in (80, 48, 40):
+                with self.subTest(language=language, columns=columns), tempfile.TemporaryDirectory() as folder:
+                    target = Path(folder) / 'out'
+                    process, expect, send, output = self.terminal([
+                        str(SCRIPT / 'setup.py'), '--lang', language, '--ui', 'plain', '--output', str(target),
+                    ], columns=columns, rows=24, extra_env={'COLUMNS': str(columns), 'LINES': '24'})
+                    expect('\x1b[?1049h')
+                    expect(title)
+                    expect(prompt)
+                    self.assertFalse(target.exists())
+                    if columns == 80:
+                        labels = (('导出 Terraform 配置 · 无需 AWS 权限', '由向导部署 · 需要 AWS 权限')
+                                  if language == 'zh-CN' else
+                                  ('Export Terraform files · No AWS access needed', 'Let the wizard deploy · AWS access required'))
+                        for label in labels:
+                            self.assertIn(('\x1b[1;36m' + label + '\x1b[0m').encode(), output)
+                        self.assertIn(('\x1b[1;32m→ ' + prompt).encode(), output)
+                        self.assertNotIn('┬─'.encode(), output)
+                        self.assertNotIn(('欢迎使用' if language == 'zh-CN' else 'Welcome to').encode(), output)
+                        handoff = ('交给管理员，或获得 AWS 权限后自行部署' if language == 'zh-CN'
+                                   else 'to an administrator, or deploy with AWS permissions.')
+                        self.assertIn(handoff, ' '.join(Text.from_ansi(output.decode()).plain.split()))
+                    self.assertIn(b'\x1b[1;34m', output)
+                    page = Text.from_ansi(output.decode()).plain
+                    rows = sum(max(1, (cell_len(line) + columns - 1) // columns) for line in page.splitlines())
+                    self.assertLessEqual(rows, 24, page)
+                    send(b'\r')
+                    expect('\x1b[?1049l')
+                    expect(first)
+                    expect('> ')
+                    step = output.decode().split('\x1b[?1049l', 1)[1]
+                    visible = Text.from_ansi(step).plain
+                    self.assertIn('1. ' + choice, visible)
+                    self.assertIn('2. ' + ('手动填写' if language == 'zh-CN' else 'Enter resources manually'), visible)
+                    if language == 'zh-CN':
+                        self.assertIn('\x1b[1;32m推荐\x1b[0m', step)
+                        self.assertIn('当前值或默认值：' + choice, ''.join(visible.split()))
+                    self.assertEqual(output.count(prompt.encode()), 1)
+                    self.assertNotIn(b'\x1b[3J', output)
+                    process.send_signal(signal.SIGINT)
+                    self.assertEqual(process.wait(timeout=5), 130)
+
+    def test_cancel_welcome_restores_terminal_without_starting_setup(self):
+        with tempfile.TemporaryDirectory() as folder:
+            target = Path(folder) / 'out'
+            process, expect, send, output = self.terminal([
+                str(SCRIPT / 'setup.py'), '--ui', 'plain', '--output', str(target)], no_color=True)
+            expect('\x1b[?1049h')
+            expect('Press Enter to start setup')
+            process.send_signal(signal.SIGINT)
+            expect('\x1b[?1049l')
+            self.assertEqual(process.wait(timeout=5), 130)
+            self.assertNotIn(b'Step 1', output)
+            self.assertFalse(target.exists())
+
+
 class TerminalTests(unittest.TestCase):
     def test_introduction_precedes_output_creation(self):
         from display import Display
@@ -309,13 +418,18 @@ class TerminalTests(unittest.TestCase):
             display = Display(Console(file=stream, force_terminal=False, width=48))
 
             def cancel(prompt):
-                self.assertEqual(prompt.strip(), '按 Enter 开始')
+                self.assertEqual(prompt.strip(), '按 Enter 开始配置')
                 self.assertFalse(output.exists())
                 overview = stream.getvalue()
-                overview_text = ' '.join(overview.split())
-                for text in ('AWS AutoMQ 安装向导', '选择部署方式', 'AutoMQ Console', '无需 Console',
-                             '自行承担运维和治理', 'IAM 策略', '向导运行期间不可切换语言'):
-                    self.assertIn(text, overview_text)
+                overview_text = ''.join(overview.split())
+                for text in ('AutoMQ AWS 安装向导', '兼容 Apache Kafka', '导出 Terraform 配置 · 无需 AWS 权限',
+                             '使用流程', '推荐', '生成 Terraform 配置', '自行部署', '由向导部署',
+                             '需要 AWS 权限', '管理员', '确认', '首次使用 AutoMQ'):
+                    self.assertIn(text.replace(' ', ''), overview_text)
+                link = 'https://docs.automq.com/automq/what-is-automq/overview'
+                self.assertLess(overview.index('首次使用 AutoMQ'), overview.index(link))
+                self.assertNotIn('--lang', overview)
+                self.assertNotIn('bootstrap.servers', overview)
                 self.assertNotIn('BYOC', overview_text)
                 self.assertNotIn('Software', overview_text)
                 self.assertNotIn('\x1b', overview)
@@ -332,17 +446,23 @@ class TerminalTests(unittest.TestCase):
             completed = subprocess.run([sys.executable, str(SCRIPT / 'setup.py'), '--output', directory + '/out'],
                                        input='', capture_output=True, text=True, timeout=10)
         self.assertEqual(completed.returncode, 130)
-        self.assertLess(completed.stdout.index('AutoMQ setup on AWS'), completed.stdout.index('Step 1'))
-        overview_text = ' '.join(completed.stdout.split())
-        for text in ('Choose a deployment method', 'Deployment · Run locally or hand off',
-                     'Use AutoMQ Console on EC2 or EKS', 'Deploy Kafka directly to EKS with Helm, without Console',
-                     'manage operations and governance themselves', 'IAM policies',
-                     'You cannot switch languages while the wizard is running.'):
-            self.assertIn(text, overview_text)
+        self.assertLess(completed.stdout.index('AutoMQ AWS setup wizard'), completed.stdout.index('Step 1'))
+        overview = ' '.join(completed.stdout.split('Step 1')[0].split())
+        for text in ('Export Terraform files · No AWS access needed', 'Apache Kafka', 'How it works', 'recommendations',
+                     'Generate Terraform', 'deploy with AWS permissions', 'Let the wizard deploy', 'AWS access required',
+                     'administrator', 'supported', 'runs Terraform locally after you confirm deployment', 'New to AutoMQ?'):
+            self.assertIn(text, overview)
+        self.assertNotIn('bootstrap.servers', overview)
+        self.assertNotIn('Amazon S3', overview)
+        self.assertNotIn('Choose a deployment method', overview)
+        self.assertLess(overview.index('New to AutoMQ?'), overview.index('https://docs.automq.com/automq/what-is-automq/overview'))
         self.assertNotIn('BYOC', completed.stdout)
         self.assertNotIn('Software', completed.stdout)
-        self.assertIn('1. Discover and check AWS resources using this machine', completed.stdout)
-        self.assertIn('2. Plan manually and export (no cloud permissions required)', completed.stdout)
+        self.assertIn('1. Discover AWS resources (recommended with read access)', completed.stdout)
+        self.assertIn('2. Enter resources manually', completed.stdout)
+        self.assertEqual(completed.stdout.count('without AWS access'), 1)
+        self.assertIn('Deployment requires separate permissions and confirmation.', completed.stdout)
+        self.assertNotIn('cannot grant access', completed.stdout)
         self.assertNotIn('Press Enter to start', completed.stdout)
         self.assertNotIn('\x1b', completed.stdout)
 

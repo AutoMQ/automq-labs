@@ -14,9 +14,31 @@ def recommendation_label(label, condition=None):
     return tr('{0} (recommended)', label)
 
 
+def wal_options(ui, options, *, recommend_ebs=False, filesystems=()):
+    """Keep the menu, its selected value and F3 in sync without changing resource IDs."""
+    if any(key in ('EBSWAL', 'ebs') for key, _ in options):
+        ui.explain(tr('With EBS WAL, each Kafka node uses one 20 GiB EBS volume for its write-ahead log. '
+                      'Messages are stored long term in S3, so retaining more messages does not increase the WAL volume size.'))
+    ui.explain(tr('Write latency varies by workload. These figures are for reference only.'))
+    ebs = tr('P99 < 10 ms · one fixed 20 GiB volume per node')
+    s3 = tr('500 ms+ · no separate disk')
+    efs = tr('P50 20–50 ms · shared storage')
+    fsx = tr('P99 ≈ 10 ms · shared storage')
+    hints = {'EBSWAL': ebs, 'ebs': ebs, 'S3WAL': s3, 's3': s3,
+             'efs': efs, 'EFS_PROVISIONED': efs, 'fsx': fsx, 'ONTAP_V2': fsx}
+    if filesystems:
+        hints['FSWAL'] = (hints[filesystems[0][0]] if len(filesystems) == 1 else
+                          tr('EFS P50 20–50 ms · FSxN P99 ≈ 10 ms'))
+    rows = []
+    for key, label in options:
+        name = recommendation_label(label) if recommend_ebs and key in ('EBSWAL', 'ebs') else tr(label)
+        rows.append((key, f'{name} · {hints[key]}'))
+    return rows
+
+
 CONSOLE_ACCESS = {
     'How will you open Console?': (
-        'Choose how people or automation will reach Console. Kafka client access is configured separately.',
+        'This choice controls access to the Console web page or API. Kafka clients connect separately.',
         {
             'url': (
                 'Use this if your team already has a stable HTTPS address for this Console and can reach it from the network where it will be used.',
@@ -28,7 +50,7 @@ CONSOLE_ACCESS = {
             ),
             'local': (
                 'Choose this for a short trial from one computer that can reach the EKS API and has Kubernetes port-forward permission.',
-                'The wizard provides a kubectl port-forward command. Console opens on that computer while the connection is running, and access ends when you stop it.',
+                'For a new EKS trial, the wizard forwards the Console API while managing Kafka. Browser access uses a separate temporary connection. Kafka clients still need their own network access.',
             ),
             'private': (
                 'Choose this for direct access from a machine that can reach the private EC2 network on TCP 8080.',
@@ -58,9 +80,15 @@ CONSOLE_ACCESS = {
     ),
 }
 
-PREFLIGHT_MENU = 'How do you want to continue?'
+
+POLICY_GUIDE = (
+    'Choose this to review access with your AWS administrator.',
+    'The wizard shows the permissions by purpose and saves the full JSON file you can share.',
+)
 
 ACTION_GUIDES = {
+    'i. Review the read-only IAM policy before discovery': POLICY_GUIDE,
+    'i. View and save the read-only IAM policy': POLICY_GUIDE,
     'r. Refresh': (
         'Use this after the resource or its permissions have changed.',
         'The wizard queries the resource list again.',
@@ -96,6 +124,10 @@ ACTION_GUIDES = {
     'd. View technical details': (
         'Use this if you want to inspect the details before confirming.',
         'The wizard displays the details and waits for your decision.',
+    ),
+    'c. How to prepare this resource': (
+        'Use this if the resource list does not contain a suitable resource.',
+        'This prerequisite is managed outside the bundle. Ask the owner to prepare it, then refresh the list.',
     ),
     'c. Create a new resource': (
         'Use this if the resource list does not contain a suitable resource.',
@@ -152,7 +184,7 @@ def _localized_guides(language):
     guides = {tr(title): guide for title, guide in {**configuration, **deployment, **CONSOLE_ACCESS}.items()}
     actions = {tr(action): guide for action, guide in ACTION_GUIDES.items()}
     templates = [(title.split('{0}'), guide) for title, guide in guides.items() if '{0}' in title]
-    return guides, templates, actions, configuration[PREFLIGHT_MENU]
+    return guides, templates, actions
 
 
 @dataclass
@@ -175,15 +207,12 @@ class OptionGuide:
 
 
 def option_guide(title, options, actions=(), *, numbered=True):
-    guides, templates, action_guides, preflight = _localized_guides(current_language())
+    guides, templates, action_guides = _localized_guides(current_language())
     options = tuple(options)
-    if title == tr(PREFLIGHT_MENU) and any(identity == 'policy' for identity, _ in options):
-        guide = preflight
-    else:
-        guide = guides.get(title)
-        if guide is None:
-            guide = next((detail for (prefix, suffix), detail in templates
-                          if title.startswith(prefix) and title.endswith(suffix)), None)
+    guide = guides.get(title)
+    if guide is None:
+        guide = next((detail for (prefix, suffix), detail in templates
+                      if title.startswith(prefix) and title.endswith(suffix)), None)
     intro, guidance = guide or ('', {})
     action_details = {}
     for action in actions:

@@ -1,5 +1,4 @@
 """Resource preparation commands; no automatic cloud mutations."""
-import ipaddress
 import json
 import shlex
 from i18n import tr
@@ -19,10 +18,43 @@ def read_aws_list(aws, service, operation, field, *args, required=None, item_typ
     return rows
 
 
-def s3_bucket_choices(aws, *, excluded=(), region=None):
+def vm_subnet_coverage(aws, vpcs):
+    """Count candidate subnets per AZ. A partial inventory cannot rule out a VPC."""
+    result = aws.read('ec2', 'describe-subnets')  # AWS CLI aggregates all pages.
+    rows = result.get('Subnets') if isinstance(result, dict) else None
+    if not isinstance(rows, list) or result.get('NextToken'):
+        return {}
+    coverage = {vpc['VpcId']: {} for vpc in vpcs}
+    seen = set()
+    for row in rows:
+        vpc = row.get('VpcId') if isinstance(row, dict) else None
+        if not isinstance(vpc, str) or not vpc:
+            return {}
+        if vpc not in coverage or row.get('Ipv6Native') is True:
+            continue
+        subnet, zone, free = row.get('SubnetId'), row.get('AvailabilityZone'), row.get('AvailableIpAddressCount')
+        if (not all(isinstance(value, str) and value for value in (subnet, zone, row.get('CidrBlock')))
+                or subnet in seen or row.get('State') not in ('available', 'pending', 'unavailable')
+                or type(free) is not int or free < 0):
+            coverage.pop(vpc)  # Unknown, distinct from an empty set of zones.
+            continue
+        seen.add(subnet)
+        if row['State'] == 'available' and free:
+            zones = coverage[vpc]
+            zones[zone] = zones.get(zone, 0) + 1
+    return coverage
+
+
+def s3_bucket_choices(aws, *, excluded=(), region=None, ui=None):
+    from candidate_filter import inventory
     rows = read_aws_list(aws, 's3api', 'list-buckets', 'Buckets', required={'Name': str})
-    choices = [row for row in rows if row['Name'] not in excluded
-               and (region is None or not row.get('BucketRegion') or row['BucketRegion'] == region)]
+    def reason(row):
+        if row['Name'] in excluded:
+            return tr('Already used for another bucket purpose')
+        if region and row.get('BucketRegion') and row['BucketRegion'] != region:
+            return tr('Bucket in another Region')
+    choices = (inventory(ui, rows, reason, unknown=lambda row: not row.get('BucketRegion'))
+               if ui else [row for row in rows if not reason(row)])
     return sorted(choices, key=lambda row: (not bool(row.get('BucketRegion')), row['Name'])) if region else choices
 
 
@@ -82,6 +114,8 @@ def bucket_command(directory, state, *, name=None, purpose='data-bucket', record
 def sg_rules(state, filesystem=False):
     cidr = state['vpc']['CidrBlock']
     if filesystem:
+        if state.get('deploy_type') == 'K8S' and state.get('efs_node_source') and state['filesystem']['fileSystemType'] == 'EFS_PROVISIONED':
+            return [(2049, state['efs_node_source'], 'AutoMQ to file system')]
         ports = [2049] if state['filesystem']['fileSystemType']=='EFS_PROVISIONED' else [22,111,443,635,2049,4045,4046]
         return [(p,cidr,'AutoMQ to file system') for p in ports]
     client_cidrs = state.get('client_cidrs', ['0.0.0.0/0'])
@@ -115,16 +149,10 @@ def validate_sg(group, vpc, rules):
     if group['VpcId'] != vpc:
         raise SetupError(tr('The security group belongs to VPC {0}. Select a security group in deployment VPC {1}.',
                             group['VpcId'], vpc))
+    from candidate_filter import coverage
     missing = []
-    for port,cidr,purpose in rules:
-        matched = False
-        network = ipaddress.ip_network(cidr)
-        for rule in group.get('IpPermissions',[]):
-            if rule['IpProtocol'] not in ['tcp','6','-1']: continue
-            if rule['IpProtocol'] != '-1' and not rule.get('FromPort',0) <= port <= rule.get('ToPort',-1): continue
-            ranges = rule.get('IpRanges',[])
-            matched |= any(network.subnet_of(ipaddress.ip_network(x['CidrIp'])) for x in ranges)
-        if not matched:
+    for port, cidr, purpose in rules:
+        if not coverage(group.get('IpPermissions', []), port, cidr)[1]:
             missing.append(tr('TCP {0} from {1} ({2})', port, cidr, purpose))
     if missing:
         raise SetupError('\n'.join((

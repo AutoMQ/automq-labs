@@ -35,3 +35,20 @@ func TestOptionGuideOnShortMonochromeTerminal(t *testing.T) {
 	}
 	t.Fatal("the end of the explanation was unreachable")
 }
+
+func TestSelectRowsIncludesWrappedLabels(t *testing.T) {
+	req := request{Title: "Data bucket", Options: []option{
+		{Label: "Console-managed Kafka data bucket · Unavailable with Terraform on EC2"},
+		{Label: "Enter an existing Kafka data bucket name"},
+	}}
+	if rows := selectRows(req, 48); rows != 4 {
+		t.Fatalf("48-column menu needs four rows, got %d", rows)
+	}
+	if rows := selectRows(req, 100); rows != 3 {
+		t.Fatalf("wide menu needs three rows, got %d", rows)
+	}
+	req.Options = append(req.Options, make([]option, 12)...)
+	if rows := selectRows(req, 48); rows != 9 {
+		t.Fatalf("long menus should scroll, got %d rows", rows)
+	}
+}

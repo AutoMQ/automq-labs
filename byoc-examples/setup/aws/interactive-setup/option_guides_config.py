@@ -1,6 +1,37 @@
 """Option guidance for the wizard’s configuration menus."""
 
 GUIDES = {
+    'Customize resources': (
+        'Review your changes in the summary before saving.',
+        {
+            'schema': (
+                'Enable this if your applications use Schema Registry.',
+                'For EC2, check TCP 8081 access from your Kafka client networks.',
+            ),
+            'metrics_mode': (
+                'Select an existing AMP workspace or a Prometheus Remote Write destination.',
+                'Choose the authentication method your monitoring service requires.',
+            ),
+            'custom_tags': (
+                'Add tags required by your team before exporting the Kafka configuration.',
+                'Removing custom tags keeps the tags used to identify resources owned by this deployment.',
+            ),
+            'cancel': ('Return without making a change.', ''),
+        },
+    ),
+    'How should the deployment resources be prepared?': (
+        'This choice does not authorize deployment.',
+        {
+            'create': (
+                'Choose this for a new environment without dedicated resources.',
+                'Review the names and costs before saving. Terraform creates resources only after deployment approval.',
+            ),
+            'reuse': (
+                'Choose this when your team has prepared the resources.',
+                'Choose each resource from a list or enter its identifier. Terraform leaves these resources in place on uninstall.',
+            ),
+        },
+    ),
     'How should Kafka get its AWS role?': (
         'Kafka uses an IAM role to access the two S3 buckets selected for this deployment.',
         {
@@ -78,6 +109,13 @@ GUIDES = {
             ),
         },
     ),
+    'How should Console get its security group?': (
+        '',
+        {
+            'create': ('Choose this if you need a dedicated security group for this installation.', 'Terraform creates only the group for your final access method. For a public trial, only the approved IPv4 address can reach SSH and the web page.',),
+            'existing': ('Choose this if your AWS team already has a Console management security group.', 'Use the group that allows the management source to access SSH and the Console web interface.',),
+        },
+    ),
     'How will you prepare the Console security group?': (
         '',
         {
@@ -117,82 +155,31 @@ GUIDES = {
         '',
         {
             'automatic': (
-                'Choose this if your computer can use an AWS CLI identity with read access to the deployment account.',
-                'The wizard checks the identity and read access first, then discovers resources. You can enter values '
-                'manually where discovery is unavailable.',
+                'Use discovery when your AWS CLI can read resources in the target account.',
+                'The wizard checks the account and reads resource lists. Press i to review the policy first. Read access '
+                'does not authorize deployment.',
             ),
             'manual': (
-                'Choose this if your organization keeps AWS or Kubernetes credentials off the computer running the '
-                'wizard.',
-                'Enter resource values and confirm your own checks with the supplied instructions. You can still '
-                'export deployment files for someone with access to run.',
+                'Use manual entry if you cannot give this machine access to AWS or Kubernetes.',
+                'You can export Terraform inputs and IAM policies without the AWS CLI or kubectl. Ask an '
+                'administrator to verify the values with the supplied commands.',
             ),
         },
     ),
-    'How do you want to continue configuring AWS resources?': (
-        '',
-        {
-            'prepare': (
-                'Choose this to find out which checks your current AWS CLI identity can run.',
-                'The wizard reports denied reads and lets you review the policy or retry.',
-            ),
-            'policy': (
-                'Choose this to review access with your AWS administrator.',
-                'The wizard shows the permissions by purpose and saves the full JSON file you can share.',
-            ),
-            'current': (
-                'Choose this to continue with the access you already have.',
-                'Where AWS denies a query, request that permission or enter and verify the value yourself.',
-            ),
-            'manual': (
-                'Choose this to finish planning without granting the wizard AWS or Kubernetes access.',
-                'Enter and verify the resource details, then export deployment files and IAM policies for an operator with access.',
-            ),
-        },
-    ),
-    'Prepare read-only access': (
-        '',
-        {
-            'check': (
-                'Choose this when your current AWS CLI session is ready, even if you are unsure which reads it can '
-                'perform.',
-                'The wizard verifies the target account and runs read-only checks. It reports which checks can run '
-                'now and which need a selected resource.',
-            ),
-            'policy': (
-                'Choose this to see the policy before requesting access or to share it with your AWS administrator.',
-                'The wizard displays the policy JSON for the current platform and discovery options. Your '
-                'administrator can grant it to the AWS CLI role or user.',
-            ),
-            'features': (
-                'Choose this if you expect to look up optional resources such as existing S3 buckets or Route 53 '
-                'zones.',
-                'You choose the reads to include. The wizard rewrites the read-only policy so your administrator can '
-                'review one file.',
-            ),
-            'manual': (
-                'Choose this if your organization cannot grant read access to the wizard.',
-                'Enter and verify AWS resource values yourself for the rest of the configuration. You can still '
-                'export the deployment files.',
-            ),
-        },
-    ),
-    'How do you want to continue?': (
+    'How do you want to resolve the AWS check?': (
         '',
         {
             'retry': (
-                'Choose this after refreshing your AWS login or receiving the missing read permissions.',
-                'The wizard runs the read-only preflight again for this deployment.',
+                'Choose this after correcting the reported problem.',
+                'The wizard repeats the identity check before any other AWS reads.',
             ),
-            'policy': (
-                'Choose this to see the policy before requesting access or to share it with your AWS administrator.',
-                'The wizard displays the policy JSON for the current platform and discovery options. Your '
-                'administrator can grant it to the AWS CLI role or user.',
+            'vpc': (
+                'Use this if you know the VPC ID and IPv4 CIDR.',
+                'Enter and verify the VPC details yourself. Discovery stays on for other resources.',
             ),
-            'mixed': (
-                'Choose this when your AWS account is correct and you can supply the affected resources yourself.',
-                'The wizard asks you to enter and verify those values manually and keeps discovery for resource '
-                'groups whose checks passed.',
+            'current': (
+                'Choose this to continue with the access you already have.',
+                'Where available, enter details manually. Other required checks still need read access.',
             ),
             'manual': (
                 'Choose this if your organization cannot grant read access to the wizard.',
@@ -261,20 +248,19 @@ GUIDES = {
         '',
         {
             'new': (
-                'Choose this when the AWS environment needs its first AutoMQ Console.',
-                'The wizard asks for the environment installation command and prepares Console and Kafka for the same '
+                'Choose this for a new environment if you want to manage Kafka in a browser.',
+                'Have the environment’s installation command ready. Console and Kafka will use the same '
                 'platform.',
             ),
             'existing': (
-                'Choose this if an installed Console already manages the AWS environment where this Kafka cluster '
-                'will run.',
-                'The wizard reads that environment’s settings from its installation command and submits the '
-                'Kafka creation request through the existing Console OpenAPI.',
+                'Choose this if your team already manages clusters in the target environment through Console.',
+                'Use that environment’s installation command to load its settings. You can add Kafka without '
+                'installing another Console.',
             ),
             'software': (
-                'Choose this if you need full control of the Kafka deployment and your team operates Kubernetes and Helm.',
-                'The wizard provides Helm configuration for EKS. Your team takes on the operational and governance '
-                'costs of upgrades, scaling, monitoring and access management.',
+                'Choose this if your team operates Kubernetes and Helm and wants to manage Kafka directly.',
+                'You get Helm configuration for EKS. Your team manages upgrades, scaling, monitoring and '
+                'access.',
             ),
         },
     ),
@@ -323,9 +309,8 @@ GUIDES = {
         },
     ),
     'Select VPC': (
-        'Match the VPC ID to the deployment account and Region. If Kafka runs on EKS, use the cluster’s VPC. The '
-        'wizard checks the VPC status and both DNS settings, then uses the VPC to find subnets, security groups and '
-        'related resources.',
+        'Choose the VPC for Kafka. For EC2, counts include available subnets with a free IPv4 address. '
+        'They do not guarantee enough IPs or network access. If you reuse Console, confirm it manages this VPC.',
         {},
     ),
     'How many availability zones should the Kafka cluster run in?': (
@@ -352,8 +337,8 @@ GUIDES = {
                 'needs throughput sizing.',
             ),
             'plan': (
-                'Choose this when you have expected peak write, read and replay rates and want a capacity estimate '
-                'before deploying.',
+                'Use workload sizing if you know your peak write and read rates. Count concurrent replay '
+                'separately from normal reads.',
                 'The wizard uses those rates, WAL and availability zones to calculate candidate instance types and '
                 'node counts.',
             ),
@@ -488,16 +473,29 @@ GUIDES = {
         '',
         {
             'private': (
-                'Choose this if client networks can resolve names from a Route 53 private hosted zone or through your '
-                'private DNS forwarding.',
-                'Choose the private zone. With TLS enabled, provide a server certificate and its key for that Kafka '
+                'Use a Route 53 private hosted zone if clients can resolve Kafka names through an associated '
+                'VPC or private DNS forwarding.',
+                'For Terraform, choose private DNS. For TLS, prepare a certificate and key for the Kafka '
                 'domain.',
             ),
             'public': (
-                'Choose this if clients should look up the Kafka domain through public DNS and every Kafka workload '
-                'subnet has outbound internet access.',
+                'Public DNS requires outbound internet access from each Kafka subnet. AutoMQ Provider 0.4.10 '
+                'does not support this option.',
                 'AutoMQ manages the domain and Console requests the server certificate when TLS is enabled. Kafka '
                 'connectivity still depends on routes and security rules.',
+            ),
+        },
+    ),
+    'How should Kafka get a private hosted zone?': (
+        '',
+        {
+            'terraform': (
+                'Choose this to keep Kafka records separate from other services.',
+                'Terraform creates a billable private zone in the selected VPC after approval.',
+            ),
+            'reuse': (
+                'Choose a zone your team manages in this VPC.',
+                'Kafka needs permission to update records. Uninstall keeps the existing zone.',
             ),
         },
     ),
@@ -534,7 +532,7 @@ GUIDES = {
             ),
             'test': (
                 'Choose this for a short-lived trial without a certificate authority (CA) of your own.',
-                'The wizard generates and validates all server TLS files locally. Only test clients should trust the generated CA.',
+                'The wizard creates and checks the server certificate locally. For mTLS it also creates a separate client identity. Trust this CA only for testing.',
             ),
             'command': (
                 'Choose this when you still need a certificate signing request to send to your CA.',
@@ -608,29 +606,37 @@ GUIDES = {
         'This bucket stores Kafka data. If you bring your own bucket, choose one dedicated to Kafka in the deployment '
         'Region and confirm its lifecycle settings.',
         {
+            'terraform': (
+                'Choose this if you do not have a dedicated Kafka data bucket.',
+                'Terraform blocks public access and enables S3 encryption. Uninstall keeps the bucket and its data.',
+            ),
             'managed': (
-                'Choose this for a new deployment when Console may create and manage a bucket for Kafka data.',
+                'Use this only if Console will manage the bucket. For Terraform on EC2, supply a dedicated Kafka bucket instead.',
                 'Console creates the data bucket when it deploys Kafka. The preparation plan records the permissions '
                 'for Console and Kafka.',
             ),
             'existing': (
                 'Choose this when your team manages its own Kafka data bucket or has specific storage settings to '
                 'control.',
-                'Select or enter a bucket your team manages, or create one from the resource list. The wizard checks the selected bucket’s Region.',
+                'Select or enter the name of a dedicated bucket in the deployment Region. Terraform leaves this bucket under its current ownership.',
             ),
         },
     ),
     'Security group preparation': (
         '',
         {
+            'terraform': (
+                'Use this to create a dedicated security group with the displayed rules in Terraform.',
+                'Terraform creates the group only after you approve its plan. Use the same bundle for cleanup.',
+            ),
             'managed': (
-                'Choose this if Console can create a security group using the displayed ports and source ranges.',
+                'Use this only when Console can manage these rules. For Terraform on EC2, choose a verified group or use Terraform creation when available.',
                 'Console creates the group with those rules when deploying Kafka. The preparation plan includes the '
                 'required permissions.',
             ),
             'existing': (
                 'Choose this to manage the groups and their rules in your AWS account.',
-                'Select or enter existing groups in the deployment VPC, or create one from the resource list. Together the groups must allow the displayed ports and source ranges.',
+                'Select or enter existing groups in the deployment VPC. Together the groups must allow the displayed ports and source ranges.',
             ),
         },
     ),
@@ -643,6 +649,19 @@ GUIDES = {
         'Choose a group in the selected VPC that allows the management source range to reach TCP 22 and 8080. Console '
         'uses the selected group on its EC2 instance.',
         {},
+    ),
+    'How should Console get its SSH key pair?': (
+        '',
+        {
+            'create': (
+                'Use a separate key for this Console instead of sharing an administrator’s key.',
+                'Back up the private key on the deployment machine. Uninstall removes only the managed EC2 public key.',
+            ),
+            'existing': (
+                'Choose a key in this Region only if your team holds its private key.',
+                'Terraform references the key by name and leaves it in AWS after uninstall.',
+            ),
+        },
     ),
     'How will you provide the Console SSH key?': (
         '',
@@ -710,3 +729,5 @@ GUIDES = {
         {},
     ),
 }
+
+GUIDES['How will you enter AWS resources?'] = GUIDES['How should the wizard get your AWS resources?']

@@ -88,13 +88,13 @@ def _pod_request(pod, resource, units):
     return (requested + overhead).to_integral_value(rounding=ROUND_CEILING)
 
 
-def check_console_capacity(region, cluster, subnets):
+def console_capacity_by_zone(region, cluster, subnets, *, pools=None):
+    """One snapshot. None means a node fits, an empty tuple means none is schedulable."""
     from deployment_preparation import (CHECK_PROCESS_TIMEOUT, KUBECTL_CHECK_TIMEOUT, PreparationError,
                                         missing_tolerations, ready_schedulable_node, run, verify_eks_api)
 
     zones = sorted({subnet['AvailabilityZone'] for subnet in subnets})
     requests = console_resource_requests()
-    recovery = tr('Choose a subnet in an availability zone with enough capacity, or ask the EKS administrator to free resources or add a node and retry.')
     try:
         with tempfile.TemporaryDirectory(prefix='automq-console-nodes-') as temp:
             config = Path(temp) / 'kubeconfig'
@@ -103,35 +103,148 @@ def check_console_capacity(region, cluster, subnets):
             selector = 'topology.kubernetes.io/zone in (' + ','.join(zones) + ')'
             raw = run([*command, 'get', 'nodes', '-l', selector, '-o', 'json'],
                       timeout=CHECK_PROCESS_TIMEOUT, env=env)
-            candidates = {
-                node['metadata']['name']: node['status']['allocatable']
-                for node in _list_items(raw)
-                if node['metadata'].get('labels', {}).get('topology.kubernetes.io/zone') in zones
-                and ready_schedulable_node(node) and not missing_tolerations(node.get('spec', {}).get('taints', []), ())
-            }
-            if not candidates:
-                raise SetupError(tr('No Ready node in the selected availability zones can accept a Console Pod ({0}).', ', '.join(zones)),
-                                 recovery=(recovery,))
-            raw = run([*command, 'get', 'pods', '--all-namespaces', '-o', 'json'],
-                      timeout=CHECK_PROCESS_TIMEOUT, env=env)
-        remaining = {name: [_quantity(row['cpu'], 1000), _quantity(row['memory']), _quantity(row['pods'])]
-                     for name, row in candidates.items()}
-        for pod in _list_items(raw):
-            node = pod['spec'].get('nodeName')
-            if node in remaining and pod.get('status', {}).get('phase') not in ('Succeeded', 'Failed'):
-                remaining[node][0] -= _pod_request(pod, 'cpu', 1000)
-                remaining[node][1] -= _pod_request(pod, 'memory', 1)
-                remaining[node][2] -= 1
-        cpu, memory = _quantity(requests['cpu'], 1000), _quantity(requests['memory'])
-        if any(free_cpu >= cpu and free_memory >= memory and slots >= 1
-               for free_cpu, free_memory, slots in remaining.values()):
-            return
+            candidates, node_zones = {}, {}
+            for node in _list_items(raw):
+                zone = node['metadata']['labels']['topology.kubernetes.io/zone']
+                if zone not in zones:
+                    continue
+                if not any(item['type'] == 'Ready' for item in node['status']['conditions']):
+                    raise ValueError('Missing Ready condition')
+                if ready_schedulable_node(node) and not missing_tolerations(node.get('spec', {}).get('taints', []), ()):
+                    name = node['metadata']['name']
+                    candidates[name] = node['status']['allocatable']
+                    node_zones[name] = zone
+            pods = []
+            if candidates:
+                pods = _list_items(run([*command, 'get', 'pods', '--all-namespaces', '-o', 'json'],
+                                       timeout=CHECK_PROCESS_TIMEOUT, env=env))
+            capacity = _free_capacity(candidates, node_zones, zones, requests, pods)
+            if pools is not None and any(v is not None for v in capacity.values()):
+                # Refresh only a previously available Karpenter inventory, under this same context.
+                try:
+                    live = json.loads(run([*command, 'get', 'nodepools.karpenter.sh', '-o', 'json'],
+                                          timeout=CHECK_PROCESS_TIMEOUT, env=env))
+                    if (not live.get('metadata', {}).get('continue') and isinstance(live['items'], list)
+                            and all(isinstance(pool, dict) for pool in live['items'])):
+                        pools['items'] = live['items']
+                except (PreparationError, AttributeError, KeyError, TypeError, ValueError):
+                    pass  # Incomplete evidence cannot rule out scale-out.
+            return capacity
     except PreparationError:
         raise SetupError(tr('Could not read nodes and Pods in EKS cluster {0} to verify Console capacity.', cluster['name']),
                          recovery=(tr('Check that kubectl can reach this EKS cluster and the Kubernetes identity can list nodes and Pods across all namespaces. Then retry the selection.'),)) from None
     except (AttributeError, DecimalException, KeyError, TypeError, ValueError):
         raise SetupError(tr('EKS cluster {0} did not return usable node and Pod resource data.', cluster['name']),
                          recovery=(tr('Retry after the EKS administrator checks the node and Pod resource data.'),)) from None
+
+
+def _free_capacity(candidates, node_zones, zones, requests, pods):
+    remaining = {name: [_quantity(row['cpu'], 1000), _quantity(row['memory']), _quantity(row['pods'])]
+                 for name, row in candidates.items()}
+    for pod in pods:
+        node = pod['spec'].get('nodeName')
+        if node in remaining and pod.get('status', {}).get('phase') not in ('Succeeded', 'Failed'):
+            remaining[node][0] -= _pod_request(pod, 'cpu', 1000)
+            remaining[node][1] -= _pod_request(pod, 'memory', 1)
+            remaining[node][2] -= 1
+    cpu, memory = _quantity(requests['cpu'], 1000), _quantity(requests['memory'])
+    shortages = {zone: set() for zone in zones}
+    for name, (free_cpu, free_memory, slots) in remaining.items():
+        zone = node_zones[name]
+        if shortages[zone] is None:
+            continue
+        if free_cpu >= cpu and free_memory >= memory and slots >= 1:
+            shortages[zone] = None
+            continue
+        if free_cpu < cpu:
+            shortages[zone].add(tr('{0} CPU', requests['cpu']))
+        if free_memory < memory:
+            shortages[zone].add(tr('{0} memory', requests['memory']))
+        if slots < 1:
+            shortages[zone].add(tr('one free Pod slot'))
+    return {zone: None if missing is None else tuple(sorted(missing)) for zone, missing in shortages.items()}
+
+
+def console_blocked_zones(aws, cluster, zones, subnets, pools):
+    """Exclude only zones ruled out by both known capacity sources. Unknown stays selectable."""
+    from deployment_preparation import missing_tolerations
+    from eks import _nodepool_requirements, _karpenter_allows, karpenter_cpu_limit, cpu_quantity
+
+    if not zones or not pools.get('items'):
+        return set()
+    requests = console_resource_requests()
+    cpu, memory = cpu_quantity(requests['cpu']), _quantity(requests['memory'])
+    blocked = set(zones)
+    try:
+        for pool in pools['items']:
+            template = pool['spec']['template']
+            if missing_tolerations(template['spec'].get('taints', []), ()):
+                continue
+            if 'cpu' in pool['spec'].get('limits', {}):
+                used = cpu_quantity(pool['status']['resources']['cpu'])
+                if karpenter_cpu_limit(pool) - used < cpu:
+                    continue
+            rules = _nodepool_requirements(template)
+            for zone in tuple(blocked):
+                labels = {'topology.kubernetes.io/zone': zone, 'kubernetes.io/os': 'linux'}
+                if all(_karpenter_allows(rule, labels[rule['key']]) for rule in rules if rule['key'] in labels):
+                    blocked.discard(zone)
+        if not blocked:
+            return set()
+
+        args = ('--cluster-name', cluster['name'])
+        result = aws.read('eks', 'list-nodegroups', *args)
+        names = result['nodegroups']
+        if result.get('nextToken') or result.get('NextToken') or not isinstance(names, list) or not 0 < len(names) <= 20:
+            return set()
+        az = {s['SubnetId']: s['AvailabilityZone'] for s in subnets}
+        by_zone = {zone: set() for zone in blocked}
+        for name in names:
+            group = aws.read('eks', 'describe-nodegroup', *args, '--nodegroup-name', name)['nodegroup']
+            if group['clusterName'] != cluster['name'] or group['nodegroupName'] != name or group['status'] != 'ACTIVE':
+                return set()
+            if any(t['effect'] in ('NO_SCHEDULE', 'NO_EXECUTE') for t in group.get('taints', [])):
+                continue
+            if not group.get('subnets') or not group.get('instanceTypes'):
+                return set()
+            # On a single-zone recheck, unlisted subnets might also be in that zone.
+            covered = {az.get(i) for i in group['subnets']}
+            for zone, types in by_zone.items():
+                if zone in covered or None in covered:
+                    types.update(group['instanceTypes'])
+        types = set().union(*by_zone.values())
+        if types:
+            # Optional read, never require a new permission to configure Console.
+            response = aws.read('ec2', 'describe-instance-types', '--instance-types', *sorted(types))
+            sizes = {i['InstanceType']: (i['VCpuInfo']['DefaultVCpus'], i['MemoryInfo']['SizeInMiB'])
+                     for i in response['InstanceTypes']}
+            if response.get('NextToken') or sizes.keys() != types:
+                return set()
+            for zone, candidates in by_zone.items():
+                # EKS reserves memory for the host. A 4 GiB machine cannot satisfy a 4 GiB request.
+                if any(sizes[t][0] >= cpu and sizes[t][1] * 1024 ** 2 > memory for t in candidates):
+                    blocked.discard(zone)
+        return blocked
+    except (SetupError, KeyError, ValueError, TypeError, AttributeError, DecimalException):
+        return set()
+
+
+def console_zone_reason(zone, missing):
+    if not missing:
+        return tr('{0} · No Ready node can accept the Console Pod', zone)
+    return tr('{0} · No single node meets all of these requirements: {1}', zone, ', '.join(missing))
+
+
+def check_console_capacity(region, cluster, subnets, *, each_zone=False):
+    capacity = console_capacity_by_zone(region, cluster, subnets)
+    zones = [zone for zone, missing in capacity.items() if missing is not None]
+    if capacity and (not zones or (not each_zone and len(zones) < len(capacity))):
+        return
+    recovery = tr('Choose a subnet in an availability zone with enough capacity, or ask the EKS administrator to free resources or add a node and retry.')
+    if all(not capacity[zone] for zone in zones):
+        raise SetupError(tr('No Ready node in the selected availability zones can accept a Console Pod ({0}).', ', '.join(zones)),
+                         recovery=(recovery,))
+    requests = console_resource_requests()
     raise SetupError(tr('No node in the selected availability zones ({0}) has {1} CPU, {2} memory and a Pod slot left for Console.',
                         ', '.join(zones), requests['cpu'], requests['memory']), recovery=(recovery,))
 
@@ -151,7 +264,7 @@ def check_efs_driver(region, cluster):
                          recovery=(tr('Check access to the EKS API and permission to read CSIDriver resources. Install the AWS EFS CSI driver if it is missing, then retry.'),)) from None
 
 
-def generate_eks_console(directory,state):
+def generate_eks_console(directory,state, *, native_only=False):
     from eks import ebs_storage_class
 
     cluster=state['console_eks']; name='automq-console'; storage=f'automq-setup-{state["name"]}-console-gp3'
@@ -175,7 +288,8 @@ def generate_eks_console(directory,state):
     if efs:
         (directory/'console-storageclass.json').unlink(missing_ok=True)
         write_private(directory/PLAN, efs)
-        write_private(directory/SCRIPT, standalone_source())
+        if not native_only:
+            write_private(directory/SCRIPT, standalone_source())
     else:
         for filename in (PLAN, SCRIPT):
             (directory / filename).unlink(missing_ok=True)
@@ -199,7 +313,12 @@ def generate_eks_console(directory,state):
             'alb': {'scheme': 'internal', 'protocol': 'HTTPS', 'certificateArn': access['certificate'],
                     'subnetIds': access['subnets'], 'inboundCidrs': access['sources']},
         }
+    if native_only:
+        from native_storage import console_volume
+        console_volume(chart, values, sc, efs, namespace)
     write_private(directory/'console-values.json',values)
+    if native_only:
+        return
     eks_install_entry(directory, state['home']['region'], cluster, namespace=namespace,
                       efs_volume=values['persistence'].get('volumeName'))
     access_entry(directory, state['home']['region'], cluster, namespace)

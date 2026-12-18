@@ -31,6 +31,31 @@ class ReadinessTests(unittest.TestCase):
     def advance(self, seconds):
         self.now += seconds
 
+    def test_deployment_deadline_includes_listener_read_and_last_sleep(self):
+        from cluster_readiness import WAIT_SECONDS
+        self.assertEqual(WAIT_SECONDS, 600)
+        def slow(method, path, *, timeout, **kwargs):
+            self.assertLessEqual(timeout, min(30, 600 - self.now))
+            if path.endswith('/endpoints'):
+                self.advance(timeout)
+                return {'list': [self.endpoint]}
+            if self.now < 590:
+                return dict(self.receipt, state='Creating')
+            self.advance(9)
+            return dict(self.receipt, state='Running')
+        self.client.request.side_effect = slow
+        self.assertIsNone(wait_for_endpoints(self.ui, self.client, self.receipt, WAIT_SECONDS))
+        self.assertEqual(self.now, 600)
+        self.assertEqual(self.client.request.call_args.kwargs['timeout'], 1)
+
+    def test_late_second_listener_required_before_success(self):
+        self.client.request.side_effect = [dict(self.receipt, state='Running'), {'list': [self.endpoint]},
+                                           dict(self.receipt, state='Running'),
+                                           {'list': [self.endpoint, dict(self.endpoint, protocol='SSL')]}]
+        result = wait_for_endpoints(self.ui, self.client, self.receipt, 600, expected_protocols={'SSL', 'PLAINTEXT'})
+        self.assertEqual(len(result[1]), 2)
+        self.assertEqual(self.now, 10)
+
     def test_eventual_status_and_listener_publication(self):
         ready = dict(self.receipt, state='Running')
         self.client.request.side_effect = [None, CMPRequestError('HTTP 503', True),

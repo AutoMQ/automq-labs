@@ -1135,6 +1135,41 @@ def cpu_quantity(value):
     return capacity
 
 
+def console_scale_zones(evidence, cluster):
+    """Hints only. Console has zone affinity and no Kafka tolerations."""
+    from deployment_preparation import missing_tolerations
+
+    if not evidence or evidence.get('clusterArn') != cluster['arn']:
+        return set()
+    classes = {row['metadata']['name']: row.get('status', {}).get('subnets', [])
+               for row in evidence.get('nodeclasses', {}).get('items', [])}
+    possible = set()
+    for pool in evidence.get('nodepools', {}).get('items', []):
+        template = pool.get('spec', {}).get('template', {})
+        spec = template.get('spec', {})
+        try:
+            if missing_tolerations(spec.get('taints', []), ()):
+                continue
+            if 'cpu' in pool['spec'].get('limits', {}):
+                used = cpu_quantity(pool['status']['resources']['cpu'])
+                if used >= karpenter_cpu_limit(pool):
+                    continue
+            reference = spec.get('nodeClassRef', {})
+            if reference.get('kind', 'EC2NodeClass') != 'EC2NodeClass':
+                continue
+            rules = _nodepool_requirements(template)
+            for subnet in classes.get(reference.get('name'), []):
+                zone = subnet.get('zone')
+                labels = {'topology.kubernetes.io/zone': zone, 'kubernetes.io/os': 'linux'}
+                if zone and all(_karpenter_allows(rule, labels[rule['key']])
+                                for rule in rules if rule['key'] in labels):
+                    possible.add(zone)
+        except (KeyError, TypeError, ValueError, SetupError):
+            # Incomplete or unsupported pool evidence cannot establish scale-out.
+            continue
+    return possible
+
+
 def karpenter_cpu_limit(pool):
     cpu = pool.get('spec', {}).get('limits', {}).get('cpu')
     if cpu is None:

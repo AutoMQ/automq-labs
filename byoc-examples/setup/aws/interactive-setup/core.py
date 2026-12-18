@@ -58,7 +58,7 @@ class AWSReadError(SetupError):
             recovery = [tr('Verify the AWS CLI identity with aws sts get-caller-identity. If the identity is correct, ask an AWS administrator to check the denied action.')]
             if self.action:
                 recovery.append(tr('Ask the AWS administrator for {0} on the applicable resources.', self.action))
-        elif code in ('ExpiredToken', 'ExpiredTokenException'):
+        elif code in ('ExpiredToken', 'ExpiredTokenException', 'SSOSessionExpired'):
             self.reason = 'expired'
             message = tr('The AWS session used by the wizard has expired.')
             recovery = [tr('Sign in using your usual AWS CLI method. Restart the wizard if the credentials or AWS profile supplied at launch have changed.')]
@@ -217,19 +217,21 @@ def parse_home(command):
 class AWS:
     ALLOWED = {
         'sts': {'get-caller-identity'},
+        'cloudtrail': {'lookup-events'},
         'ec2': {'describe-vpcs', 'describe-vpc-attribute', 'describe-subnets',
                 'describe-route-tables', 'describe-vpc-endpoints', 'describe-nat-gateways', 'describe-availability-zones',
-                'describe-security-groups', 'describe-images',
+                'describe-security-groups', 'describe-network-interfaces', 'describe-images',
                 'describe-instance-types', 'describe-launch-template-versions', 'describe-instance-type-offerings', 'describe-instances', 'describe-key-pairs'},
-        'iam': {'list-roles', 'get-role', 'list-instance-profiles-for-role',
+        'iam': {'list-roles', 'get-role', 'get-instance-profile', 'list-instance-profiles-for-role',
                 'list-attached-role-policies', 'get-open-id-connect-provider'},
-        'route53': {'list-hosted-zones-by-vpc', 'get-hosted-zone', 'list-tags-for-resource', 'list-tags-for-resources'},
+        'route53': {'list-hosted-zones-by-vpc', 'get-hosted-zone', 'list-tags-for-resource', 'list-tags-for-resources', 'list-resource-record-sets'},
         'ssm': {'get-parameter'},
         's3api': {'list-buckets', 'get-bucket-location', 'get-bucket-lifecycle-configuration', 'get-bucket-tagging'},
         'eks': {'list-clusters', 'describe-cluster', 'list-nodegroups', 'describe-nodegroup', 'list-addons', 'describe-addon', 'list-pod-identity-associations', 'describe-pod-identity-association', 'list-access-entries', 'describe-access-entry', 'list-associated-access-policies'},
         'amp': {'list-workspaces', 'describe-workspace'},
         'acm': {'describe-certificate'},
-        'efs': {'describe-file-systems', 'describe-access-points', 'describe-mount-targets'},
+        'efs': {'describe-file-systems', 'describe-access-points', 'describe-mount-targets',
+                'describe-mount-target-security-groups'},
     }
     def __init__(self, region, runner=subprocess.run):
         self.region, self.runner = region, runner
@@ -269,6 +271,8 @@ class AWS:
             if error_type is AWSReadError and error_code is None:
                 if stderr.strip().startswith('Unable to locate credentials.'):
                     error_code = 'NoCredentials'
+                elif re.search(r'\bsso\b.*\b(?:token|session)\b.*\bexpired\b', stderr, re.IGNORECASE):
+                    error_code = 'SSOSessionExpired'
                 elif stderr.strip().startswith('Could not connect to the endpoint URL:'):
                     error_code = 'EndpointConnectionError'
             raise error_type(service, operation, error_code, shlex.join(cmd))
@@ -291,7 +295,7 @@ def name_of(resource, default='-'):
                  and isinstance(tag.get('Value'), str)), default)
 
 
-def validate_vpc(aws, vpc):
+def validate_vpc(aws, vpc, *, retry_hint=None):
     vpc_id = vpc['VpcId']
     status = vpc.get('State')
     if status != 'available':
@@ -301,7 +305,7 @@ def validate_vpc(aws, vpc):
         recovery = tr('Retry the selection with an available VPC.')
         if status == 'pending':
             recovery = tr('Choose another VPC, or wait until AWS reports this VPC as available and retry the selection.')
-        raise SetupError(message, recovery=(recovery,),
+        raise SetupError(message, recovery=(retry_hint or recovery,),
                          details=(tr('Verify the VPC state with this read-only command.'), command))
 
     disabled = []
@@ -324,7 +328,7 @@ def validate_vpc(aws, vpc):
             lines.append(tr('AWS did not report the value of these DNS settings: {0}.', ', '.join(unknown)))
         raise SetupError('\n'.join(lines), recovery=(
             tr('In the AWS VPC settings, enable DNS resolution and DNS hostnames, or ask your network administrator to verify both settings.'),
-            tr('When both settings are enabled, retry the selection and choose this VPC again. You can also choose a different VPC that meets the requirements.'),
+            retry_hint or tr('When both settings are enabled, retry the selection and choose this VPC again. You can also choose a different VPC that meets the requirements.'),
         ), details=(tr('Use these read-only commands to check the DNS settings.'), *commands))
 
 
@@ -348,23 +352,32 @@ def validate_console_sg(group, vpc_id, source):
     if group['VpcId'] != vpc_id:
         raise SetupError(tr('Console security group {0} belongs to VPC {1}. Select a security group in the Console VPC {2}.',
                             group_id, group['VpcId'], vpc_id))
-    requested = ipaddress.ip_network(source)
-    def permits(rules, port, cidr):
-        for rule in rules:
-            protocol = rule['IpProtocol']
-            if protocol not in ('-1', 'tcp', '6'):
-                continue
-            if protocol != '-1' and not rule.get('FromPort', 65536) <= port <= rule.get('ToPort', -1):
-                continue
-            for value in rule.get('IpRanges', []):
-                if cidr.subnet_of(ipaddress.ip_network(value['CidrIp'])):
-                    return True
-        return False
-    missing = [str(port) for port in (22, 8080) if not permits(group['IpPermissions'], port, requested)]
+    from candidate_filter import coverage
+    missing = [str(port) for port in (22, 8080) if not coverage(group['IpPermissions'], port, source)[1]]
     if missing:
         raise SetupError(tr('Console security group {0} lacks an IPv4 inbound rule from {1} for TCP ports {2}. Console access could fail. Select another group with those rules, or ask your network administrator to add the rules and select this group again.',
                             group_id, source, ', '.join(missing)))
     return {'ingress': 'selected source covers TCP 22 and 8080', 'egress': 'requirements require user confirmation', 'connectivity': 'not verified'}
+
+
+def ec2_trust(role):
+    if not isinstance(role.get('AssumeRolePolicyDocument'), dict):
+        return None
+    statements = role['AssumeRolePolicyDocument'].get('Statement')
+    if isinstance(statements, dict):
+        statements = [statements]
+    if not isinstance(statements, list) or not all(isinstance(s, dict) for s in statements):
+        return None
+
+    def allows(s):
+        principal = s.get('Principal', {})
+        services = principal.get('Service', []) if isinstance(principal, dict) else []
+        actions = s.get('Action', [])
+        return (isinstance(services, (str, list)) and isinstance(actions, (str, list))
+                and s.get('Effect') == 'Allow' and
+                'ec2.amazonaws.com' in ([services] if isinstance(services, str) else services) and
+                'sts:AssumeRole' in ([actions] if isinstance(actions, str) else actions))
+    return any(allows(s) for s in statements)
 
 
 def validate_role(aws, role, show=None):
@@ -378,18 +391,7 @@ def validate_role(aws, role, show=None):
     if show and len(profiles) > 1:
         show(tr('AWS returned {0} instance profiles. CMP uses the first returned profile for this role ({1}). A new EC2 Console also uses this ARN.',
                 len(profiles), profiles[0]['Arn']))
-    trust = role.get('AssumeRolePolicyDocument', {})
-    statements = trust.get('Statement', [])
-    if isinstance(statements, dict):
-        statements = [statements]
-    def allows(s):
-        principal = s.get('Principal', {})
-        services = principal.get('Service', []) if isinstance(principal, dict) else []
-        actions = s.get('Action', [])
-        return (s.get('Effect') == 'Allow' and
-                'ec2.amazonaws.com' in ([services] if isinstance(services, str) else services) and
-                'sts:AssumeRole' in ([actions] if isinstance(actions, str) else actions))
-    if not any(allows(s) for s in statements):
+    if not ec2_trust(role):
         raise SetupError(
             tr('The trust policy of IAM role {0} needs an explicit Allow for ec2.amazonaws.com to use sts:AssumeRole. Select an EC2-compatible role, or ask your IAM administrator to review the trust policy before retrying.', name),
             details=(aws_command(aws.region, 'iam', 'get-role', '--role-name', name, '--query', 'Role.AssumeRolePolicyDocument'),),
@@ -542,17 +544,20 @@ def policies(state, *, phased=False):
     public_dns = state.get('dns_mode') == 'public'
     tls_enabled = 'tls' in state.get('transport', [])
     ec2_brokers = state.get('deploy_type') != 'K8S'
-    managed_broker_sg = ec2_brokers and not state.get('cluster_security_groups')
+    deferred = state.get('terraform_groups', {})
+    managed_broker_sg = ec2_brokers and not state.get('cluster_security_groups') and 'cluster-sg' not in deferred
     filesystem = state.get('filesystem') or {}
-    managed_sg = managed_broker_sg or (bool(filesystem) and not filesystem.get('securityGroups'))
+    managed_sg = managed_broker_sg or (bool(filesystem) and not filesystem.get('securityGroups') and 'fs-sg' not in deferred)
     managed_resource_types = ['instance', 'volume', 'key-pair', 'launch-template']
     if managed_sg:
         managed_resource_types.append('security-group')
+    pending_zone = bool(state['zone'].get('terraform_owner'))
+    zone_id = None if pending_zone else state['zone']['Id'].split('/')[-1]
     bindings = {
         '<account-id>': account, '<region>': region,
         '<ops-bucket>': state['home']['opsBucket']['bucketName'],
-        '<data-bucket>': state.get('data_bucket') or 'automq-data-*', '<zone-id>': state['zone']['Id'].split('/')[-1],
-        '<private-zone-id>': state['zone']['Id'].split('/')[-1],
+        '<data-bucket>': state.get('data_bucket') or 'automq-data-*', '<zone-id>': zone_id,
+        '<private-zone-id>': zone_id,
         '<vpc-arn>': prefix + 'vpc/' + state['vpc']['VpcId'],
         '<compute-subnet-arn>': [prefix + 'subnet/' + x['SubnetId'] for x in state.get('subnets', [state['subnet']])],
         '<user-security-group-arn>': [prefix + 'security-group/' + x['GroupId'] for x in state.get('cluster_security_groups', [])],
@@ -574,7 +579,7 @@ def policies(state, *, phased=False):
     if public_dns or tls_enabled:
         cluster_keys.append('TlsAssumeRole')
     # CMP requires these actions on the cluster role when validating TLS.
-    if not public_dns or tls_enabled:
+    if not pending_zone and (not public_dns or tls_enabled):
         cluster_keys.append('TlsDns')
     if state.get('metrics', {}).get('prometheusArn'): cluster_keys.append('amp')
     cluster = combine(cluster_modules, cluster_keys, bindings)
@@ -616,8 +621,77 @@ def policies(state, *, phased=False):
                 statement['Condition']['StringEquals']['ec2:CreateAction'] = 'CreateSecurityGroup'
         console_modules['eks-sg-tags'] = sg_tags
         console_keys.append('eks-sg-tags')
+    if pending_zone:
+        # The dns root emits the exact supplemental statements once AWS assigns the ID.
+        console_keys.remove('dns-private')
+    role = state.get('console_role', {})
+    if 'efs' in console_keys and (role.get('eks_managed') or role.get('terraform_managed')):
+        # CreateMountTarget passes no ENI tags. Check the VPC on the subnet at
+        # creation and on the ENI at deletion. Shared subnets and SGs may have another owner.
+        eni = prefix + 'network-interface/*'
+        network = f'arn:aws:ec2:{region}:*:'
+        vpc = {'ArnLike': {'ec2:Vpc': network + 'vpc/' + state['vpc']['VpcId']}}
+        rules = console_modules['efs']['Statement']
+        # CreateFileSystem does not support a resource ARN. Keep the required vendor tag.
+        filesystem_create = next(rule for rule in rules if rule['Sid'] == 'CreateEFS')
+        filesystem_create['Condition']['StringEquals']['aws:RequestedRegion'] = region
+        create = next(rule for rule in rules if rule['Sid'] == 'EFSMountTargetENI')
+        create.update(Action=['ec2:CreateNetworkInterface'], Resource=[eni, network + 'security-group/*'])
+        rules.extend([
+            dict(Sid='EFSMountTargetSubnet', Effect='Allow', Action=['ec2:CreateNetworkInterface'],
+                 Resource=[network + 'subnet/*'], Condition=vpc),
+            dict(Sid='EFSRemoveMountTargetENI', Effect='Allow', Action=['ec2:DeleteNetworkInterface'],
+                 Resource=[eni], Condition=vpc),
+        ])
     console = combine(console_modules, console_keys, bindings)
-    return cluster, group_policy_by_service(console)
+    from eks_console_rbac import local_console
+    if local_console(state):
+        for item in console['Statement']:
+            if isinstance(item['Action'], list):
+                item['Action'] = [a for a in item['Action'] if a not in
+                                  ('eks:ListAccessEntries', 'eks:DescribeAccessEntry', 'eks:ListAssociatedAccessPolicies')]
+        console['Statement'] = [item for item in console['Statement'] if item['Action']]
+    console = group_policy_by_service(console)
+    if role.get('eks_managed'):
+        roles = [state[k + '_role']['Arn'] for k in ('cluster', 'console')]
+        kept = []
+        for statement in console['Statement']:
+            actions = statement['Action']
+            if actions == 'iam:GetInstanceProfile' or 'iam:GetPolicy' in actions:
+                continue
+            if 'iam:GetRole' in actions:
+                statement['Resource'] = roles
+            if actions == 'iam:GetOpenIDConnectProvider':
+                if 'irsa' not in (state.get('cluster_binding'), state.get('console_binding')):
+                    continue
+                issuer = state['eks']['identity']['oidc']['issuer'].removeprefix('https://')
+                statement['Resource'] = f'arn:aws:iam::{account}:oidc-provider/{issuer}'
+            kept.append(statement)
+        # CMP 8.4.19 checks both action names at sign-in, even with inline
+        # policies and no EC2 profile. Scope each read to the dedicated name.
+        for action, kind in (('iam:GetPolicy', 'policy'), ('iam:GetInstanceProfile', 'instance-profile')):
+            kept.append(dict(Effect='Allow', Action=action,
+                             Resource=f"arn:aws:iam::{account}:{kind}/{role['RoleName']}"))
+        console['Statement'] = kept
+    if state.get('console_role', {}).get('terraform_managed'):
+        # Grant policy inspection only for the selected roles and their exact policies.
+        statements = []
+        for statement in console['Statement']:
+            actions = statement['Action']
+            if actions == 'iam:GetInstanceProfile':
+                statement['Resource'] = [state[k + '_role_profile']['Arn'] for k in ('cluster', 'console')]
+            elif 'iam:GetRole' in actions:
+                statement['Resource'] = [state[k + '_role']['Arn'] for k in ('cluster', 'console')]
+            elif 'iam:GetPolicy' in actions:
+                if not state.get('attached_policies'):
+                    continue
+                statement['Resource'] = sorted(set(state['attached_policies']))
+            statements.append(statement)
+        policy_name = state['console_role']['RoleName'] + '-compute'
+        statements.append(dict(Effect='Allow', Action=['iam:GetPolicy', 'iam:GetPolicyVersion'],
+                               Resource=f'arn:aws:iam::{account}:policy/{policy_name}'))
+        console['Statement'] = statements
+    return cluster, console
 
 
 def request_body(state):
@@ -747,15 +821,17 @@ def create_command(directory, state):
     ]))
 
 
-def export(directory, state):
+def export(directory, state, *, native_only=False):
     from deployment_layout import bundle_root, section_directory
     from saved_summary import extra_summary_settings
     cluster, console = policies(state)
     request = request_body(state)
     security = request['features']['security']
     test_ca_file = None
-    if (state.get('local_test_tls') and state.get('dns_mode') == 'private'
-            and 'tls' in state.get('transport', []) and 'mtls' not in state.get('auth', [])):
+    from certificates import using_test_tls
+    if state.get('local_test_tls') and not using_test_tls(state):
+        raise SetupError(tr('The test certificates no longer match your selection. Return to Server certificate and choose again.'))
+    if state.get('local_test_tls') and state.get('dns_mode') == 'private' and 'tls' in state.get('transport', []):
         from certificates import LOCAL_TEST_CA_FILE
 
         test_ca_file = LOCAL_TEST_CA_FILE
@@ -779,7 +855,7 @@ def export(directory, state):
         'listeners': state.get('listeners'), 'eks': state.get('eks', {}).get('name'),
         'sizingMode': state.get('sizing_mode'), 'peakBytesInMiBps': state.get('peak'),
         'peakBytesOutMiBps': state.get('read_peak'), 'peakReplayBytesOutMiBps': state.get('replay_peak'),
-        'dnsZone': state['zone']['Id'],
+        'dnsZone': state['zone'].get('Id'),
         'clusterRole': state['cluster_role']['Arn'], 'consoleRole': state['console_role']['Arn'],
         'consoleMode': state.get('console_mode'), 'consoleDeploy': state.get('console_deploy'),
         'configurationSummary': extra_summary_settings(state),
@@ -793,8 +869,14 @@ def export(directory, state):
         **({'manualVerification': {'status': 'operator-attested', 'checklist': 'manual-verification/README.md',
                                     'resources': list(state['manual_confirmations'])}}
            if state.get('manual_confirmations') else {}),
-        'cloudDeployment': 'snapshot before deployment', 'submission': 'sign locally, then submit from the wizard or transfer the signed bundle to a machine that reaches Console',
+        'cloudDeployment': 'snapshot before deployment', 'submission': 'Terraform' if native_only else 'sign locally, then submit from the wizard or transfer the signed bundle to a machine that reaches Console',
     })
+    if native_only:
+        if state.get('api_credentials'):
+            write_private(section_directory(directory, 'credentials') / 'cmp-credentials.json', state['api_credentials'])
+        for name, policy in (('cluster', cluster), ('console', console)):
+            write_private(bundle_root(directory) / 'iam' / (name + '-permissions.json'), policy)
+        return ()
     scripts = write_role_authorizations(directory, state, (cluster, console)) if bundle_root(directory) == directory else ()
     create_command(directory, state)
     return scripts
