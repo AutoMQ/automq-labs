@@ -14,8 +14,13 @@ from i18n import tr
 def execution_permissions(review, needs_installation):
     notes = []
     if needs_installation and review['consoleDeploy'] == 'K8S':
-        notes.append(tr('Install Console on EKS {0}, namespace {1}. The executing identity needs to reach the cluster and create the Kubernetes resources in the installation, including the storage class and Helm release.',
-                        review['consoleEksArn'], review.get('consoleNamespace', 'automq-console')))
+        target = review['consoleEksArn'], review.get('consoleNamespace', 'automq-console')
+        if review.get('consoleStorage'):
+            notes.append(tr('Install Console on EKS {0}, namespace {1}. The executing identity needs to reach the cluster and create the Kubernetes resources in the installation, including the persistent volume and Helm release.',
+                            *target))
+        else:
+            notes.append(tr('Install Console on EKS {0}, namespace {1}. The executing identity needs to reach the cluster and create the Kubernetes resources in the installation, including the storage class and Helm release.',
+                            *target))
     elif needs_installation:
         notes.append(tr('Install Console on EC2 in AWS account {0}, Region {1}. The executing AWS identity needs to launch the instance and pass the existing Console role {2} to EC2. Required actions include ec2:RunInstances and iam:PassRole.',
                         review['account'], review['region'], review['consoleRole']))
@@ -38,7 +43,9 @@ def verify_installation_access(review):
     arn = review['consoleEksArn']
     namespace = review.get('consoleNamespace', 'automq-console')
     cluster = {'name': arn.rsplit('/', 1)[-1], 'arn': arn}
-    resources = [('storageclasses.storage.k8s.io', []), ('secrets', ['-n', namespace]),
+    # With EFS the installer creates a static volume instead of the EBS StorageClass.
+    storage = 'persistentvolumes' if review.get('consoleStorage') else 'storageclasses.storage.k8s.io'
+    resources = [(storage, []), ('secrets', ['-n', namespace]),
                  ('statefulsets.apps', ['-n', namespace]), ('services', ['-n', namespace])]
     if review.get('consoleAccess', {}).get('mode') == 'ingress':
         resources.append(('ingresses.networking.k8s.io', ['-n', namespace]))
