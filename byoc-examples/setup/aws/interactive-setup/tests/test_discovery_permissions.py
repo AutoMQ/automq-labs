@@ -115,6 +115,8 @@ class DiscoveryPreflightTests(unittest.TestCase):
         self.aws.read.side_effect = read
         result = run_discovery_preflight(self.aws, ACCOUNT, 'IAAS', 'new')
         checks = {check['action']: check for check in result['checks']}
+        self.assertEqual(checks['ec2:DescribeKeyPairs']['status'], 'deferred')
+        self.assertNotIn('describe-key-pairs', [call.args[1] for call in self.aws.read.call_args_list])
         denied = checks['ec2:DescribeVpcs']
         self.assertEqual(denied['status'], 'failed')
         self.assertEqual(denied['code'], 'UnauthorizedOperation')
@@ -123,6 +125,22 @@ class DiscoveryPreflightTests(unittest.TestCase):
         self.assertEqual(checks['iam:ListRoles']['code'], 'UnexpectedResponse')
         self.assertEqual(checks['ssm:GetParameter']['status'], 'ready')
         self.assertEqual(result['failed_groups'], ['network', 'iam', 'ec2'])
+
+    def test_identity_failures_are_classified_by_evidence_not_cli_exit_code(self):
+        for message, expected in (
+            ('Error loading SSO Token: Token has expired', 'expired'),
+            ('Could not connect to the endpoint URL: https://example.invalid', 'connection'),
+            ('Unable to locate credentials.', 'credentials'),
+            ('An error occurred (AccessDenied) when calling GetCallerIdentity', 'denied'),
+            ('Unknown failure', 'other'),
+        ):
+            with self.subTest(expected=expected):
+                runner = Mock(return_value=Mock(returncode=255, stderr=message + ' fixture-private-text'))
+                result = run_discovery_preflight(AWS(REGION, runner), None, 'IAAS', 'new')
+                runner.assert_called_once()
+                self.assertEqual(result['checks'], [])
+                self.assertNotIn('fixture-private-text', repr(result))
+                self.assertEqual(result['identity_category'], expected)
 
     def test_wrong_account_or_unusable_identity_prevents_inventory_reads(self):
         other = '210987654321'

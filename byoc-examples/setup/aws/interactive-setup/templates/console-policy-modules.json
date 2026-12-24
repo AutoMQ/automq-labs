@@ -196,16 +196,6 @@
         ]
       },
       {
-        "Sid": "ReadSSM",
-        "Effect": "Allow",
-        "Action": [
-          "ssm:GetParameters"
-        ],
-        "Resource": [
-          "*"
-        ]
-      },
-      {
         "Sid": "RunNewCompute",
         "Effect": "Allow",
         "Action": [
@@ -840,7 +830,7 @@
           "ec2:DeleteNetworkInterface"
         ],
         "Resource": [
-          "*"
+          "arn:aws:ec2:<region>:*:*"
         ]
       },
       {

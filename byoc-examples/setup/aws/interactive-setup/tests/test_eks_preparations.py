@@ -95,6 +95,226 @@ class ConsoleCapacityTests(unittest.TestCase):
                     check_console_capacity('us-east-1', cluster(), [{'AvailabilityZone': 'us-east-1a'}])
 
 
+class ConsolePlacementTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.lines = []
+        self.answers = iter(())
+        self.w = AWSWizard(Path(temp.name) / 'draft', UI(lambda _: next(self.answers), self.lines.append))
+        self.w.delivery = True
+        rows = [dict(SubnetId=f'subnet-{kind}-{z}', AvailabilityZone='us-east-1' + z,
+                     State='available', AvailableIpAddressCount=20, VpcId='vpc-123', CidrBlock='10.0.0.0/24')
+                for kind in ('public', 'private') for z in 'abc']
+        self.w.state.update(configuration_mode='automatic', name='demo', account='123456789012',
+                            console_eks=cluster(), console_deploy='K8S', deploy_type='K8S', console_mode='new',
+                            home=dict(region='us-east-1'), vpc=dict(VpcId='vpc-123'), subnets=[rows[4]])
+        self.w.aws = MagicMock(region='us-east-1')
+        self.w.aws.read.return_value = dict(Subnets=rows)
+        def nat(aws, vpc, ids):
+            return [dict(subnetIds=[sid]) for sid in ids if 'public' in sid]
+        for guard in (patch('flows.validate_network'), patch('endpoints.inspect_eks_subnet_nat', side_effect=nat),
+                      patch('deployment_preparation.verify_eks_api', return_value={}),
+                      patch('subprocess.Popen', side_effect=AssertionError('unexpected subprocess'))):
+            guard.start()
+            self.addCleanup(guard.stop)
+        self.nodes = [ConsoleCapacityTests.node(z, 'us-east-1' + z, dict(cpu='2', memory='5Gi', pods='2'))
+                      for z in 'abc']
+        self.pods = [dict(spec=dict(nodeName='c', containers=[
+            dict(name='work', resources=dict(requests=dict(memory='2Gi')))]))]
+        def query(cmd, **kwargs):
+            if 'nodes' in cmd:
+                return json.dumps(dict(items=self.nodes))
+            self.assertIn('pods', cmd)
+            return json.dumps(dict(items=self.pods))
+        probe = patch('deployment_preparation.run', side_effect=query)
+        self.query = probe.start()
+        self.addCleanup(probe.stop)
+
+    def test_one_snapshot_then_final_check_and_default_ebs(self):
+        self.answers = iter(['', ''])
+        with use_language('zh-CN'):
+            self.w.console_eks_subnets()
+            self.w.console_storage()
+        self.assertEqual(self.w.state['console_eks_subnets'], self.w.state['subnets'])
+        self.assertNotIn('console_efs', self.w.state)
+        self.assertEqual(self.query.call_count, 4)
+        self.assertIn('topology.kubernetes.io/zone in (us-east-1a,us-east-1b,us-east-1c)', self.query.call_args_list[0].args[0])
+        self.assertIn('topology.kubernetes.io/zone in (us-east-1b)', self.query.call_args_list[2].args[0])
+        text = '\n'.join(self.lines)
+        self.assertIn('本次检查 6 项 · 可选 3 项 · 排除 3 项', text)
+        self.assertIn('us-east-1c · 单节点余量不足（需 4Gi 内存）', text)
+        self.assertIn('subnet-private-c', text)
+        self.assertNotIn('subnet-public-', text)
+
+    def test_all_zones_short_keep_private_subnets_and_recheck_selected_zone(self):
+        for node in self.nodes:
+            node['status']['allocatable']['memory'] = '3Gi'
+        self.nodes[2]['status']['allocatable']['pods'] = '1'
+        self.answers = iter([''])
+        with use_language('zh-CN'):
+            self.w.console_eks_subnets()
+        text = '\n'.join(self.lines)
+        self.assertIn('本次检查 6 项 · 可选 3 项 · 排除 3 项', text)
+        self.assertIn('1 个空闲 Pod 名额', text)
+        self.assertIn('扩容能力待确认', text)
+        self.assertIn('向导不会增加节点', text)
+        self.assertNotIn('Karpenter', text)
+        self.assertEqual(self.w.state['console_eks_subnets'], self.w.state['subnets'])
+        self.assertEqual(self.query.call_count, 4)
+
+    def _managed_capacity(self, size):
+        self.w.state['console-eks_evidence'] = dict(clusterArn=cluster()['arn'], collectedAt='fixture',
+                                                      nodepools=dict(items=[]))
+        for node in self.nodes:
+            node['status']['allocatable']['memory'] = '3Gi'
+        original = self.query.side_effect
+        def query(cmd, **kw):
+            if 'nodepools.karpenter.sh' in cmd:
+                taint = dict(key='dedicated', effect='NoSchedule')
+                pool = dict(spec=dict(template=dict(spec=dict(taints=[taint]))))
+                return json.dumps(dict(items=[pool]))
+            return original(cmd, **kw)
+        self.query.side_effect = query
+        inventory = self.w.aws.read.return_value
+        def read(service, op, *args):
+            if op == 'describe-subnets':
+                return inventory
+            if op == 'list-nodegroups':
+                return dict(nodegroups=['small', 'dedicated'])
+            if op == 'describe-nodegroup':
+                name = args[-1]
+                return dict(nodegroup=dict(clusterName=cluster()['name'], nodegroupName=name, status='ACTIVE',
+                                           taints=[dict(effect='NO_SCHEDULE')] if name == 'dedicated' else [],
+                                           subnets=['subnet-private-' + z for z in 'abc'],
+                                           instanceTypes=['large' if name == 'dedicated' else 'small']))
+            self.assertEqual(op, 'describe-instance-types')
+            self.assertNotIn('large', args)
+            if size is None:
+                raise SetupError('AccessDenied')
+            return dict(InstanceTypes=[dict(InstanceType='small', VCpuInfo=dict(DefaultVCpus=2),
+                                            MemoryInfo=dict(SizeInMiB=size))])
+        self.w.aws.read.side_effect = read
+
+    def test_tainted_pools_and_four_gib_nodes_block_until_refresh(self):
+        self._managed_capacity(4096)
+        with self.assertRaisesRegex(SetupError, 'No capacity'):
+            self.w.console_zone_priority(self.w.state['subnets'], recheck=True)
+        def answers():
+            self.assertIn('Checked 6 · Selectable 0 · Excluded 6', self.lines)
+            self.assertIn('No suitable Console node', '\n'.join(self.lines))
+            self.nodes[2]['status']['allocatable']['memory'] = '7Gi'
+            yield 'r'
+            yield ''
+        self.answers = answers()
+        self.w.console_eks_subnets()
+        self.assertEqual(self.w.state['console_eks_subnets'][0]['AvailabilityZone'], 'us-east-1c')
+
+    def test_unknown_or_large_managed_shape_is_not_a_proven_blocker(self):
+        for size in (None, 8192):
+            with self.subTest(size=size):
+                self.lines.clear()
+                self._managed_capacity(size)
+                self.answers = iter([''])
+                self.w.console_eks_subnets()
+                self.assertIn('Confirm scaling capacity', '\n'.join(self.lines))
+
+    def test_possible_scale_out_uses_console_taints_zone_and_cluster_not_kafka_pool(self):
+        spec = dict(nodeClassRef=dict(name='workers'), requirements=[
+            dict(key='topology.kubernetes.io/zone', operator='In', values=['us-east-1a', 'us-east-1c'])])
+        pool = dict(spec=dict(template=dict(spec=spec)))
+        evidence = dict(clusterArn=cluster()['arn'], nodepools=dict(items=[pool]),
+                        nodeclasses=dict(items=[dict(metadata=dict(name='workers'), status=dict(
+                            subnets=[dict(id='subnet-1', zone='us-east-1a'), dict(id='subnet-2', zone='us-east-1b')]))]))
+        self.w.state['console-eks_evidence'] = evidence
+        for node in self.nodes:
+            node['status']['allocatable']['memory'] = '3Gi'
+        self.answers = iter([''])
+        self.w.console_eks_subnets()
+        self.assertEqual(self.w.state['console_eks_subnets'][0]['AvailabilityZone'], 'us-east-1a')
+        self.assertIn('Karpenter may scale out', '\n'.join(self.lines))
+        from eks import console_scale_zones
+        self.assertEqual(console_scale_zones(evidence, cluster()), {'us-east-1a'})
+        self.assertFalse(console_scale_zones(evidence, {'arn': 'other'}))
+        pool['spec']['limits'] = {'cpu': '8'}
+        pool['status'] = {'resources': {'cpu': '8000m'}}
+        self.assertFalse(console_scale_zones(evidence, cluster()))
+        pool['spec'].pop('limits')
+        spec['taints'] = [dict(key='dedicated', value='kafka', effect='NoSchedule')]
+        self.assertFalse(console_scale_zones(evidence, cluster()))
+
+    def test_ready_capacity_beats_preferred_kafka_subnet(self):
+        self.nodes[1]['status']['allocatable']['memory'] = '3Gi'
+        self.answers = iter([''])
+        self.w.console_eks_subnets()
+        self.assertEqual(self.w.state['console_eks_subnets'][0]['AvailabilityZone'], 'us-east-1a')
+
+    def test_empty_refresh_efs_and_return_to_ebs(self):
+        private = self.w.aws.read.return_value['Subnets'][3:]
+        for row in private:
+            row['AvailableIpAddressCount'] = 0
+        def answers():
+            self.assertIn('Checked 6 · Selectable 0 · Excluded 6', self.lines)
+            self.assertIn('Too few free IPv4 addresses', '\n'.join(self.lines))
+            self.query.assert_not_called()
+            for row in private:
+                row['AvailableIpAddressCount'] = 20
+            for node in self.nodes:
+                node['status']['allocatable']['memory'] = '3Gi'
+            yield 'r'
+            yield ''
+        self.answers = answers()
+        self.w.console_eks_subnets()
+        # Native storage reuses the first selection. Additional zones are opt-in.
+        self.w.state.update(resource_strategy='create')
+        self.answers = iter(['2', '1,2', '1', ''])
+        with patch('eks_console.check_efs_driver'), patch.object(
+                self.w, 'discover_console_efs_node_group', return_value='sg-12345678'):
+            probes = self.query.call_count
+            self.w.console_storage()
+            self.assertEqual(self.w.state['console_eks_subnets'], self.w.state['subnets'])
+            self.assertEqual(probes, self.query.call_count)
+            self.w.state['console_eks_subnets'] = self.w.select_console_subnets(efs=True)
+            self.w.console_storage(edit='create')
+        self.assertEqual(len(self.w.state['console_eks_subnets']), 2)
+        self.assertEqual({s['zone'] for s in self.w.state['console_efs']['subnets']}, {'us-east-1a', 'us-east-1b'})
+        self.w.console_storage()
+        self.assertEqual(self.w.state['console_eks_subnets'], self.w.state['subnets'])
+        self.assertNotIn('console_efs', self.w.state)
+
+    def test_capacity_changes_after_selection_do_not_silently_move_console(self):
+        def answers():
+            self.nodes[1]['status']['allocatable']['cpu'] = '500m'
+            yield ''  # Capacity fell while the menu was open.
+        self.answers = answers()
+        self.w.console_eks_subnets()
+        text = '\n'.join(self.lines)
+        self.assertIn('us-east-1b · No single node', text)
+        self.assertIn('Console may wait for capacity', text)
+        self.assertEqual(self.w.state['console_eks_subnets'][0]['AvailabilityZone'], 'us-east-1b')
+        self.assertEqual(next(self.answers, None), None)
+
+    def test_previous_subnet_losing_its_ips_requires_a_fresh_choice(self):
+        self.w.state['console_eks_subnets'] = self.w.state['subnets']
+        self.w.state['subnets'][0]['AvailableIpAddressCount'] = 0
+        self.answers = iter(['', '1'])
+        self.w.console_eks_subnets()
+        self.assertIn('The previous selection is no longer available', '\n'.join(self.lines))
+        self.assertEqual(next(self.answers, None), None)
+        self.assertEqual(self.w.state['console_eks_subnets'][0]['AvailabilityZone'], 'us-east-1a')
+
+    def test_denied_capacity_read_offers_back_without_claiming_shortage(self):
+        self.answers = iter(['b'])
+        self.query.side_effect = PreparationError('Forbidden')
+        with self.assertRaises(Back):
+            self.w.console_eks_subnets()
+        text = '\n'.join(self.lines)
+        self.assertIn('Could not read nodes and Pods', text)
+        self.assertNotIn('No single node', text)
+        self.assertNotIn('Selectable', text)
+        self.assertNotIn('console_eks_subnets', self.w.state)
+
+
 class EKSPreparations(unittest.TestCase):
     def setUp(self):
         # Access preflight has dedicated tests; these fixtures exercise the collector.
@@ -267,12 +487,14 @@ elif 'jsonpath={.metadata.annotations.eks\\\\.amazonaws\\\\.com/role-arn}' in ar
         messages = []
         answers = iter([
             target['arn'].replace('us-east-1', 'us-west-2'), target['arn'], 'yes',
-            'karpenter', 'kafka-workers', 'm7g.xlarge', 'yes', 'yes', 'none', 'yes', 'continue', 'yes', 'reuse', 'yes',
+            'karpenter', 'kafka-workers', 'm7g.xlarge', 'yes', 'yes', 'none', 'yes', 'yes', 'reuse', 'yes',
             'irsa', issuer, 'yes', 'new', 'later', 'pod', 'new', 'verified',
         ])
         wizard = AWSWizard(self.root / 'manual eks', UI(lambda _: next(answers), messages.append))
         wizard.state.update(fixture(), configuration_mode='manual', deploy_type='K8S',
                             console_mode='new', console_deploy='K8S', wal='S3WAL', node_count=3)
+        # Exercise the original access-entry path, including its authentication-mode check.
+        wizard.state['home']['image'] = 'automq.azurecr.io/automq/automq-byoc-console:8.4.13-aws'
         wizard.state['subnets'] = [wizard.state['subnet']]
         wizard.aws = MagicMock()
         with patch('eks.run_evidence_check') as run:
@@ -478,14 +700,15 @@ elif 'jsonpath={.metadata.annotations.eks\\\\.amazonaws\\\\.com/role-arn}' in ar
         messages = []
         imported = self.root / 'from-admin.json'
         imported.write_text(json.dumps(evidence()))
-        answers = iter(['1', '4', '3', str(imported)])
+        answers = iter(['1', 'd', '3', str(imported)])
         wizard = AWSWizard(self.root / 'bundle', UI(lambda _: next(answers), messages.append))
         wizard.state.update(fixture(), wal='FSWAL')
         with patch.dict(os.environ, {**self.env, 'SETUP_TEST_KUBECTL_ERROR': 'context deadline exceeded: EOF'}):
             result = wizard.collect_evidence(cluster(), 'automq-eks')
         self.assertEqual(result['readyNodes'], 1)
         output = '\n'.join(messages)
-        self.assertIn('View the read-only EKS diagnostic', output)
+        self.assertIn('d. View the read-only EKS diagnostic', output)
+        self.assertNotIn('4. View the read-only EKS diagnostic', output)
         self.assertIn('get --raw=/version', output)
 
     def test_unready_workers_keep_the_check_open_without_an_addon_script(self):

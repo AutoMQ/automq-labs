@@ -9,6 +9,7 @@ import sys
 
 
 LOCK_NAME = '.deployment.lock'
+NATIVE_CLAIM = '.automq-native-ec2-claim.json'
 LOCK_FD_ENV = 'AUTOMQ_DEPLOYMENT_LOCK_FD'
 _held = ContextVar('deployment_lock', default=None)
 
@@ -30,7 +31,7 @@ def child_options(directory, env=None):
 
 
 @contextmanager
-def operation_lock(directory, *, inherit=False):
+def operation_lock(directory, *, inherit=False, legacy_mutation=False):
     path = Path(directory).resolve() / LOCK_NAME
     fd = None
     try:
@@ -48,6 +49,9 @@ def operation_lock(directory, *, inherit=False):
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             raise DeploymentBusy('This deployment is already running in another terminal.') from None
+        if legacy_mutation and (os.path.lexists(path.parent / NATIVE_CLAIM)
+                                or os.path.lexists(path.parent / "native-foundation")):
+            raise DeploymentBusy('This review belongs to a native Terraform bundle. Use the native bundle lifecycle instead.')
         token = _held.set((path, fd))
         try:
             yield
@@ -60,7 +64,7 @@ def operation_lock(directory, *, inherit=False):
 
 def submit_signed_request():
     try:
-        with operation_lock(Path.cwd().parent, inherit=True):
+        with operation_lock(Path.cwd().parent, inherit=True, legacy_mutation=True):
             return subprocess.call(['bash', '-euo', 'pipefail', '-c', 'automq_submit_reviewed_cluster'])
     except (DeploymentBusy, OSError) as error:
         print(str(error), 'The signed request was not started. Rerun it after resolving the problem.', file=sys.stderr)

@@ -271,6 +271,7 @@ class EC2ResourceStories(unittest.TestCase):
             ('Kafka cluster availability zones', 'How many availability zones should the Kafka cluster run in?'): ['3'],
             ('Kafka node subnets', 'Kafka node subnets'): ['r', '1,2,3'] if new else ['1,2,3'],
             ('Kafka write-ahead log (WAL)', 'WAL storage'): ['FSWAL'],
+            ('Kafka WAL file system', 'File system'): ['EFS_PROVISIONED'],
             ('Kafka node instance type', 'Instance type available in every selected AZ'): ['m7g.xlarge'],
             ('Kafka DNS mode', 'DNS mode'): ['public' if managed else 'private'],
             ('Kafka DNS resources', 'How should Kafka get a private hosted zone?'): ['create' if new else 'reuse'],
@@ -283,7 +284,7 @@ class EC2ResourceStories(unittest.TestCase):
             ('Cluster security group', 'Security groups'): ['c', '1'] if new else ['1'],
             ('EFS mount target subnets', 'EFS mount-target subnets'): ['1,2,3'],
             ('WAL file system security group', 'Security group preparation'): ['managed' if managed else 'existing'],
-            ('WAL file system security group', 'Security groups'): ['c', '2'] if new else ['2'],
+            ('WAL file system security group', 'Security groups'): ['c', '1'] if new else ['1'],
             ('Console subnet', 'Console subnet'): [] if new else ['1'],
             ('Console subnet', 'Where should the EC2 Console run?'): ['reuse'] if new else [],
             ('Console security group', 'How will you prepare the Console security group?'): ['existing'],
@@ -323,6 +324,8 @@ class EC2ResourceStories(unittest.TestCase):
             plan = json.loads((output / 'deployment-preparation' / 'preparation-plan.json').read_text())
             role_names = [f'automq-setup-{RUN}-{purpose}' for purpose in ('cluster-role', 'console-role')] if new else inventory.roles
             spec = body['spec']
+            if not managed:
+                self.assertEqual(spec['fileSystemForFsWal']['securityGroups'], ['sg-efs'])
             self.assertEqual('arn:aws:s3:::automq-data-*' in resources_for(console_policy, 's3:CreateBucket'), managed)
             self.assertEqual(bool(grants_for(console_policy, 'ec2:CreateSecurityGroup')), managed)
             self.assertEqual(spec['instanceRole'], role_names[0])
@@ -397,13 +400,15 @@ class EC2ResourceStories(unittest.TestCase):
         for kafka_subnets in (inventory.subnets[:2], inventory.subnets[:1]):
             with self.subTest(shared_public=len(kafka_subnets) > 1), tempfile.TemporaryDirectory() as temp:
                 messages = []
-                ui = UI(read=lambda _: '', show=messages.append)
+                answers = iter(['', 'subnet-b'])
+                ui = UI(read=lambda _: next(answers), show=messages.append)
                 wizard = AWSWizard(Path(temp) / 'out', ui)
                 wizard.aws = inventory
                 wizard.state.update(vpc=VPC, subnets=kafka_subnets, node_count=3,
                                     _multi_choices={'Public subnet for Console': [inventory.subnets[0]]})
                 selected = wizard.discover_public_console_subnet()
                 self.assertEqual(selected['SubnetId'], 'subnet-b')
+                self.assertIsNone(next(answers, None), 'stale selection must require explicit input')
                 self.assertNotIn('subnet-a', '\n'.join(messages))
                 self.assertEqual('Selected Kafka subnet' in '\n'.join(messages), len(kafka_subnets) > 1)
 

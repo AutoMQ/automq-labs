@@ -219,6 +219,15 @@ class CompleteModelTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as temp:
             messages = []
+            # Bulk route lookup unavailable, individual selection recheck remains mandatory.
+            from endpoints import inspect_eks_subnet_nat
+            def partial(aws, vpc, ids):
+                if len(ids) == 4:
+                    raise SetupError('Incomplete bulk NAT inventory')
+                return inspect_eks_subnet_nat(aws, vpc, ids)
+            guard = patch('endpoints.inspect_eks_subnet_nat', side_effect=partial)
+            guard.start()
+            self.addCleanup(guard.stop)
             answers = iter(['1,2,3', '1,3,4', '2,3,4', '1', '2', '3'])
             wizard = AWSWizard(Path(temp) / 'bundle', UI(lambda _: next(answers), messages.append))
             wizard.state.update(vpc={'VpcId': 'vpc-123', 'State': 'available'}, deploy_type='K8S',
@@ -228,6 +237,7 @@ class CompleteModelTests(unittest.TestCase):
             wizard.network()
             self.assertEqual(wizard.state['subnets'], subnet_rows[1:])
             output = '\n'.join(messages)
+            self.assertIn('Incomplete bulk NAT inventory', output)
             self.assertIn('The 3 selected subnets cover 2 availability zones.', output)
             self.assertIn('Current/default: 1,2,3', output)
             self.assertIn('Current/default: 1,3,4', output)
@@ -247,7 +257,7 @@ class CompleteModelTests(unittest.TestCase):
 
     def test_quick_start_asks_for_writes_only_after_selecting_filesystem_wal(self):
         with tempfile.TemporaryDirectory() as temp:
-            answers = iter(['1', '', '3', '10', 'yes'])
+            answers = iter(['1', '', '2', '3', '10', 'yes'])
             wizard = AWSWizard(Path(temp) / 'bundle', UI(lambda _: next(answers), lambda _: None))
             wizard.state.update(deploy_type='K8S', az_count=3)
             wizard.sizing()
@@ -269,7 +279,7 @@ class CompleteModelTests(unittest.TestCase):
             ('IAAS', 1, 100, None, None),
             ('K8S', 3, 406.4, 'File system WAL with EFS', None),
             ('K8S', 3, 500, None, 406.4),
-            ('IAAS', 3, 100, 'File system WAL with EFS or FSx for NetApp ONTAP', None),
+            ('IAAS', 3, 100, 'Shared file system WAL', None),
             ('IAAS', 3, 9600, 'File system WAL with FSx for NetApp ONTAP', 406.4),
             ('IAAS', 3, 9601, None, 9600),
         ]
@@ -284,10 +294,14 @@ class CompleteModelTests(unittest.TestCase):
                         wizard.wal()
 
                         hint = ' '.join(messages[:messages.index(tr('WAL storage'))])
-                        self.assertIn('1. EBS WAL', messages)
-                        self.assertIn('2. S3 WAL', messages)
+                        ebs = tr('{0} (recommended)', 'EBS WAL') if zones == 1 else 'EBS WAL'
+                        self.assertIn(f'1. {ebs} · ' + tr('P99 < 10 ms · one fixed 20 GiB volume per node'), messages)
+                        self.assertIn('2. S3 WAL · ' + tr('500 ms+ · no separate disk'), messages)
                         if filesystem_label:
-                            self.assertIn(f'3. {tr(filesystem_label)}', messages)
+                            expected = ('EFS P50 20–50 ms · FSxN P99 ≈ 10 ms'
+                                        if filesystem_label == 'Shared file system WAL' else 'P50 20–50 ms · shared storage'
+                                        if 'EFS' in filesystem_label else 'P99 ≈ 10 ms · shared storage')
+                            self.assertIn(f'3. {tr(filesystem_label)} · {tr(expected)}', messages)
                             self.assertEqual(wizard.state['wal'], 'FSWAL')
                         else:
                             self.assertFalse(any(line.startswith('3. ') for line in messages))
@@ -484,7 +498,8 @@ class CompleteModelTests(unittest.TestCase):
                 if case == 'verified':
                     self.assertIn('1. demo.automq.internal. | ZTEST · Matches this Kafka cluster name', menu)
                     self.assertIn('3. older.automq.private. | ZDEFAULT · AutoMQ default domain', menu)
-                    self.assertIn('4. other.internal. | ZEXTERNAL · AWS account 432109876543', menu)
+                    self.assertNotIn('ZEXTERNAL', menu)
+                    self.assertIn('Zone owned by another account', '\n'.join(messages))
                     self.assertNotIn('ZCMP', menu)
                 if case == 'denied':
                     self.assertIn('ZTEST · Matches this Kafka cluster name · Tags to verify after selection', menu)
@@ -634,7 +649,8 @@ class EKSCapacityTests(unittest.TestCase):
         wizard = AWSWizard(Path(temp.name) / 'bundle', UI(show=messages.append))
         wizard.state.update(deploy_type='K8S', sizing_mode='quick', az_count=1, configuration_mode='manual')
 
-        def choose(*_, require_nat):
+        def choose(*_, require_nat, kafka_nodes):
+            self.assertTrue(kafka_nodes)
             self.assertTrue(require_nat)
             self.assertIn('each selected availability zone needs at least 3 eligible Ready nodes', messages[0])
             return [{'State': 'available'}]
@@ -1116,7 +1132,7 @@ class EKSCapacityTests(unittest.TestCase):
             data.update(nodepools={'items': [pool]}, nodeclasses={'items': [
                 {'metadata': {'name': 'nodes'}, 'status': {'subnets': [{'id': 'subnet-123'}]}}]})
             results.write_text(json.dumps(data))
-            answers = iter(['karpenter', 'import', str(results), '1', 'view', 'continue'])
+            answers = iter(['karpenter', 'import', str(results), '1'])
             messages = []
             wizard = AWSWizard(root / 'bundle', UI(lambda _: next(answers), messages.append))
             wizard.aws = AWS()
@@ -1278,7 +1294,8 @@ class FullAWSStories(unittest.TestCase):
             with self.subTest(platform=platform), tempfile.TemporaryDirectory() as temp:
                 answers = iter([platform])
                 wizard = AWSWizard(Path(temp) / 'out', UI(lambda _: next(answers), lambda _: None))
-                wizard.state['console_mode'] = 'new'
+                wizard.state.update(console_mode='new', home=dict(
+                    image='automq.azurecr.io/automq/automq-byoc-console:8.4.19-aws'))
                 wizard.deployment()
                 self.assertEqual(wizard.state['deploy_type'], platform)
                 self.assertEqual(wizard.state['console_deploy'], platform)
@@ -1467,6 +1484,7 @@ class FullAWSStories(unittest.TestCase):
                     patch('home.prepare_public_dns', return_value={
                         'hostedZoneId': 'ZPUBLIC', 'crossAccountRole': 'arn:aws:iam::999999999999:role/dns',
                     }),
+                    patch('eks.read_eks_nodes', return_value={'nodes': {'items': node_evidence}}),
                     patch('eks_console.check_console_capacity'),
                     patch.object(AWSWizard, 'precheck_eks_access', return_value=True),
                     patch.object(AWSWizard, '_eks_access_env', None, create=True),
@@ -1626,7 +1644,7 @@ class BoundaryTests(unittest.TestCase):
             with patch.object(wizard, 'option', side_effect=Back()) as select:
                 with self.assertRaises(Back):
                     wizard.certificate()
-            self.assertEqual([row[0] for row in select.call_args.args[1]], ['file', 'command'])
+            self.assertEqual([row[0] for row in select.call_args.args[1]], ['file', 'command', 'test'])
             self.assertTrue(wizard.node_enabled('private_key'))
             self.assertTrue(wizard.node_enabled('client_ca'))
 

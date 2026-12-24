@@ -1,6 +1,8 @@
 """Local PEM validation and user-run certificate preparation."""
 from functools import lru_cache
+import json
 import os
+from hashlib import sha256
 import re
 import shlex
 import shutil
@@ -128,18 +130,61 @@ def prepared_private_key_path(directory, domain):
 LOCAL_TEST_CA_FILE = 'kafka-test-ca.pem'
 
 
-def local_test_tls(directory, domain):
-    """Prepare and validate a separate, short-lived test-only TLS bundle.
+def test_client_directory(directory, client_id):
+    from deployment_layout import bundle_root
+    if not re.fullmatch('[a-f0-9]{32}', client_id):
+        raise ValueError('test client id')
+    # A sibling of the export, never transferred as part of the deployment.
+    return bundle_root(Path(directory).resolve()).parent / ('.automq-test-mtls-' + client_id)
 
-    Retain only the server key, leaf certificate and public CA certificate.
-    Never replace an existing bundle or persist the CA signing key.
-    """
+
+def _issue_test_client(workspace, bundle, ca, ca_key, client_id, failure):
+    key, csr, leaf, ext = (workspace / name for name in ('client.key', 'client.csr', 'client.pem', 'client.ext'))
+    openssl(['req', '-new', '-newkey', 'rsa:3072', '-nodes',
+             '-subj', '/CN=automq-test-' + client_id, '-keyout', str(key), '-out', str(csr)], '', failure=failure)
+    ext.write_text('basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature\n'
+                   'extendedKeyUsage=clientAuth\n')
+    openssl(['x509', '-req', '-in', str(csr), '-CA', str(ca), '-CAkey', str(ca_key),
+             '-CAserial', str(workspace / 'serial'), '-days', '90', '-sha256',
+             '-extfile', str(ext), '-out', str(leaf)], '', failure=failure)
+    openssl(['verify', '-trusted', str(ca), '-purpose', 'sslclient',
+             '-attime', str(int(time.time()) + 30 * 86400), str(leaf)], '', failure=failure)
+    identity = dict(certificate=leaf.read_text(), key=key.read_text(), ca=ca.read_text())
+    validate_key(identity['certificate'], identity['key'])
+    with os.fdopen(os.open(bundle / 'SSL.json', os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), 'w') as out:
+        json.dump(identity, out)
+
+
+def test_binding(state):
+    """Bind generated material to the original selection, including on resume."""
+    material = state.get('tls_material', {})
+    payload = [state.get('zone', {}).get('Name', '').rstrip('.'), sorted(state.get('auth', [])),
+               sorted(state.get('transport', [])), state.get('dns_mode'), state.get('test_mtls'), material]
+    return sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
+
+
+def using_test_tls(state):
+    if not state.get('local_test_tls'):
+        return False
+    mutual = 'mtls' in state.get('auth', [])
+    if mutual != bool(state.get('test_mtls')):
+        return False
+    if not mutual and 'test_tls_binding' not in state:
+        return True  # Earlier certificates covered server-only TLS.
+    return state.get('test_tls_binding') == test_binding(state)
+
+
+def local_test_tls(directory, domain, *, client_id=None):
+    """Create a temporary signing CA. Persist only public trust and leaf identities."""
     domain = domain.rstrip('.')
     if not supports_wildcard_zone(domain):
         raise SetupError(tr('For TLS, choose a private DNS zone with at least two labels, such as kafka.example.internal.'))
     directory = Path(directory).resolve()
     parent = directory.with_name(directory.name + '-test-tls')
     target = parent / domain
+    if client_id:
+        target = test_client_directory(directory, client_id)
+        parent = target.parent
     failure = tr('Could not prepare the local test certificates. Check OpenSSL and the local output directory, then retry.')
     unsafe = tr('The local test certificate directory is incomplete, invalid or not private: {0}. Move it aside before retrying, or choose existing certificate files.', target)
 
@@ -166,9 +211,12 @@ def local_test_tls(directory, domain):
         return result
 
     try:
-        parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        private_directory(parent)
+        if not client_id:
+            parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+            private_directory(parent)
         if target.exists() or target.is_symlink():
+            if client_id:
+                raise SetupError(unsafe)
             try:
                 return target, material(target)
             except (OSError, UnicodeError, SetupError):
@@ -195,6 +243,8 @@ def local_test_tls(directory, domain):
             for file in (ca, key, leaf):
                 file.chmod(0o600)
             result = material(bundle)
+            if client_id:
+                _issue_test_client(workspace, bundle, ca, ca_key, client_id, failure)
             # Reserve the final directory without overwriting an existing one.
             target.mkdir(mode=0o700)
             bundle.rename(target)

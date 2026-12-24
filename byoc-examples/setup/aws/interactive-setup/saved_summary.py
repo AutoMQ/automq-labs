@@ -25,6 +25,7 @@ def extra_summary_settings(state):
         'clientCidrs': state.get('client_cidrs'),
         'passwordProvided': bool(state.get('console_password') or state.get('console_config', {}).get('password')),
         'metricsAuth': state.get('metrics_auth'),
+        'terraformGroups': list(state.get('terraform_groups', {})),
     }
     return {key: value for key, value in extras.items() if value not in (None, '', [], False)}
 
@@ -65,7 +66,7 @@ def _state_from_plan(directory, review, request, plan):
     if not isinstance(extra, dict):
         extra = {}
     zones = spec.get('networks', [])
-    dns_mode = 'public' if spec.get('dnsZoneType') == 'PUBLIC' else 'private' if spec.get('dnsZone') else None
+    dns_mode = 'public' if spec.get('dnsZoneType') == 'PUBLIC' else 'private' if spec.get('dnsZone') or spec.get('dnsZoneName') else None
     state = {
         'name': request['name'], 'description': request.get('description'), 'account': review['account'],
         'home': {'region': review['region'], 'environmentId': review.get('environmentId'),
@@ -97,6 +98,7 @@ def _state_from_plan(directory, review, request, plan):
         'console_key_pair': {'KeyName': extra.get('consoleKeyPair')}, 'console_password': extra.get('passwordProvided'),
         'cluster_role': {'Arn': review.get('clusterRole')}, 'console_role': {'Arn': review.get('consoleRole')},
         'service_access': review.get('vpcServiceAccess') or {},
+        'terraform_groups': extra.get('terraformGroups', []),
     }
     for field, key in [('peak', 'peakBytesInMiBps'), ('read_peak', 'peakBytesOutMiBps'),
                        ('replay_peak', 'peakReplayBytesOutMiBps')]:

@@ -39,7 +39,7 @@ STEP_REFERENCES = {
                             ('AWS CLI get-caller-identity', AWS_DOCS + 'cli/latest/reference/sts/get-caller-identity.html')),
     'console_choice': (INSTALL,), 'home': (INSTALL,),
     'context': (NETWORK, ('VPC DNS settings', AWS_DOCS + 'vpc/latest/userguide/vpc-dns-updating.html')),
-    'deployment': (INSTANCES, EKS),
+    'deployment': (INSTANCES, EKS), 'resource_strategy': (NETWORK, SECURITY_GROUPS),
     'layout': (INSTANCES,), 'sizing': (INSTANCES,), 'peak': (INSTANCES,), 'read_peak': (INSTANCES,),
     'wal': (INSTANCES,), 'target': (INSTANCES,),
     'instance_type': (('Amazon EC2 instance types', AWS_DOCS + 'AWSEC2/latest/UserGuide/instance-types.html'),),
@@ -68,7 +68,9 @@ STEP_REFERENCES = {
 
 def reference_lines(node, state):
     links = STEP_REFERENCES.get(node, ())
-    if node == 'fs_type':
+    if node == 'context' and state.get('configuration_mode') == 'automatic' and state.get('deploy_type') == 'K8S':
+        links = STEP_REFERENCES['eks_target'] + links
+    elif node == 'fs_type':
         links = (EFS,) if state.get('deploy_type') == 'K8S' else (EFS, FSX)
     elif node == 'fs_sg' and state.get('filesystem', {}).get('fileSystemType') == 'ONTAP_V2':
         links = (FSX,)
@@ -97,7 +99,7 @@ def reference_lines(node, state):
     return [line for title, url in links for line in (tr(title), url)]
 
 
-def summary_lines(state):
+def summary_lines(state, *, include_schedule=False):
     home = state.get('home', {})
     vpc = state.get('vpc', {})
     console = state.get('console_mode')
@@ -121,9 +123,6 @@ def summary_lines(state):
     def listed(items, key):
         return ', '.join(str(item[key]) for item in items if item.get(key))
 
-    def on_off(key):
-        return (tr('Enabled') if state[key] else tr('Disabled')) if key in state else None
-
     def prepared(value):
         return tr('Provided') if value else None
 
@@ -131,8 +130,16 @@ def summary_lines(state):
         return {'pod': 'EKS Pod Identity', 'irsa': 'IRSA'}.get(method)
 
     mode = state.get('configuration_mode')
-    if mode:
+    if state.get('discovery_intent') == 'review':
+        add(tr('AWS resource inputs'), tr('Review the read-only IAM policy before AWS discovery'))
+    elif mode:
         add(tr('AWS resource inputs'), tr('Manual entry') if mode == 'manual' else tr('Automatic discovery'))
+    if state.get('resource_strategy'):
+        add(tr('Dedicated deployment resources'), tr('Create at deployment')
+            if state['resource_strategy'] == 'create' else tr('Use existing resources'))
+        if state.get('resource_overrides'):
+            from resource_strategy import RESOURCES
+            add(tr('Customize resources'), ', '.join(tr(RESOURCES[n].title) for n in state['resource_overrides'] if n in RESOURCES))
     if state.get('manual_confirmations'):
         add(tr('Resources verified manually'), ', '.join(state['manual_confirmations']))
     if state.get('previous_manual_resources'):
@@ -150,7 +157,7 @@ def summary_lines(state):
     add(tr('Kafka cluster availability zones'), listed(subnets, 'AvailabilityZone') or state.get('az_count'))
     add(tr('Kafka node subnets'), listed(subnets, 'SubnetId'))
     add(tr('Kafka NLB subnets'), listed(state.get('lb_subnets', []), 'SubnetId'))
-    finish_section(tr('Environment and placement'))
+    finish_section(tr('AWS account and cluster location'))
 
     add(tr('Kafka cluster sizing'), {
         'quick': tr('Quick start with three nodes'), 'plan': tr('Plan capacity from workload'),
@@ -159,7 +166,7 @@ def summary_lines(state):
     add(tr('Kafka node instance type'), state.get('instance_type'))
     add(tr('Kafka peak write rate'), tr('{0} MiB/s', state['peak']) if 'peak' in state else None)
     add(tr('Kafka peak read rate'), tr('{0} MiB/s', state['read_peak']) if 'read_peak' in state else None)
-    add(tr('Additional concurrent replay read rate (MiB/s, optional)'), state.get('replay_peak'))
+    add(tr('Extra reads during replay (MiB/s)'), state.get('replay_peak'))
     add(tr('Managed node group'), state.get('nodegroup', {}).get('nodegroupName'))
     add(tr('Karpenter NodePool'), state.get('karpenter_nodepool'))
     add(tr('Kafka Pod placement'), prepared(state.get('schedule')))
@@ -167,19 +174,23 @@ def summary_lines(state):
     add(tr('Kafka Kubernetes service account'), state.get('service_account'))
     add(tr('WAL storage'), {'S3WAL': 'S3 WAL', 'EBSWAL': 'EBS WAL',
                            'FSWAL': tr('File system WAL')}.get(state.get('wal')))
-    if filesystem:
+    if filesystem and state.get('wal') == 'FSWAL':
         kind = 'Amazon EFS' if filesystem.get('fileSystemType') == 'EFS_PROVISIONED' else 'FSx for NetApp ONTAP'
         add(tr('Kafka WAL file system'), tr('{0} × {1} · {2} MiB/s per file system',
                                            filesystem['fileSystemCount'], kind, filesystem['throughputMiBpsPerFileSystem']))
         add(tr('EFS mount target subnets'), ', '.join(filesystem.get('subnetIds', [])))
-        add(tr('WAL file system security group'), ', '.join(filesystem.get('securityGroups', [])))
+        add(tr('WAL file system security group'), tr('Create at deployment with Terraform')
+            if 'fs-sg' in state.get('terraform_groups', {}) else ', '.join(filesystem.get('securityGroups', [])))
     term = payment.get('paymentPeriod')
     purchase = {'ON_DEMAND': tr('On demand'), 'RESERVED': tr('Reserved')}.get(payment.get('paymentType'))
     if term:
         months = term * 12 if payment.get('paymentPeriodUnit') == 'YEAR' else term
         purchase = f'{purchase} · {tr("{0} months", months)}'
     add(tr('Kafka EC2 purchase option'), purchase)
-    add(tr('Data Bucket'), (state.get('data_bucket') or tr('Managed by Console')) if 'data_bucket' in state else None)
+    if state.get('terraform_data_bucket'):
+        add(tr('Data Bucket'), tr('New Kafka data bucket · {0} (retained after uninstall)', state['data_bucket']))
+    else:
+        add(tr('Data Bucket'), (state.get('data_bucket') or tr('Managed by Console')) if 'data_bucket' in state else None)
     add(tr('S3 bucket for metrics and logs'), home.get('opsBucket', {}).get('bucketName'))
     finish_section(tr('Kafka compute and storage'))
 
@@ -191,22 +202,24 @@ def summary_lines(state):
     add(tr('Kafka client ports'), ', '.join(f'{row["protocol"]} · TCP {row["port"]}' for row in state.get('listeners', [])))
     add(tr('DNS mode'), {'private': tr('Private DNS'), 'public': tr('Public DNS')}.get(state.get('dns_mode')))
     zone = state.get('zone', {})
-    add(tr('Kafka DNS resources'), ' · '.join(value for value in (zone.get('Name'), zone.get('Id')) if value))
+    add(tr('Kafka DNS resources'), ' · '.join(value for value in (zone.get('Name'), tr('Create at deployment · Route 53 charges apply') if zone.get('terraform_owner') else zone.get('Id')) if value))
     add(tr('Server certificate'), prepared(tls.get('certificateChain')))
     add(tr('Server private key'), prepared(tls.get('privateKey')))
     add(tr('CA bundle for Kafka TLS'), prepared(tls.get('certificateAuthority')))
-    add(tr('Cluster security group'), (listed(state['cluster_security_groups'], 'GroupId') or tr('Managed by Console'))
+    add(tr('Cluster security group'), tr('Create at deployment with Terraform')
+        if 'cluster-sg' in state.get('terraform_groups', {}) else (listed(state['cluster_security_groups'], 'GroupId') or tr('Managed by Console'))
         if 'cluster_security_groups' in state else None)
     finish_section(tr('Kafka client access'))
 
-    add(tr('Schema Registry'), on_off('schema'))
+    if state.get('schema'):
+        add(tr('Schema Registry'), tr('Enabled'))
     add(tr('Kafka metrics export'), {
-        'off': tr('Disabled'), 'sigv4': 'AMP', 'basic': tr('Basic authentication'),
+        'sigv4': 'AMP', 'basic': tr('Basic authentication'),
         'bearer': tr('Bearer token'), 'noauth': tr('No authentication'),
     }.get(state.get('metrics_auth')))
     if 'metrics' in state:
         add(tr('Kafka metrics destination'), state['metrics'].get('prometheusArn') or tr('Configured'))
-    add(tr('Custom tags'), listed(state.get('tags', []), 'name') or (tr('None') if 'tags' in state else None))
+    add(tr('Custom tags'), listed(state.get('tags', []), 'name'))
     finish_section(tr('Kafka features and tags'))
 
     add('AutoMQ Console', {
@@ -222,22 +235,32 @@ def summary_lines(state):
     add(tr('Console Kubernetes service account'), state.get('console_service_account') or (console_binding[2] if console_binding else None))
     add(tr('Console node subnets on EKS'), listed(state.get('console_eks_subnets', []), 'SubnetId'))
     add(tr('Console subnet'), state.get('console_subnet', {}).get('SubnetId'))
-    add(tr('Console network access'), state.get('console_source'))
     console_group = state.get('console_security_group', {})
+    add(tr('Console network access'), console_group.get('SourceCidr', state.get('console_source')))
     if console_group.get('CreateAtInstall'):
         add(tr('Console security group'), tr('{0} · Created at installation', console_group['GroupName']))
     else:
         add(tr('Console security group'), console_group.get('GroupId'))
-    add(tr('Console SSH key pair'), state.get('console_key_pair', {}).get('KeyName'))
+    console_key = state.get('console_key_pair', {})
+    add(tr('Console SSH key pair'), tr('Dedicated key at deployment · {0}', console_key['KeyName'])
+        if console_key.get('CreateAtInstall') else console_key.get('KeyName'))
     add(tr('Console initial admin password'), prepared(state.get('console_password') or state.get('console_config', {}).get('password')))
     add(tr('AWS identity for Kafka on EKS'), identity(state.get('cluster_binding')))
     add(tr('AWS identity for Console on EKS'), identity(state.get('console_binding')))
-    add(tr('Kafka cluster IAM role'), state.get('cluster_role', {}).get('Arn'))
-    add(tr('Console IAM role'), state.get('console_role', {}).get('Arn'))
+    for label, key in ((tr('Kafka cluster IAM role'), 'cluster_role'), (tr('Console IAM role'), 'console_role')):
+        role = state.get(key, {})
+        add(label, tr('{0} · Created at installation', role['Arn']) if role.get('terraform_managed') else role.get('Arn'))
     service_access = state.get('service_access', {})
     verification = service_access.get('verification')
+    if 'route53Ingress' in service_access:
+        from native_endpoint_rule import notice
+        add(tr('AWS network access for Console and Kafka'), notice(service_access['route53Ingress']))
     if verification == 'configuration-checked' or service_access.get('userConfirmed'):
         add(tr('AWS network access for Console and Kafka'),
             tr('Verified by the operator') if verification == 'operator-attested' else tr('Configuration reviewed'))
-    finish_section(tr('Console and permissions'))
+    finish_section(tr('Console and AWS access'))
+    if include_schedule and state.get('schedule'):
+        from eks import kafka_scheduling_yaml
+        yaml = kafka_scheduling_yaml(state, helm=state.get('console_mode') == 'software')
+        rows.extend(['', tr('Kafka scheduling YAML'), *yaml.splitlines()])
     return rows or [tr('No deployment choices are confirmed yet.')]

@@ -200,6 +200,81 @@ def _security_group_coverage(groups, sources):
     return missing, has_indirect_sources
 
 
+def _endpoint_ingress(groups, subnet, source_groups):
+    """True for complete rule coverage, False for a proven gap, None if indeterminate."""
+    if not subnet or not subnet.get('CidrBlock'):
+        return None
+    ranges = []
+    uncertain = False
+    try:
+        network = ipaddress.IPv4Network(subnet['CidrBlock'])
+        for group in groups:
+            for rule in group['IpPermissions']:
+                proto = rule['IpProtocol']
+                if proto != '-1' and (proto not in ('tcp', '6') or not rule['FromPort'] <= 443 <= rule['ToPort']):
+                    continue
+                peers = {pair['GroupId'] for pair in rule.get('UserIdGroupPairs', [])}
+                if source_groups and peers.intersection(source_groups):
+                    return True
+                uncertain |= bool(rule.get('PrefixListIds') or (peers and source_groups is None))
+                ranges.extend(ipaddress.IPv4Network(r['CidrIp']) for r in rule.get('IpRanges', []))
+        if any(network.subnet_of(block) for block in ipaddress.collapse_addresses(ranges)):
+            return True
+        if uncertain or any(network.overlaps(block) for block in ranges):
+            return None
+        return False
+    except (ValueError, KeyError, TypeError):
+        return None
+
+
+def check_route53_ingress(aws, state, result, blockers, unverified):
+    """Private DNS routes both clients to this endpoint, even with a NAT route."""
+    if state.get('dns_mode') != 'private' or state.get('console_mode') not in ('new', 'existing'):
+        return
+    endpoints = [ep for row in result['interfaces'] if row['serviceName'] == 'com.amazonaws.route53'
+                 for ep in row['endpoints'] if ep['privateDnsEnabled']]
+    help_text = tr('Check the endpoint security groups with your network administrator. Allow TCP 443 only from approved workload sources, then recheck. Kafka subnet access alone does not cover Console.')
+    if len(endpoints) != 1 or endpoints[0]['state'] != 'available' or not endpoints[0]['securityGroupIds']:
+        unverified.append(_issue(tr('No unique available Route 53 endpoint with private DNS was verified. Check HTTPS access to the Route 53 API from Console and any TLS brokers.'), help_text))
+        return
+    endpoint = endpoints[0]
+    ids = sorted(set(endpoint['securityGroupIds']))
+    args = ('--group-ids', *ids)
+    command = aws_command(aws.region, 'ec2', 'describe-security-groups', *args)
+    groups = _read_preflight(aws, unverified, 'describe-security-groups', 'SecurityGroups', *args)
+    if groups is None:
+        return
+    if (sorted(g['GroupId'] for g in groups) != ids
+            or any(g.get('VpcId') != state['vpc']['VpcId'] for g in groups)):
+        unverified.append(_issue(tr('Could not verify the groups for Route 53 endpoint {0}.', endpoint['id']), help_text, command))
+        return
+    # None means the source identity is unknown. A planned group cannot
+    # already be referenced by any of the endpoint's current rules.
+    group = state.get('console_security_group') or {}
+    console_ids = set() if group.get('CreateAtInstall') else ({group['GroupId']} if group.get('GroupId') else None)
+    sources = [('Console', state.get('console_subnet'), console_ids,
+                state.get('console_mode') == 'new' and state.get('console_deploy') == 'IAAS')]
+    if 'tls' in state.get('transport', []):
+        kafka_ids = {g['GroupId'] for g in state.get('cluster_security_groups', []) if g.get('GroupId')} or None
+        if 'cluster-sg' in state.get('terraform_groups', {}):
+            kafka_ids = set()
+        sources.extend(('Kafka', subnet, kafka_ids, state.get('deploy_type') == 'IAAS')
+                       for subnet in state.get('subnets') or [state.get('subnet')])
+    for label, subnet, source_ids, known in sources:
+        status = _endpoint_ingress(groups, subnet, source_ids) if known else None
+        if status is True:
+            continue
+        if status is False:
+            message = tr('Route 53 endpoint {0} (groups {1}) does not allow TCP 443 from {2} in subnet {3} ({4}).',
+                         endpoint['id'], ', '.join(ids), label, subnet['SubnetId'], subnet['CidrBlock'])
+            blockers.append(_issue(message, help_text, command, subnets=[subnet['SubnetId']]))
+            if label == 'Console' and len(ids) == 1:
+                blockers[-1]['consoleEndpoint'] = dict(endpoint=endpoint['id'], group=ids[0])
+        else:
+            unverified.append(_issue(tr('Check TCP 443 from {0} to Route 53 endpoint {1}. The source or rule coverage is uncertain.',
+                                        label, endpoint['id']), help_text, command))
+
+
 def _check_ec2_interface(aws, state, result, blockers, unverified):
     vpc_id = state['vpc']['VpcId']
     service_name = f'com.amazonaws.{aws.region}.ec2'
@@ -389,6 +464,7 @@ def inspect_required_network(aws, state, result):
     blockers, unverified = [], []
     _check_active_s3_routes(aws, result, blockers)
     _check_ec2_interface(aws, state, result, blockers, unverified)
+    check_route53_ingress(aws, state, result, blockers, unverified)
     if state.get('console_web_access', {}).get('mode') in PUBLIC_EC2_MODES:
         subnet = state['console_subnet']['SubnetId']
         table = result['subnetRouteTables'].get(subnet)

@@ -130,7 +130,15 @@ class DeploymentCleanupTests(unittest.TestCase):
              patch('cleanup.CMP') as cls, patch('cleanup.run_command', side_effect=self.run_command), \
              patch('cleanup_owned_resources.run_command', side_effect=self.run_command):
             cls.return_value.request.side_effect = self.cmp_request
-            result = main(['--ui', 'plain', '--cleanup-from', str(self.root), *args])
+            if '--preview' in args:
+                result = main(['--ui', 'plain', '--cleanup-from', str(self.root), *args])
+            else:
+                # Historical mutation engine still has regression coverage, but
+                # the new public entry must never invoke it for an old folder.
+                from deployment_cleanup import uninstall_deployment
+                from i18n import use_language
+                with use_language('zh-CN' if 'zh-CN' in args else 'en'):
+                    result = uninstall_deployment(fake_ui(), self.root, cluster_only='--cluster-only' in args)
             return result, cls.call_args.args[0] if cls.called else None
 
     def setUpProbe(self):

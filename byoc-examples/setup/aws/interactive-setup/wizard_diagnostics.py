@@ -174,6 +174,10 @@ class DiagnosticSession:
         self.operation_failed = False
         self.failed = False
         self.has_written = False
+        self.concise_failure = False
+        self.verification_incomplete = False
+        self.terraform_changes = {}
+        self.last_terraform_step = None
 
     def start(self, root, command):
         if not root.is_dir():
@@ -241,12 +245,33 @@ class DiagnosticSession:
         messages = {
             'finished': tr('Session result: Finished. No deployment completion was reported.'),
             'prepared': tr('Session result: Prepared. Deployment files are saved; deployment completion has not been verified.'),
-            'completed': tr('Session result: Completed. The deployment passed its required checks.'),
-            'paused': tr('Session result: Paused. Continue from the saved state when ready.'),
-            'failed': tr('Session result: Failed. Review the error and recovery instructions.'),
-            'interrupted': tr('Session result: Interrupted. Check the saved state before continuing.'),
+            'completed': tr('Session result: Completed.'),
+            'paused': tr('Session result: Paused. Keep the original directory and check the saved progress before continuing.'),
+            'failed': tr('Session result: Failed. Check the cause and next steps above before retrying.'),
+            'interrupted': tr('Session result: Interrupted. Check the last saved state before you resume.'),
         }
-        print(messages[outcome])
+        # Only style human-readable summaries. Keep paths, URLs and captured
+        # diagnostic output literal for support tools and non-interactive use.
+        line = print
+        if sys.stdout.isatty():
+            from display import Display
+            line = Display().prose
+        if self.verification_incomplete:
+            line(tr('Deployment succeeded. Kafka message verification or cleanup did not finish successfully.'))
+        elif outcome in ('failed', 'interrupted') and self.last_terraform_step:
+            name, action = self.last_terraform_step
+            print()
+            line(tr('Last Terraform step: {0} · {1}', name, action))
+            for state, label in [('installed', tr('Created')), ('destroyed', tr('Removed')),
+                                 ('uncertain', tr('Result unknown. Verify ownership and state before retrying'))]:
+                stages = [stage for stage, value in self.terraform_changes.items() if value == state]
+                if stages:
+                    line('• ' + label + ' · ' + ', '.join(stages))
+            if not self.terraform_changes:
+                line(tr('This run did not start a Terraform apply.'))
+        print()
+        if not self.verification_incomplete and not (outcome == 'failed' and self.concise_failure):
+            line(messages[outcome])
         if self.path is None:
             return result
         self.event('session_finished', outcome=outcome, exit_code=result)
@@ -256,9 +281,10 @@ class DiagnosticSession:
             return result
         if not self.failed:
             print(tr('Shareable diagnostic log saved to {0}', self.path))
+            if self.concise_failure:
+                return result
             print(tr('If you need help, review this file and include it when you contact AutoMQ Support.'))
-        print(tr('AutoMQ Slack community · {0}', SUPPORT_URL))
-        print(tr('AutoMQ Support email · {0}', SUPPORT_EMAIL))
+        print(tr('AutoMQ Slack community · {0}', SUPPORT_URL) + '  ·  ' + SUPPORT_EMAIL)
         return result
 
 
@@ -291,6 +317,20 @@ def complete_step(state):
 def record_event(event, **fields):
     if report := ACTIVE.get():
         report.event(event, **fields)
+
+
+def terraform_step(directory, action, result=None):
+    """Only fixed phase names, never paths, provider output or resource IDs."""
+    report = ACTIVE.get()
+    if not report or action not in ('plan', 'show', 'apply', 'state'):
+        return
+    name = directory.name
+    if name not in ('data', 'cluster-sg', 'fs-sg', 'runtime-iam', 'runtime-secret', 'console', 'console-init', 'dns', 'dns-records', 'kafka'):
+        name = 'other'
+    report.last_terraform_step = name, action
+    if result in ('uncertain', 'installed', 'destroyed'):
+        report.terraform_changes[name] = result
+    report.event('terraform_step', stage=name, action=action, outcome=report.terraform_changes.get(name, 'checking'))
 
 
 def record_wait_progress(stage, progress):
@@ -339,6 +379,11 @@ def mark_prepared():
 def mark_completed():
     if report := ACTIVE.get():
         report.reported_outcome = 'completed'
+
+
+def verification_incomplete():
+    if report := ACTIVE.get():
+        report.verification_incomplete = True
 
 
 def fail_operation():

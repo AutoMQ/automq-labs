@@ -104,9 +104,11 @@ class HuhForms:
         search_help = tr('No matches. Edit the search or press Esc to return to the list.')
         if no_match:
             search_help = no_match + ' ' + tr('Press Esc to clear the search and return to the list.')
-        result = self._run('select', title, keys, actions,
-                           noMatches=search_help,
-                           options=self._options(options), value=current)
+        # A distinct field kind also prevents older helpers from silently
+        # accepting the first row in a menu that needs explicit navigation.
+        kind = 'select-unfocused' if current is None else 'select'
+        result = self._run(kind, title, keys, actions, noMatches=search_help,
+                           options=self._options(options), value=current or '')
         return result['action'] or result['value']
 
     def multi(self, title, options, selected, count, actions):

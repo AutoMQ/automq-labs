@@ -154,7 +154,27 @@ func run() int {
 	return 0
 }
 
+// Huh sizes selects in terminal rows, not option count. Reserve space for
+// wrapped labels on short menus while keeping long resource lists scrollable.
+func selectRows(req request, width int) int {
+	rows := lipgloss.Height(lipgloss.Wrap(req.Title, width, ",.-; "))
+	available := max(1, width-lipgloss.Width(optionIndent+"> "))
+	for _, item := range req.Options {
+		rows += lipgloss.Height(lipgloss.Wrap(item.Label, available, ",.-; "))
+		if rows >= 9 {
+			return 9
+		}
+	}
+	return rows
+}
+
 func readForm(req request, input io.Reader, output io.Writer) (reply, error) {
+	// Huh always has a cursor. Keep it inactive until navigation, without
+	// adding an artificial option to the list, search results or guide.
+	unfocused := req.Kind == "select-unfocused"
+	if unfocused {
+		req.Kind = "select"
+	}
 	result := reply{Value: req.Value, Values: req.Values}
 	options := make([]huh.Option[string], 0, len(req.Options))
 	for _, item := range req.Options {
@@ -241,6 +261,9 @@ func readForm(req request, input io.Reader, output io.Writer) (reply, error) {
 		switch msg := message.(type) {
 		case tea.WindowSizeMsg:
 			width, height = max(1, msg.Width), max(1, msg.Height)
+			if req.Kind == "select" && description == "" {
+				field.WithHeight(selectRows(req, formWidth(width)))
+			}
 			if activeView == "options" && req.OptionGuide != nil {
 				offset = -1
 			}
@@ -400,6 +423,20 @@ func readForm(req request, input io.Reader, output io.Writer) (reply, error) {
 			result.Action = key
 			return tea.QuitMsg{}
 		}
+		if unfocused {
+			switch key {
+			case "enter", "tab", "shift+tab":
+				return nil
+			case "down", "j", "ctrl+j", "ctrl+n":
+				// Huh's internal cursor is already on the first item.
+				unfocused = false
+				return viewRefresh{}
+			case "up", "k", "ctrl+k", "ctrl+p", "home", "g", "end", "G", "ctrl+u", "ctrl+d", "/":
+				// Up wraps from the first item to the last. Search uses Huh's
+				// own filtered cursor and preserves the original option values.
+				unfocused = false
+			}
+		}
 		if req.Kind == "multi" && canSearch && (key == "enter" || key == "space") {
 			if value, ok := search.Hovered(); ok && slices.Contains(req.Actions, value) {
 				result.Action = value
@@ -452,7 +489,15 @@ func readForm(req request, input io.Reader, output io.Writer) (reply, error) {
 				BorderForeground(lipgloss.Color("3")).Padding(1, 1).
 				Width(min(width, 88)).Render(body)
 		}}).
-		WithTheme(huh.ThemeFunc(wizardTheme))
+		WithTheme(huh.ThemeFunc(func(dark bool) *huh.Styles {
+			styles := wizardTheme(dark)
+			if unfocused {
+				field := &styles.Focused
+				field.SelectedOption = field.UnselectedOption
+				field.SelectSelector = field.SelectSelector.SetString(optionIndent + "  ")
+			}
+			return styles
+		}))
 	err := form.Run()
 	return result, err
 }
@@ -598,13 +643,13 @@ func wizardTheme(dark bool) *huh.Styles {
 	accent := lipgloss.Color("4")
 	field.Base = lipgloss.NewStyle()
 	styles.Blurred.Base = field.Base
-	field.Title = field.Title.UnsetForeground().Bold(true)
+	field.Title = field.Title.Foreground(lipgloss.Color("6")).Bold(true)
 	field.Description = field.Description.UnsetForeground()
 	field.Option = field.Option.UnsetForeground()
-	field.SelectedOption = field.SelectedOption.Foreground(accent)
+	field.SelectedOption = field.SelectedOption.Foreground(accent).Bold(true)
 	field.UnselectedOption = field.UnselectedOption.UnsetForeground()
-	field.SelectSelector = field.SelectSelector.SetString(optionIndent + "> ").Foreground(accent)
-	field.MultiSelectSelector = field.MultiSelectSelector.SetString(optionIndent + "> ").Foreground(accent)
+	field.SelectSelector = field.SelectSelector.SetString(optionIndent + "> ").Foreground(accent).Bold(true)
+	field.MultiSelectSelector = field.MultiSelectSelector.SetString(optionIndent + "> ").Foreground(accent).Bold(true)
 	field.SelectedPrefix = field.SelectedPrefix.UnsetForeground().SetString("[x] ")
 	field.TextInput.Prompt = field.TextInput.Prompt.Foreground(accent)
 	field.BlurredButton = field.BlurredButton.UnsetForeground().UnsetBackground()

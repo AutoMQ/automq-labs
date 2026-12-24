@@ -12,6 +12,7 @@ from configuration_checkpoint import ConfigurationCheckpoint
 from core import AWSReadError, Back, ManualEntry
 from flows import AWSWizard
 from i18n import tr, use_language
+from model import cluster_version
 from setup import UI
 
 
@@ -49,6 +50,7 @@ class ManualJourneyUI(UI):
     def prompt(self, title, current=None, **kwargs):
         inputs = {
             '12-digit AWS account ID': ACCOUNT,
+            'Public IPv4 address of the machine that will install and open Console': '8.8.8.8',
             'AWS resource tags (optional)': '',
             'VPC ID': 'vpc-0123456789abcdef0',
             'VPC IPv4 CIDR': '10.20.0.0/16',
@@ -89,7 +91,7 @@ class ManualJourneyUI(UI):
             return str(current)
         raise AssertionError(f'No fixture value for {title}')
 
-    def confirm(self, text, *, details=None, accept=None, decline=None):
+    def confirm(self, text, *, details=None, accept=None, decline=None, edit_label=None):
         if accept:
             self.manual_confirmations.append(accept)
 
@@ -356,7 +358,14 @@ exit 254
                 'automq.azurecr.io/automq/automq-byoc-console:8.4.7-aws')
         for platform, console_mode in [('IAAS', 'new'), ('IAAS', 'existing'), ('K8S', 'new'), ('K8S', 'existing')]:
             with self.subTest(platform=platform, console=console_mode), TemporaryDirectory() as temp:
-                ui = ManualJourneyUI(platform, console_mode)
+                class MetadataJourneyUI(ManualJourneyUI):
+                    def prompt(self, title, current=None, **kwargs):
+                        if title == "Optional cluster description":
+                            return "Reviewed test cluster"
+                        if title == "AWS resource tags (optional)":
+                            return "Team=platform"
+                        return super().prompt(title, current, **kwargs)
+                ui = MetadataJourneyUI(platform, console_mode)
                 folder = Path(temp) / 'output'
                 wizard = AWSWizard(folder, ui=ui, aws_factory=unexpected, home_reader=unexpected)
                 wizard.enable_configuration_modes()
@@ -382,7 +391,7 @@ exit 254
                 self.assertIn('Deployment file guide:', summary)
                 self.assertIn('--deploy-from', summary)
                 if console_mode == 'existing':
-                    self.assertIn('The wizard submits the Kafka creation request through the existing Console OpenAPI.', summary)
+                    self.assertIn('At deployment, the wizard submits the Kafka creation request through the existing Console OpenAPI.', summary)
                 else:
                     self.assertIn('Choose EC2 for both, or run both on the same EKS cluster.', summary)
                 self.assertTrue(ui.manual_confirmations)
@@ -392,6 +401,63 @@ exit 254
                 self.assertNotIn('Choose how the wizard uses AWS permissions', '\n'.join(ui.messages))
                 review = json.loads((folder / 'review.json').read_text())
                 self.assertEqual(review['manualVerification']['status'], 'operator-attested')
+                handoff = folder / 'terraform-ordinary-handoff'
+                manifest = json.loads((handoff / 'manifest.json').read_text())
+                self.assertEqual(manifest['input_source'], 'wizard_review')
+                self.assertEqual(manifest['reviewed_target'], {'environment_id': state['home']['environmentId']})
+                self.assertEqual(manifest['reviewed_metadata'], {'description': state['description'], 'tags': state['tags']})
+                self.assertEqual(manifest['reviewed_metadata']['description'], 'Reviewed test cluster')
+                self.assertEqual(manifest['reviewed_metadata']['tags'], [{'name': 'Team', 'value': 'platform'}])
+                self.assertEqual(manifest['reviewed_security_choices']['authentication_methods'], state['auth'])
+                self.assertEqual(manifest['reviewed_security_choices']['transit_encryption_modes'], state['transport'])
+                if platform == 'K8S' and console_mode == 'new':
+                    from setup import main as setup_main
+                    stage = manifest['reviewed_console_stage']
+                    self.assertEqual(stage['kube_context'], state['console_eks']['arn'])
+                    self.assertIn('Chart.yaml', stage['chart_files'])
+                    target = Path(temp) / 'native-console'
+                    with patch('builtins.print'):
+                        self.assertEqual(setup_main(['--terraform-native-console-package', str(target), '--terraform-input', str(handoff / 'manifest.json')]), 0)
+                    native_manifest = json.loads((target / 'manifest.json').read_text())
+                    self.assertEqual(native_manifest['owned_resource'], 'helm_release.console')
+                    self.assertEqual(native_manifest['required_external_inputs'], ['kubeconfig_path'])
+                    self.assertNotIn('fixture-home-secret', (target / 'ordinary.auto.tfvars.json').read_text())
+                else:
+                    self.assertNotIn('reviewed_console_stage', manifest)
+
+                from setup import main as setup_main
+                native = Path(temp) / 'native'
+                with patch('builtins.print'):
+                    result = setup_main(['--terraform-native-package', str(native), '--terraform-input', str(handoff / 'manifest.json')])
+                if manifest['native_unmapped']:
+                    self.assertEqual(result, 1)
+                    self.assertFalse(native.exists())
+                else:
+                    self.assertEqual(result, 0)
+                    ordinary = json.loads((native / 'ordinary.auto.tfvars.json').read_text())['ordinary']
+                    self.assertEqual(ordinary['description'], 'Reviewed test cluster')
+                    self.assertEqual(ordinary['tags'], {'Team': 'platform'})
+
+                self.assertIn('terraform-ordinary-handoff/README.md', (folder / 'deployment-files.md').read_text())
+                self.assertEqual(manifest['execution_status'], 'not_executable')
+                self.assertEqual(manifest['ordinary_request']['ordinary']['name'], state['name'])
+                self.assertEqual(manifest['ordinary_request']['ordinary']['node_count'], state['node_count'])
+                self.assertEqual(manifest['ordinary_request']['ordinary']['version'], cluster_version(state['home']))
+                self.assertNotIn('fixture-home-secret', (handoff / 'manifest.json').read_text())
+                if platform == 'IAAS':
+                    variables = json.loads((handoff / 'kafka.ordinary.tfvars.json').read_text())
+                    self.assertEqual(variables['instance_name'], state['name'])
+                    self.assertEqual(variables['broker_instance_type'], state['instance_type'])
+                    self.assertEqual(variables['schema_registry_enabled'], state['schema'])
+                    if console_mode == 'new':
+                        self.assertEqual(manifest['status'], 'partial_ordinary_variables')
+                        values = json.loads((handoff / 'console.ordinary.tfvars.json').read_text())
+                        self.assertNotIn('name_prefix', values)
+                        self.assertEqual(values['console_image'], state['home']['image'])
+                else:
+                    self.assertEqual(manifest['status'], 'unsupported')
+                    self.assertFalse(list(handoff.glob('*.tfvars.json')))
+
                 self.assertIn('VPC', review['manualVerification']['resources'])
                 self.assertNotIn('State', state['vpc'])
                 self.assertEqual((folder / 'deployment-preparation' / 'preparation-plan.json').is_file(), True)
@@ -461,6 +527,32 @@ exit 254
         self.assertEqual(state['account'], ACCOUNT)
         self.assertEqual(wizard.software_exit, 0)
         self.assertTrue((folder / 'helm' / 'values.json').is_file())
+        handoff = folder / 'terraform-ordinary-handoff'
+        manifest = json.loads((handoff / 'manifest.json').read_text())
+        self.assertEqual(manifest['mode'], 'direct_eks')
+        from hashlib import sha256
+        self.assertEqual(manifest['reviewed_target']['namespace'], state['namespace'])
+        self.assertEqual(manifest['reviewed_target']['kube_context'], state['eks']['arn'])
+        self.assertEqual(manifest['reviewed_target']['reviewed_values_sha256'],
+                         sha256((folder / 'helm' / 'values.json').read_bytes()).hexdigest())
+
+        self.assertIn('terraform-ordinary-handoff/README.md', (folder / 'README.md').read_text())
+        self.assertEqual(manifest['status'], 'unsupported')
+        self.assertEqual(manifest['ordinary_request']['wal'], wal)
+        if wal in ('efs', 'fsx'):
+            from native_terraform_package import render_package
+            native = render_package(manifest['ordinary_request'], manifest['reviewed_target'],
+                                    manifest['reviewed_storage'])
+            values = json.loads((folder / 'helm' / 'values.json').read_text())
+            storage = json.loads(native['ordinary.auto.tfvars.json'])['ordinary']['reviewed_storage']
+            self.assertEqual(storage['claim_name'], values['extraVolumes'][0]['persistentVolumeClaim']['claimName'])
+            self.assertEqual(storage['file_system_count'], state['filesystem']['fileSystemCount'])
+            self.assertEqual(storage['throughput_mibps_per_file_system'], state['filesystem']['throughputMiBpsPerFileSystem'])
+
+        self.assertEqual(manifest['ordinary_request']['ordinary']['version'], state['home']['softwareVersion'])
+        self.assertIsNone(manifest['ordinary_request']['ordinary']['schema_registry'])
+        self.assertFalse(list(handoff.glob('*.tfvars.json')))
+
         self.assertTrue((folder / 'iam' / 'cluster-permissions.json').is_file())
         self.assertTrue((folder / 'iam' / 'cluster-trust-policy.json').is_file())
         self.assertTrue((folder / 'EKS-RBAC.md').is_file())
@@ -497,18 +589,19 @@ exit 254
         self.assertNotIn('Console deploys Kafka Pods', summary)
         self.assertNotIn('Checking the wizard’s read-only AWS access', summary)
 
-    def test_automatic_account_is_read_once_after_the_permissions_choice(self):
+    @staticmethod
+    def discovery_response(service, operation):
+        from discovery_permissions import _reads
+        read = next(r for r in _reads('K8S', 'software', ()) if (r.service, r.operation) == (service, operation))
+        return {read.field: {'Value': 'ami-abcd'} if read.scope == 'public-ami' else []}
+
+    def test_automatic_account_is_read_once_without_another_choice(self):
         with TemporaryDirectory() as temp:
             messages = []
             identity = {'Account': ACCOUNT, 'Arn': f'arn:aws:sts::{ACCOUNT}:assumed-role/guide/session'}
             aws = Mock(region=REGION)
-            aws.read.side_effect = lambda service, operation, *args: identity if service == 'sts' else {}
-
-            def answer(_):
-                aws.read.assert_not_called()
-                return 'current'
-
-            wizard = AWSWizard(Path(temp) / 'output', ui=UI(read=answer, show=messages.append))
+            aws.read.side_effect = lambda svc, op, *args: identity if svc == 'sts' else self.discovery_response(svc, op)
+            wizard = AWSWizard(Path(temp) / 'output', ui=UI(read=unexpected, show=messages.append))
             wizard.enable_configuration_modes()
             wizard.state.update(configuration_mode='automatic', home={'region': REGION},
                                 deploy_type='K8S', console_mode='software')
@@ -526,7 +619,7 @@ exit 254
     def test_automatic_account_read_failure_can_retry_or_switch_to_offline(self):
         for action in ('retry', 'manual'):
             with self.subTest(action=action), TemporaryDirectory() as temp:
-                answers = iter(['current', action, ACCOUNT] if action == 'manual' else ['current', action])
+                answers = iter([action, ACCOUNT] if action == 'manual' else [action])
                 messages = []
                 wizard = AWSWizard(Path(temp) / 'output', ui=UI(read=lambda _: next(answers), show=messages.append))
                 wizard.state.update(configuration_mode='automatic', home={'region': REGION},
@@ -540,7 +633,7 @@ exit 254
 
                 def read(service, operation, *args):
                     if service != 'sts':
-                        return {}
+                        return self.discovery_response(service, operation)
                     response = next(identities)
                     if isinstance(response, Exception):
                         raise response
@@ -575,7 +668,7 @@ exit 254
                 failed = {
                     'identity': {'Account': ACCOUNT, 'Arn': f'arn:aws:iam::{ACCOUNT}:role/guide'},
                     'identity_error': None, 'failed_groups': ['network'],
-                    'checks': [{'group': 'network', 'status': 'failed', 'action': 'ec2:DescribeVpcs'}],
+                    'checks': [{'group': 'network', 'status': 'failed', 'category': 'denied', 'action': 'ec2:DescribeSubnets'}],
                 }
                 with patch('discovery_permissions.run_discovery_preflight', return_value=failed) as probe:
                     wizard.discovery_preflight()
@@ -583,37 +676,36 @@ exit 254
                 self.assertEqual(wizard.resource('network', lambda: 'discovered', unexpected), 'discovered')
                 self.assertEqual(wizard.resource('eks', lambda: 'discovered', unexpected), 'discovered')
                 text = '\n'.join(messages)
-                self.assertIn('Let the wizard check permissions (recommended)', text)
-                self.assertIn('Continue with current permissions and enter values manually if needed', text)
+                self.assertNotIn('Let the wizard check permissions (recommended)', text)
+                self.assertIn('Continue discovery and enter values manually where available', text)
                 self.assertIn(expected_scope, text)
                 self.assertNotIn('Choose optional discovery permissions', text)
                 probe.assert_called_once()
                 self.assertTrue((wizard.directory / 'discovery-read-policy.json').is_file())
 
-    def test_configuration_and_preflight_describe_distinct_decisions_without_skipping_options(self):
-        for mode in ('new', 'existing', 'software'):
-            with self.subTest(mode=mode), TemporaryDirectory() as temp:
-                answers = iter(['automatic', 'manual', ACCOUNT])
+    def test_automatic_choice_authorizes_just_the_existing_reads_for_each_route(self):
+        for platform, mode in [('IAAS', 'new'), ('IAAS', 'existing'), ('K8S', 'new'),
+                               ('K8S', 'existing'), ('K8S', 'software')]:
+            with self.subTest(mode=mode, platform=platform), TemporaryDirectory() as temp:
                 messages = []
-                wizard = AWSWizard(Path(temp) / 'output', ui=UI(read=lambda _: next(answers), show=messages.append))
+                answer = Mock(side_effect=['automatic'])
+                wizard = AWSWizard(Path(temp) / 'output', ui=UI(read=answer, show=messages.append))
                 wizard.configuration_mode()
                 self.assertEqual(wizard.state['configuration_mode'], 'automatic')
                 before = '\n'.join(messages)
                 self.assertIn('Manual entry only checks input formats.', before)
-                messages.clear()
-                wizard.state.update(home={'region': REGION}, deploy_type='K8S', console_mode=mode)
-                aws = Mock(region=REGION)
-                wizard.aws = aws
-                with patch('discovery_permissions.run_discovery_preflight', side_effect=unexpected):
+                self.assertIn('No AWS resources are changed.', before)
+                self.assertIn('Review the read-only IAM policy', before)
+                wizard.state.update(home={'region': REGION}, deploy_type=platform, console_mode=mode)
+                wizard.aws = Mock(region=REGION)
+                identity = {'Account': ACCOUNT, 'Arn': f'arn:aws:iam::{ACCOUNT}:role/guide'}
+                with patch('discovery_permissions.run_discovery_preflight',
+                           return_value={'identity': identity, 'identity_error': None, 'checks': []}) as probe:
                     wizard.discovery_preflight()
-                after = '\n'.join(messages)
-                self.assertIn('You chose automatic discovery.', after)
-                self.assertIn('You can plan without AWS or Kubernetes permissions.', after)
-                self.assertNotIn('to export deployment files and IAM policies for an operator with access', after)
-                self.assertIn('Plan manually and export (no cloud permissions required)', after)
-                self.assertEqual(wizard.state['configuration_mode'], 'manual')
+                probe.assert_called_once_with(wizard.aws, None, platform, mode, features=set())
                 self.assertEqual(wizard.state['account'], ACCOUNT)
-                aws.read.assert_not_called()
+                answer.assert_called_once()
+                self.assertTrue(wizard._fixed_step)
 
     def test_preflight_can_switch_to_manual_planning_before_any_aws_checks(self):
         with TemporaryDirectory() as temp:
@@ -622,6 +714,7 @@ exit 254
             wizard = AWSWizard(Path(temp) / 'output', ui=UI(read=lambda _: next(answers), show=messages.append))
             wizard.state.update(configuration_mode='automatic', home={'region': REGION},
                                 deploy_type='K8S', console_mode='software')
+            wizard.checkpoint = Mock()  # Legacy checkpoint without first-step intent
             aws = Mock(region=REGION)
             wizard.aws = aws
             with patch('discovery_permissions.run_discovery_preflight', side_effect=unexpected):
@@ -631,14 +724,14 @@ exit 254
             self.assertEqual(wizard.state['account'], ACCOUNT)
             self.assertEqual(wizard.state['home']['region'], REGION)
             output = '\n'.join(messages)
-            self.assertIn('You can plan without AWS or Kubernetes permissions.', output)
-            self.assertIn('Plan manually and export (no cloud permissions required)', output)
+            self.assertIn('Start read-only discovery', output)
+            self.assertIn('Enter resources manually and export Terraform configuration (no AWS access required)', output)
             self.assertIn('Enter the AWS account where Kafka will run.', output)
 
     def test_preflight_can_review_the_full_policy_before_any_aws_checks(self):
         with TemporaryDirectory() as temp:
             messages = []
-            answers = iter(['policy', ACCOUNT, 'json', 'back', 'current'])
+            answers = iter(['i', ACCOUNT, 'json', 'back', 'automatic'])
             identity = {'Account': ACCOUNT, 'Arn': f'arn:aws:iam::{ACCOUNT}:role/guide'}
             with patch('discovery_permissions.run_discovery_preflight',
                        return_value={'identity': identity, 'identity_error': None, 'checks': []}) as probe:
@@ -650,7 +743,10 @@ exit 254
                 wizard.state.update(configuration_mode='automatic', home={'region': REGION},
                                     deploy_type='IAAS', console_mode='new')
                 wizard.aws = Mock(region=REGION)
+                wizard.home_reader = Mock(return_value={'available': True})
+                wizard.configuration_mode()
                 wizard.discovery_preflight()
+                wizard.home_reader.assert_called_once()
                 probe.assert_called_once()
             output = '\n'.join(messages)
             summary, _, _ = output.partition('Complete read-only policy JSON')
@@ -666,7 +762,7 @@ exit 254
 
     def test_preflight_can_review_policy_and_retry_after_failed_reads(self):
         with TemporaryDirectory() as temp:
-            answers = iter(['prepare', 'policy', 'back', 'retry'])
+            answers = iter(['i', 'back', 'retry'])
             messages = []
             wizard = AWSWizard(Path(temp) / 'output', ui=UI(read=lambda _: next(answers), show=messages.append))
             wizard.state.update(configuration_mode='automatic', account=ACCOUNT, home={'region': REGION},
@@ -674,7 +770,7 @@ exit 254
             wizard.aws = Mock(region=REGION)
             passed = {'identity': {'Account': ACCOUNT, 'Arn': f'arn:aws:iam::{ACCOUNT}:role/guide'},
                       'identity_error': None, 'checks': []}
-            denied = {**passed, 'checks': [{'status': 'failed', 'action': 'ec2:DescribeVpcs'}]}
+            denied = {**passed, 'checks': [{'status': 'failed', 'category': 'denied', 'action': 'ec2:DescribeVpcs'}]}
             with patch('discovery_permissions.run_discovery_preflight', side_effect=[denied, passed]) as probe:
                 wizard.discovery_preflight()
             self.assertEqual(probe.call_count, 2)
@@ -682,6 +778,53 @@ exit 254
             self.assertIn('discovery-read-policy.json', output)
             self.assertIn('route53:ListHostedZonesByVPC', output)
             self.assertIn('Read-only checks passed', output)
+
+    def test_mismatched_account_only_checks_identity_and_back_never_approves(self):
+        for language in ('en', 'zh-CN'):
+            with TemporaryDirectory() as temp, use_language(language):
+                lines = []
+                aws = Mock(region=REGION)
+                aws.read.return_value = {'Account': '210987654321', 'Arn': 'arn:aws:iam::210987654321:role/other'}
+                wizard = AWSWizard(Path(temp) / 'output', ui=UI(read=lambda _: 'b', show=lines.append))
+                wizard.state.update(configuration_mode='automatic', discovery_intent='automatic', account=ACCOUNT,
+                                    home={'region': REGION}, deploy_type='IAAS', console_mode='new')
+                wizard.aws = aws
+                with self.assertRaises(Back):
+                    wizard.discovery_preflight()
+                self.assertEqual(wizard.state['account'], ACCOUNT)
+                self.assertEqual(wizard.state['configuration_mode'], 'automatic')
+                aws.read.assert_called_once_with('sts', 'get-caller-identity')
+                self.assertFalse((wizard.directory / 'discovery-read-policy.json').exists())
+                self.assertIn(tr('The AWS CLI is using account {0}, but this deployment targets account {1}.',
+                                 '210987654321', ACCOUNT), '\n'.join(lines))
+
+    def test_non_permission_failures_never_offer_partial_discovery(self):
+        for code in ('ExpiredToken', 'EndpointConnectionError', 'UnexpectedResponse'):
+            with self.subTest(code=code), TemporaryDirectory() as temp:
+                messages = []
+                answers = Mock(side_effect=['manual'])
+                wizard = AWSWizard(Path(temp) / 'output', ui=UI(read=answers, show=messages.append))
+                wizard.state.update(configuration_mode='automatic', home={'region': REGION},
+                                    deploy_type='K8S', console_mode='software')
+                wizard.snapshots = [dict(wizard.state)]
+                error = AWSReadError('ec2', 'describe-vpcs', code)
+                wizard.aws = Mock(region=REGION)
+                def read(service, *args):
+                    if service == 'sts':
+                        return {'Account': ACCOUNT, 'Arn': f'arn:aws:iam::{ACCOUNT}:role/guide'}
+                    raise error
+
+                wizard.aws.read.side_effect = read
+                wizard.discovery_preflight()
+                output = '\n'.join(messages)
+                self.assertIn(error.message, output)
+                self.assertIn(error.recovery[0], output)
+                self.assertNotIn('Continue discovery', output)
+                self.assertNotIn('View and save', output)
+                self.assertNotIn('Read-only checks passed', output)
+                answers.assert_called_once()
+                self.assertEqual(wizard.state['account'], ACCOUNT)
+                self.assertEqual(wizard.snapshots[0]['configuration_mode'], 'manual')
 
     def test_explicit_manual_action_preserves_other_groups(self):
         def switch():

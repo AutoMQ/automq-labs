@@ -7,12 +7,23 @@ from unittest.mock import Mock, patch
 from core import Back
 from flows import AWSWizard
 from i18n import tr, use_language
-from option_details import recommendation_label
+from option_details import option_guide, recommendation_label
 from setup import UI
 from test_setup import fixture
 
 
 class RecommendationTests(unittest.TestCase):
+    def test_handoff_and_verification_help_distinguish_approval_and_retry(self):
+        for language, boundary, mtls in [('zh-CN', '不会授权变更', '独立的客户端证书'),
+                                         ('en', 'does not authorize any changes', 'separate client identity')]:
+            with self.subTest(language=language), use_language(language):
+                for title, key, expected in [
+                        ('How do you want to use this Terraform bundle?', 'local', boundary),
+                        ('Check Kafka reads and writes?', 'skip', '--verify-from'),
+                        ('TLS server certificate', 'test', mtls)]:
+                    detail = option_guide(tr(title), [(key, key)])
+                    self.assertIn(expected, ' '.join(detail.text_lines()))
+
     def wizard(self, directory, renderer):
         lines = []
         menus = []
@@ -46,8 +57,8 @@ class RecommendationTests(unittest.TestCase):
                         if mode != 'software':
                             wizard.console_choice()
                             self.assertEqual(wizard.state['console_mode'], mode)
-                            label = ('Install a new Console (recommended if none)' if mode == 'new'
-                                     else 'Use an existing Console (recommended if ready)')
+                            label = ('Install a new Console (recommended for first setup)' if mode == 'new'
+                                     else 'Use an existing Console (team-managed)')
                             self.assert_menu(renderer, lines, menus, tr(label), 1 if mode == 'new' else 2)
                             wizard.deployment()
                             self.assertEqual(wizard.state['deploy_type'], 'IAAS')
@@ -61,14 +72,15 @@ class RecommendationTests(unittest.TestCase):
                                          recommendation_label('Quick start with three nodes', tr('a trial has no workload estimates')), 1)
                         if mode == 'software':
                             wizard.software_wal()
-                            self.assertEqual(wizard.state['software_fs'], 's3')
-                            number = 1
+                            self.assertEqual(wizard.state['software_fs'], 'ebs')
+                            number = 2
                         else:
                             wizard.wal()
-                            self.assertEqual(wizard.state['wal'], 'S3WAL')
-                            number = 2
+                            number = 1
+                        self.assertEqual(wizard.state['wal'], 'EBSWAL')
                         self.assert_menu(renderer, lines, menus,
-                                         recommendation_label('S3 WAL', tr('you want a quick start without dedicated WAL disks or a shared file system')), number)
+                                         recommendation_label('EBS WAL') + ' · ' + tr('P99 < 10 ms · one fixed 20 GiB volume per node'),
+                                         number)
                         if mode != 'software':
                             wizard.schema()
                             self.assertFalse(wizard.state['schema'])
@@ -78,6 +90,103 @@ class RecommendationTests(unittest.TestCase):
                             self.assertEqual(wizard.state['metrics_auth'], 'off')
                             self.assert_menu(renderer, lines, menus,
                                              recommendation_label('Disabled', tr('you do not need an external metrics destination')), 1)
+
+    def test_first_steps_distinguish_read_access_and_deployment_without_restart(self):
+        for language in ('en', 'zh-CN'):
+            zh = language == 'zh-CN'
+            for renderer in ('plain', 'huh'):
+                with self.subTest(language=language, renderer=renderer), TemporaryDirectory() as tmp, use_language(language):
+                    wizard, lines, menus = self.wizard(Path(tmp) / 'out', renderer)
+                    wizard.configuration_mode()
+                    wizard.console_choice()
+                    text = '\n'.join(lines)
+                    for phrase in (('从列表', '无需复制', '部署需要另行授权', '无需 AWS 权限', 'Terraform', '日常运维')
+                                   if zh else ('from lists', 'copying IDs', 'separate permissions', 'without AWS access',
+                                               'Terraform', 'upgrades and scaling')):
+                        self.assertIn(phrase, text)
+                    self.assertNotIn('--terraform-handoff', text)
+                    self.assertEqual(wizard.state['configuration_mode'], 'automatic')
+                    self.assertEqual(wizard.state['console_mode'], 'new')
+
+    def test_ec2_terraform_limits_have_alternatives_and_no_conflicting_recommendation(self):
+        from option_details import option_guide
+
+        for language in ('en', 'zh-CN'):
+            zh = language == 'zh-CN'
+            for method in ('manual', 'automatic'):
+                with self.subTest(language=language, method=method), TemporaryDirectory() as tmp, use_language(language):
+                    wizard, lines, _ = self.wizard(Path(tmp) / 'out', 'plain')
+                    wizard.state.update(configuration_mode=method, console_mode='new', console_deploy='IAAS',
+                                        deploy_type='IAAS', transport=['plaintext'])
+                    class MenuShown(Exception):
+                        pass
+
+                    wizard.option = Mock(side_effect=MenuShown)
+                    cases = [
+                        (wizard.data_bucket, ['managed', 'existing'], {'managed'}, '专用桶' if zh else 'dedicated Kafka bucket'),
+                        (wizard.dns_mode, ['private', 'public'], {'public'}, '私有 DNS' if zh else 'Private DNS'),
+                        (wizard.console_web, ['url', 'private', 'public-https', 'public-ssh', 'public-http', 'api'],
+                         {'url', 'public-https', 'public-http', 'api'}, 'SSH 隧道' if zh else 'SSH tunnel'),
+                    ]
+                    for page, ids, unsupported, alternative in cases:
+                        lines.clear()
+                        with self.assertRaises(MenuShown):
+                            page()
+                        title, choices, *_ = wizard.option.call_args.args
+                        self.assertEqual([key for key, _ in choices], ids)
+                        text = '\n'.join(lines)
+                        self.assertIn(alternative, text)
+                        self.assertNotIn('选第二项' if zh else 'second option', text)
+                        for key, label in choices:
+                            label = tr(label)
+                            limited = '不支持' in label if zh else ('Not supported' in label or 'Unavailable' in label)
+                            self.assertEqual(limited, key in unsupported, label)
+                            if key in unsupported:
+                                self.assertNotIn('推荐' if zh else 'recommended', label)
+                    # Native EC2 now supports EFS. The global strategy selects its source.
+                    wizard.delivery = Mock()
+                    for policy, label in (
+                        ('create', 'Create dedicated EFS storage at deployment'),
+                        ('reuse', 'Use an existing EFS file system and Access Point'),
+                    ):
+                        wizard.state['resource_strategy'] = policy
+                        with self.assertRaises(MenuShown):
+                            wizard.console_storage()
+                        _, choices, default = wizard.option.call_args.args
+                        self.assertEqual(default, 'ebs')
+                        self.assertEqual(choices, [
+                            ('ebs', recommendation_label('Use the default EBS data volume',
+                                                         tr('you do not need shared Console storage'))),
+                            ('efs', tr(label)),
+                        ])
+                    guide = option_guide(tr('Security group preparation'), [('terraform', 'Terraform')])
+                    self.assertIn('Terraform', guide.entries[0]['effect'])
+
+    def test_trial_web_requires_explicit_choice_and_preserves_old_tunnel(self):
+        for language in ('en', 'zh-CN'):
+            for renderer in ('plain', 'huh'):
+                for previous in ('new', 'saved', 'draft', 'access'):
+                    with self.subTest(language=language, renderer=renderer, previous=previous), \
+                            TemporaryDirectory() as tmp, use_language(language):
+                        wizard, lines, menus = self.wizard(Path(tmp) / 'out', renderer)
+                        wizard.delivery = True
+                        wizard.state.update(console_mode='new', console_deploy='IAAS', deploy_type='IAAS',
+                                            console_key_pair={'CreateAtInstall': True},
+                                            console_security_group={'CreateAtInstall': True})
+                        if previous == 'saved':
+                            wizard.state['_choices'] = {'console.web': 'public-ssh'}
+                        elif previous == 'draft':
+                            wizard.ui.step_inputs = {('option', 'console.web'): 'public-ssh'}
+                        elif previous == 'access':
+                            wizard.state['console_web_access'] = {'mode': 'public-ssh'}
+                        wizard.public_console_access = Mock(side_effect=lambda old, mode: {'mode': mode})
+                        wizard.console_web()
+                        shown = str(menus if renderer == 'huh' else lines)
+                        self.assertIn(tr('Direct public IP access (testing only)'), shown)
+                        self.assertEqual(tr('Keep the previous SSH tunnel (no public web access)') in shown,
+                                         previous != 'new')
+                        self.assertEqual(wizard.state['console_web_access']['mode'],
+                                         'private' if previous == 'new' else 'public-ssh')
 
     def test_saved_preferences_survive_recommendation_display(self):
         for language in ('en', 'zh-CN'):
@@ -110,7 +219,7 @@ class RecommendationTests(unittest.TestCase):
                             with self.assertRaises(Back):
                                 wizard.certificate()
                         self.assertEqual(generate.called, bool(state_choice))
-                        label = tr('Generate a local test TLS certificate (test only)')
+                        label = tr('Generate test certificates automatically (test only)')
                         if renderer == 'huh':
                             self.assertIn(label, [text for _, text in menus[-1][1]])
                             self.assertEqual(menus[-1][2], '3' if state_choice else '1')
@@ -127,8 +236,13 @@ class RecommendationTests(unittest.TestCase):
                     wizard.configuration_mode()
                     self.assertEqual(wizard.state['configuration_mode'], 'automatic')
                     self.assert_menu(renderer, lines, menus,
-                                     recommendation_label('Discover and check AWS resources using this machine',
-                                                          tr('this machine has AWS read access')), 1)
+                                     tr('Discover AWS resources (recommended with read access)'), 1)
+                    manual = '手动填写' if language == 'zh-CN' else 'Enter resources manually'
+                    if renderer == 'huh':
+                        _, rows, _ = menus[-1]
+                        self.assertEqual(rows[1][1], manual)
+                    else:
+                        self.assertIn(f'2. {manual}', lines)
                     wizard.state.update(console_mode='new', console_deploy='K8S')
                     wizard.console_web()
                     self.assertEqual(wizard.state['console_web_access']['mode'], 'local')
