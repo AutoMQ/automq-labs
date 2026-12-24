@@ -41,7 +41,7 @@ variable "tke_cluster_name" {
 variable "tke_cluster_version" {
   description = "Kubernetes version for the TKE cluster."
   type        = string
-  default     = "1.32.2"
+  default     = "1.36"
 }
 
 variable "node_os" {

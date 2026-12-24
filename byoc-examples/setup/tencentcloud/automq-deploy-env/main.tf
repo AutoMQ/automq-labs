@@ -179,7 +179,7 @@ resource "tencentcloud_kubernetes_cluster" "main" {
   cluster_deploy_type     = "MANAGED_CLUSTER"
   container_runtime       = "containerd"
   kube_proxy_mode         = "ipvs"
-  cluster_version         = "1.32.2"
+  cluster_version         = "1.36"
 
   # Grant cluster admin role to the identity creating the cluster (e.g., lark-saml)
   acquire_cluster_admin_role = true
