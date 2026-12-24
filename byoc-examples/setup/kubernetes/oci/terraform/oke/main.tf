@@ -16,7 +16,7 @@ module "oke" {
 
   compartment_id     = var.compartment_id
   cluster_name       = local.cluster_name
-  kubernetes_version = "v1.36.1"
+  kubernetes_version = "v1.37.1"
 
   create_vcn   = false
   vcn_id       = var.vcn_id

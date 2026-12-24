@@ -24,10 +24,9 @@ resource "helm_release" "autoscaler" {
   ]
 
   # Keep Cluster Autoscaler on the same minor version as the EKS control plane.
-  # Chart 9.59.0 defaults to v1.35.0 while the v1.36 image is already released.
   set {
     name  = "image.tag"
-    value = "v1.36.1"
+    value = "v1.37.0"
   }
 
   timeout = 600

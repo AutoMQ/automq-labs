@@ -2,6 +2,11 @@ locals {
   automq_network_tag = "${var.name_prefix}-automq-workload"
 }
 
+data "google_container_engine_versions" "regional" {
+  project  = var.project_id
+  location = var.region
+}
+
 resource "google_container_cluster" "main" {
   project                  = var.project_id
   name                     = "${var.name_prefix}-gke"
@@ -11,6 +16,7 @@ resource "google_container_cluster" "main" {
   subnetwork               = var.workload_subnet_id
   initial_node_count       = 1
   deletion_protection      = false
+  min_master_version       = data.google_container_engine_versions.regional.release_channel_latest_version["STABLE"]
   networking_mode          = "VPC_NATIVE"
   enable_l4_ilb_subsetting = true
 
