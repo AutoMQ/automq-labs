@@ -380,7 +380,9 @@ print('DIGEST=' + hashlib.sha256(ui.secret('Enter password').encode()).hexdigest
         expect('Enter name')
         expect('Keyboard shortcuts  [Enter] Submit')
         expect('[F2] View summary')
-        send(b'before-')
+        # Send one paste event so Huh renders the prefix in one frame.
+        # Per-key redraws can emit only the changed suffix in the PTY stream.
+        send(b'\x1b[200~before-\x1b[201~')
         expect('before-')
         send(b'\x1bOQ')
         expect('╭─')
