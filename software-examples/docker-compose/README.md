@@ -181,8 +181,10 @@ If ports are already in use, modify the port mappings in `docker-compose.yaml`:
 
 ```yaml
 ports:
-  - "19092:9092"  # Change 19092 to an available port
+  - "19092:19092"  # Change the first 19092 to an available port
 ```
+
+For the AutoMQ ports, also set the new port in `HOST://localhost:19092` under `advertised.listeners` of the same controller. Clients on the host connect to that address.
 
 ### Insufficient resources
 

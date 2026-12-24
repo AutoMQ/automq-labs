@@ -127,9 +127,10 @@ services:
         node.id=0
         controller.quorum.voters=0@controller1:9093,1@controller2:9093,2@controller3:9093
         controller.quorum.bootstrap.servers=controller1:9093,controller2:9093,controller3:9093
-        listeners=PLAINTEXT://:9092,CONTROLLER://:9093
+        listeners=PLAINTEXT://:9092,HOST://:19092,CONTROLLER://:9093
         inter.broker.listener.name=PLAINTEXT
-        advertised.listeners=PLAINTEXT://controller1:9092
+        advertised.listeners=PLAINTEXT://controller1:9092,HOST://localhost:19092
+        listener.security.protocol.map=PLAINTEXT:PLAINTEXT,HOST:PLAINTEXT,CONTROLLER:PLAINTEXT
         controller.listener.names=CONTROLLER
         log.dirs=/tmp/kraft-combined-logs
         s3.data.buckets=0@s3://automq-data?region=us-east-1&endpoint=http://minio:9000&pathStyle=true
@@ -143,7 +144,7 @@ services:
         /opt/automq/kafka/bin/kafka-storage.sh format -t "$$CLUSTER_ID" -c /tmp/server.properties --ignore-formatted || true
         exec /opt/automq/kafka/bin/kafka-server-start.sh /tmp/server.properties
     ports:
-      - "19092:9092"
+      - "19092:19092"
     networks:
       automq_net:
     depends_on:
@@ -167,9 +168,10 @@ services:
         node.id=1
         controller.quorum.voters=0@controller1:9093,1@controller2:9093,2@controller3:9093
         controller.quorum.bootstrap.servers=controller1:9093,controller2:9093,controller3:9093
-        listeners=PLAINTEXT://:9092,CONTROLLER://:9093
+        listeners=PLAINTEXT://:9092,HOST://:29092,CONTROLLER://:9093
         inter.broker.listener.name=PLAINTEXT
-        advertised.listeners=PLAINTEXT://controller2:9092
+        advertised.listeners=PLAINTEXT://controller2:9092,HOST://localhost:29092
+        listener.security.protocol.map=PLAINTEXT:PLAINTEXT,HOST:PLAINTEXT,CONTROLLER:PLAINTEXT
         controller.listener.names=CONTROLLER
         log.dirs=/tmp/kraft-combined-logs
         s3.data.buckets=0@s3://automq-data?region=us-east-1&endpoint=http://minio:9000&pathStyle=true
@@ -183,7 +185,7 @@ services:
         /opt/automq/kafka/bin/kafka-storage.sh format -t "$$CLUSTER_ID" -c /tmp/server.properties --ignore-formatted || true
         exec /opt/automq/kafka/bin/kafka-server-start.sh /tmp/server.properties
     ports:
-      - "29092:9092"
+      - "29092:29092"
     networks:
       automq_net:
     depends_on:
@@ -207,9 +209,10 @@ services:
         node.id=2
         controller.quorum.voters=0@controller1:9093,1@controller2:9093,2@controller3:9093
         controller.quorum.bootstrap.servers=controller1:9093,controller2:9093,controller3:9093
-        listeners=PLAINTEXT://:9092,CONTROLLER://:9093
+        listeners=PLAINTEXT://:9092,HOST://:39092,CONTROLLER://:9093
         inter.broker.listener.name=PLAINTEXT
-        advertised.listeners=PLAINTEXT://controller3:9092
+        advertised.listeners=PLAINTEXT://controller3:9092,HOST://localhost:39092
+        listener.security.protocol.map=PLAINTEXT:PLAINTEXT,HOST:PLAINTEXT,CONTROLLER:PLAINTEXT
         controller.listener.names=CONTROLLER
         log.dirs=/tmp/kraft-combined-logs
         s3.data.buckets=0@s3://automq-data?region=us-east-1&endpoint=http://minio:9000&pathStyle=true
@@ -223,7 +226,7 @@ services:
         /opt/automq/kafka/bin/kafka-storage.sh format -t "$$CLUSTER_ID" -c /tmp/server.properties --ignore-formatted || true
         exec /opt/automq/kafka/bin/kafka-server-start.sh /tmp/server.properties
     ports:
-      - "39092:9092"
+      - "39092:39092"
     networks:
       automq_net:
     depends_on:
