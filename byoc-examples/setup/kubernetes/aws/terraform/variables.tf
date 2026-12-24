@@ -27,6 +27,6 @@ variable "node_group" {
     max_size      = 10            # Maximum number of nodes
     min_size      = 3             # Minimum number of nodes
     instance_type = "c6g.2xlarge" # Compute-optimized instance with AWS Graviton2 processor
-    ami_type      = "AL2_ARM_64"  # Amazon Linux 2 AMI type, can use AL2_ARM_64 for ARM architecture
+    ami_type      = "AL2023_ARM_64_STANDARD"
   }
 }
