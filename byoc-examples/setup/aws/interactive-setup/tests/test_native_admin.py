@@ -121,11 +121,19 @@ class Administrator(unittest.TestCase):
                 init = json.loads((tf / 'console-init/main.tf.json').read_text())
                 row = init['resource']['terraform_data']['delivery']
                 self.assertEqual(set(init['resource']), {'terraform_data'})
-                self.assertEqual(row['connection']['host_key'], '${var.host_key}')
+                example, = [json.loads(block) for block in re.findall(r'~~~json\n(.*?)\n~~~', guide, re.S)
+                            if '"transfer_host_key"' in block]
+                self.assertEqual(set(example), {'instance_id', 'host_key', 'transfer_host_key'})
+                self.assertEqual(row['connection']['host_key'], '${var.transfer_host_key}')
+                self.assertEqual(set(init['variable']), {'instance_id', 'host_key', 'transfer_host_key'})
+                checks = [p['condition'] for p in row['lifecycle']['precondition']]
+                self.assertTrue(any('var.transfer_host_key == var.host_key' in c and 'ecdsa-sha2-nistp256' in c
+                                    for c in checks))
                 self.assertNotIn('private_key', row['connection'])
                 self.assertTrue(row['connection']['agent'])
                 self.assertEqual(row['triggers_replace']['host'], row['connection']['host'])
-                self.assertEqual(row['triggers_replace']['host_key'], row['connection']['host_key'])
+                self.assertEqual(row['triggers_replace']['host_key'], '${var.host_key}')
+                self.assertEqual(row['triggers_replace']['transfer_host_key'], row['connection']['host_key'])
                 self.assertEqual(row['triggers_replace']['instance'], '${var.instance_id}')
                 self.assertEqual(row['triggers_replace']['digest'], hashlib.sha256(
                     (moved / 'secrets/console/runtime.env').read_bytes()).hexdigest())

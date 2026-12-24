@@ -93,8 +93,13 @@ class OptionalSettingsTests(unittest.TestCase):
         instance = json.loads((root / 'kafka/main.tf.json').read_text())['resource']['automq_kafka_instance']['kafka']
         self.assertNotIn('metrics_exporter', instance['features'])
         if (root / 'cluster-sg').exists():
-            self.assertIn('contains(keys(var.prepared_features), "metrics_exporter") == false',
-                          str(instance['lifecycle']))
+            checks = [item['condition'] for item in instance['lifecycle']['precondition']]
+            if load(root)['mode'] == 'existing_console':
+                # Reused Consoles constrain prepared inputs with an exact key allowlist.
+                self.assertIn('${try(length(setsubtract(toset(keys(var.prepared_features)), '
+                              'toset(["security", "instance_configs"]))) == 0, false)}', checks)
+            else:
+                self.assertIn('${contains(keys(var.prepared_features), "metrics_exporter") == false}', checks)
 
     def test_default_five_routes_have_no_questions_or_summary_noise(self):
         for route in ROUTES + [('K8S', 'software')]:

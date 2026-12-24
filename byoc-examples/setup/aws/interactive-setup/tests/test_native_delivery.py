@@ -190,7 +190,7 @@ class MenuTests(unittest.TestCase):
         from native_terraform_lifecycle import lifecycle
         from unittest.mock import Mock
         with TemporaryDirectory() as tmp:
-            folder = Path(tmp) / 'out'
+            folder = Path(tmp).resolve() / 'out'
             self.assertEqual(journey(folder, 'IAAS', 'existing')[0], 0)
             root = folder / 'terraform'
             stage = root / 'kafka'
@@ -291,7 +291,7 @@ class MenuTests(unittest.TestCase):
         from verification_client import verify
         from test_verification_client import Probe
         with TemporaryDirectory() as tmp:
-            folder = Path(tmp) / 'out'
+            folder = Path(tmp).resolve() / 'out'
             self.assertEqual(journey(folder, 'K8S', 'software')[0], 0)
             root = folder / 'terraform'
             private(root / 'verification' / 'runner.json', json.dumps(dict(CFG, cluster_id='cluster-1')).encode())
@@ -390,7 +390,7 @@ class MenuTests(unittest.TestCase):
         from test_native_terraform_ec2_console import plan, private
         from test_native_terraform_lifecycle import FakeTerraform
         with TemporaryDirectory() as tmp:
-            folder = Path(tmp) / 'out'
+            folder = Path(tmp).resolve() / 'out'
             self.assertEqual(journey(folder, 'IAAS', 'new')[0], 0)
             root = folder / 'terraform'
             refs = dict(runtime_secret_arn='arn:aws:secretsmanager:us-east-1:123456789012:secret:fixture-abcdef',

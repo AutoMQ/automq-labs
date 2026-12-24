@@ -1075,12 +1075,23 @@ class DeploymentTests(unittest.TestCase):
         output = StringIO()
         with patch('verification_flow.offer_after_deployment') as offer, patch('sys.stdin.isatty', return_value=True), \
                 redirect_stdout(output), patch.object(output, 'isatty', return_value=True):
-            for _ in range(2):
-                self.assertEqual(main(['--deploy-from', str(self.folder), '--with-verification']), 0)
+            command = ['--deploy-from', str(self.folder)]
+            self.assertEqual(main([*command, '--with-verification']), 0)
+            self.verify.assert_not_called()
+            self.assertEqual(main(command), 0)
         offer.assert_not_called()
         self.assertEqual(self.applied, self.stages)
         self.ui.confirm_dialog.assert_called_once()
         self.assertEqual(self.ui.confirm_dialog.call_args.kwargs['accept'], 'Deploy')
+        self.verify.assert_not_called()
+
+        # Explicitly requesting verification again on an installed deployment
+        # requires its own consent. Declining must not reapply or start a client.
+        self.ui.confirm_dialog.return_value = False
+        self.assertEqual(main([*command, '--with-verification']), 0)
+        self.assertEqual(self.ui.confirm_dialog.call_count, 2)
+        self.assertEqual(self.ui.confirm_dialog.call_args.args[0], 'Start an independent client check?')
+        self.assertEqual(self.applied, self.stages)
         self.verify.assert_not_called()
 
     def test_no_permission_for_an_unexpected_resource(self):

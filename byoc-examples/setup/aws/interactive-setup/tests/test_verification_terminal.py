@@ -20,7 +20,7 @@ with use_language({lang!r}):
     ui.set_step_info(['fixture-cluster', 'SASL_SSL', 'SSL'], [])
     with patch('verification_flow.runner_config', side_effect=AssertionError('unexpected client')):
         with TemporaryDirectory() as output:
-            info = dict(platform='ec2', mode='new_console', runtime_delivery='ssh-stdin-v1',
+            info = dict(platform='ec2', region='us-east-1', mode='new_console', runtime_delivery='ssh-stdin-v1',
                         listeners=['SASL_SSL', 'SSL'])
             selected = choose(ui, Path(output), info)
             print('LOCAL=' + str(selected == LOCAL) + ' SKIP=' + str(selected is None), flush=True)

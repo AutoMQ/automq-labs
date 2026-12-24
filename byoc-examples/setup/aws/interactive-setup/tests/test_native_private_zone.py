@@ -236,7 +236,7 @@ class PrivateZoneTests(unittest.TestCase):
         from configuration_checkpoint import ConfigurationCheckpoint
         from core import Back
         with TemporaryDirectory() as tmp:
-            folder = Path(tmp) / 'out'
+            folder = Path(tmp).resolve() / 'out'
             def wizard(resume):
                 w = AWSWizard(folder, UI(read=lambda *a: '', show=lambda *a: None), resume=resume)
                 w.nodes = ['dns', 'after']

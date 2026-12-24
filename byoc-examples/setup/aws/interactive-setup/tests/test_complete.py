@@ -1294,7 +1294,8 @@ class FullAWSStories(unittest.TestCase):
             with self.subTest(platform=platform), tempfile.TemporaryDirectory() as temp:
                 answers = iter([platform])
                 wizard = AWSWizard(Path(temp) / 'out', UI(lambda _: next(answers), lambda _: None))
-                wizard.state['console_mode'] = 'new'
+                wizard.state.update(console_mode='new', home=dict(
+                    image='automq.azurecr.io/automq/automq-byoc-console:8.4.19-aws'))
                 wizard.deployment()
                 self.assertEqual(wizard.state['deploy_type'], platform)
                 self.assertEqual(wizard.state['console_deploy'], platform)
@@ -1483,6 +1484,7 @@ class FullAWSStories(unittest.TestCase):
                     patch('home.prepare_public_dns', return_value={
                         'hostedZoneId': 'ZPUBLIC', 'crossAccountRole': 'arn:aws:iam::999999999999:role/dns',
                     }),
+                    patch('eks.read_eks_nodes', return_value={'nodes': {'items': node_evidence}}),
                     patch('eks_console.check_console_capacity'),
                     patch.object(AWSWizard, 'precheck_eks_access', return_value=True),
                     patch.object(AWSWizard, '_eks_access_env', None, create=True),

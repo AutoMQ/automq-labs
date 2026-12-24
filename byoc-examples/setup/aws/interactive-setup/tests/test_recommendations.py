@@ -127,7 +127,6 @@ class RecommendationTests(unittest.TestCase):
                         (wizard.dns_mode, ['private', 'public'], {'public'}, '私有 DNS' if zh else 'Private DNS'),
                         (wizard.console_web, ['url', 'private', 'public-https', 'public-ssh', 'public-http', 'api'],
                          {'url', 'public-https', 'public-http', 'api'}, 'SSH 隧道' if zh else 'SSH tunnel'),
-                        (wizard.console_storage, ['ebs', 'create', 'existing'], {'create', 'existing'}, 'EBS'),
                     ]
                     for page, ids, unsupported, alternative in cases:
                         lines.clear()
@@ -144,6 +143,22 @@ class RecommendationTests(unittest.TestCase):
                             self.assertEqual(limited, key in unsupported, label)
                             if key in unsupported:
                                 self.assertNotIn('推荐' if zh else 'recommended', label)
+                    # Native EC2 now supports EFS. The global strategy selects its source.
+                    wizard.delivery = Mock()
+                    for policy, label in (
+                        ('create', 'Create dedicated EFS storage at deployment'),
+                        ('reuse', 'Use an existing EFS file system and Access Point'),
+                    ):
+                        wizard.state['resource_strategy'] = policy
+                        with self.assertRaises(MenuShown):
+                            wizard.console_storage()
+                        _, choices, default = wizard.option.call_args.args
+                        self.assertEqual(default, 'ebs')
+                        self.assertEqual(choices, [
+                            ('ebs', recommendation_label('Use the default EBS data volume',
+                                                         tr('you do not need shared Console storage'))),
+                            ('efs', tr(label)),
+                        ])
                     guide = option_guide(tr('Security group preparation'), [('terraform', 'Terraform')])
                     self.assertIn('Terraform', guide.entries[0]['effect'])
 

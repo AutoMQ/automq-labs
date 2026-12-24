@@ -20,7 +20,8 @@ from test_native_delivery import journey, unexpected
 from test_native_terraform_lifecycle import FakeTerraform, private
 
 SERVER = """
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler
+from socketserver import TCPServer
 class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         if self.path == '/auth/login':
@@ -38,8 +39,10 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(body)
     def log_message(self, *args):
         pass
-server = HTTPServer(('127.0.0.1', 0), Handler)
-print(f'Forwarding from 127.0.0.1:{server.server_port} -> 8080', flush=True)
+# HTTPServer resolves the hostname before reporting readiness. The kubectl
+# stand-in only needs a bound loopback socket and the real HTTP handler.
+server = TCPServer(('127.0.0.1', 0), Handler)
+print(f'Forwarding from 127.0.0.1:{server.server_address[1]} -> 8080', flush=True)
 server.serve_forever()
 """
 

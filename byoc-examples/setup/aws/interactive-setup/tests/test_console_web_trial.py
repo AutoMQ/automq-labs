@@ -3,6 +3,7 @@ from contextlib import ExitStack, redirect_stdout
 from copy import deepcopy
 from io import StringIO
 import json
+import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import TestCase
@@ -24,7 +25,11 @@ class WebTrialTests(TestCase):
         stack = ExitStack()
         self.addCleanup(stack.close)
         out = Path(stack.enter_context(TemporaryDirectory())).resolve() / 'deployment'
-        self.root = export_tls(out, web=True)
+        mask = os.umask(0o022)
+        try:
+            self.root = export_tls(out, web=True)
+        finally:
+            os.umask(mask)
         self.info = load(self.root)
         stage = self.root / 'console'
         self.values = json.loads((stage / 'ordinary.auto.tfvars.json').read_bytes())['ordinary']
@@ -66,12 +71,20 @@ class WebTrialTests(TestCase):
         return main(['--lang', lang, '--open-console-from', str(self.root.parent)])
 
     def test_browser_opens_once_without_tunnel_or_wait(self):
+        ordinary = self.root / 'console/ordinary.auto.tfvars.json'
+        self.assertEqual(ordinary.stat().st_mode & 0o777, 0o600)
         self.assertEqual(self.open(), 0)
         self.page.assert_called_once_with('http://8.8.4.4:8080', direct=True)
         self.browser.assert_called_once_with(self.url)
         self.ui.show.assert_called_once_with(self.url)
         self.assertIn('明文', str(self.ui.explain.call_args_list))
         self.ui.read.assert_not_called()
+
+    def test_broader_input_permissions_block_browser(self):
+        (self.root / 'console/ordinary.auto.tfvars.json').chmod(0o644)
+        self.assertEqual(self.open(), 1)
+        self.page.assert_not_called()
+        self.browser.assert_not_called()
 
     def test_reject_changed_target_or_additional_origin(self):
         for key, value in [('InstanceId', 'i-22334455'), ('PublicIpAddress', '1.1.1.1'), ('Tags', []),

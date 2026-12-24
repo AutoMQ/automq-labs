@@ -217,7 +217,7 @@ class WizardDiagnosticTests(unittest.TestCase):
                 status = main(['--deploy-from', str(root), '--ui', 'plain'])
             self.assertEqual(status, 1)
             self.assertEqual(read_events(root)[-1]['exit_code'], 1)
-            self.assertIn(str(root / FILENAME), out.getvalue())
+            self.assertIn(str(root.resolve() / FILENAME), out.getvalue())
             self.assertIn('support@automq.com', out.getvalue())
             self.assertEqual(read_events(root)[-1]['outcome'], 'failed')
 

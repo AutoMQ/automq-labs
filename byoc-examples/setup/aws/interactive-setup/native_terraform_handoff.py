@@ -419,6 +419,7 @@ def run_native_package(args):
 
 
 def run_native_console_package(args):
+    from native_terraform_bundle import _write
     from native_terraform_console_package import render_console_helm_package
     try:
         with args.terraform_input.open(encoding="utf-8") as stream:
@@ -449,8 +450,7 @@ def run_native_console_package(args):
                                                 portable=getattr(args, 'portable', False))
             target.mkdir(mode=0o700)
         for name, text in files.items():
-            with (target / name).open("x", encoding="utf-8") as stream:
-                stream.write(text)
+            _write(target / name, text)
     except (EOFError, KeyboardInterrupt):
         print(tr("Terraform handoff cancelled."))
         return 130

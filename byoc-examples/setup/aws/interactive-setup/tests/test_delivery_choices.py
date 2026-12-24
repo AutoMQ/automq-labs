@@ -91,7 +91,7 @@ class DeliveryChoiceTests(unittest.TestCase):
         from native_terraform_delivery import inputs_for, load
         for platform, field in [('IAAS', 'runtime_secret_arn'), ('K8S', 'kubeconfig_path')]:
             with self.subTest(platform=platform), TemporaryDirectory() as tmp:
-                out = Path(tmp) / 'fixture'
+                out = Path(tmp).resolve() / 'fixture'
                 self.assertEqual(journey(out, platform, 'new')[0], 0)
                 root = out / 'terraform'
                 params = json.loads((root / 'console/inputs.example.json').read_text())
@@ -173,7 +173,9 @@ class DeliveryChoiceTests(unittest.TestCase):
             token = 'a' * 32
             (folder / 'terraform' / 'verification-runs' / token).mkdir(parents=True)
             ui = Mock()
-            with patch('native_terraform_delivery.load', return_value={'stages': []}), \
+            info = {'stages': [{'name': 'kafka'}]}
+            with patch('native_terraform_delivery.load', return_value=info), \
+                    patch('native_terraform_bundle._status', return_value='installed'), \
                     patch('native_terraform_delivery.inputs_for'), \
                     patch('verification.load_run', return_value=SimpleNamespace(data={'cleanup': 'pending'})), \
                     patch('native_terraform_delivery.prerequisites', side_effect=AssertionError):

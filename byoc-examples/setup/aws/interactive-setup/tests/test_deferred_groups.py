@@ -58,7 +58,7 @@ class DeferredGroups(unittest.TestCase):
 
     def test_offline_delivery(self):
         with TemporaryDirectory() as tmp:
-            folder = Path(tmp) / 'delivery'
+            folder = Path(tmp).resolve() / 'delivery'
             ui = ManualJourneyUI('IAAS', 'new')
             ui.selections.update({'Security group preparation': 'terraform', 'Data Bucket': 'terraform'})
             with patch('subprocess.Popen', side_effect=unexpected):
@@ -147,7 +147,7 @@ class MixedGroups(unittest.TestCase):
         from test_native_terraform_lifecycle import FakeTerraform
         ids = {'cluster-sg': 'sg-01234567', 'fs-sg': 'sg-89abcdef'}
         with TemporaryDirectory() as tmp, redirect_stdout(StringIO()):
-            folder = Path(tmp) / 'out'
+            folder = Path(tmp).resolve() / 'out'
             choices = GroupsUI(['terraform'] * 2, managed=managed)
             from native_terraform_delivery import prepare
             def old_layout(wizard, version):

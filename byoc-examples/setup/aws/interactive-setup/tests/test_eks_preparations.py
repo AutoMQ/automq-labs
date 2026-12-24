@@ -493,6 +493,8 @@ elif 'jsonpath={.metadata.annotations.eks\\\\.amazonaws\\\\.com/role-arn}' in ar
         wizard = AWSWizard(self.root / 'manual eks', UI(lambda _: next(answers), messages.append))
         wizard.state.update(fixture(), configuration_mode='manual', deploy_type='K8S',
                             console_mode='new', console_deploy='K8S', wal='S3WAL', node_count=3)
+        # Exercise the original access-entry path, including its authentication-mode check.
+        wizard.state['home']['image'] = 'automq.azurecr.io/automq/automq-byoc-console:8.4.13-aws'
         wizard.state['subnets'] = [wizard.state['subnet']]
         wizard.aws = MagicMock()
         with patch('eks.run_evidence_check') as run:
