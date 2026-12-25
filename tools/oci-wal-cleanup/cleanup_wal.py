@@ -26,6 +26,7 @@ NAME = re.compile(r"(0|[1-9][0-9]{0,18})-([1-9][0-9]{0,18})")
 MAX_BATCH_SIZE = 1000  # OCI BatchDeleteObjectsDetails.objects.maxItems
 ETAG = re.compile(r'(?:[A-Za-z0-9_.+/=-]+|"[A-Za-z0-9_.+/=-]+")')
 NO_RETRY = oci.retry.NoneRetryStrategy()
+READ_RETRY = oci.retry.DEFAULT_RETRY_STRATEGY
 
 
 def check(ok, message):
@@ -145,7 +146,7 @@ def list_entries(client, args, root):
     options = {
         "prefix": root,
         "fields": "name,size,etag,timeModified,md5",
-        "retry_strategy": NO_RETRY,
+        "retry_strategy": READ_RETRY,
     }
     scanned = 0
     report_at = time.monotonic() + REPORT_SECONDS
@@ -202,7 +203,7 @@ def read_trim(client, args, tail, node, epoch, cap):
         key,
         range="bytes=0-47",
         if_match=etag,
-        retry_strategy=NO_RETRY,
+        retry_strategy=READ_RETRY,
     )
     with closing(resp.data.raw) as raw:
         headers = {k.lower(): v for k, v in resp.headers.items()}
@@ -547,6 +548,6 @@ if __name__ == "__main__":
         OSError,
         sqlite3.Error,
         oci.exceptions.ServiceError,
-        oci.exceptions.ConfigFileNotFound,
+        oci.exceptions.ClientError,
     ) as error:
         sys.exit(f"停止执行 {error}")
